@@ -1,0 +1,173 @@
+/* Structured Markdown Frontmatter Card (Monochrome Slate & Signal, Light & Dark) */
+.detail-md-frontmatter {
+  margin: 2px 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+.detail-md-frontmatter.is-standalone {
+  margin-bottom: 0;
+}
+.detail-md-frontmatter .fm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.detail-md-frontmatter .fm-head-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+.detail-md-frontmatter .fm-head-count {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.detail-md-frontmatter .fm-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+}
+.detail-md-frontmatter .fm-item {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.detail-md-frontmatter .fm-item-wide {
+  grid-column: 1 / -1;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.detail-md-frontmatter .fm-item-wide:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+.detail-md-frontmatter .fm-item dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.detail-md-frontmatter .fm-label {
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.detail-md-frontmatter .fm-count {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.detail-md-frontmatter .fm-item dd {
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-strong);
+}
+.detail-md-frontmatter .fm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+.detail-md-frontmatter .fm-prio-badge {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.detail-md-frontmatter .fm-dep-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.detail-md-frontmatter .fm-dep-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+  text-decoration: none;
+}
+.detail-md-frontmatter .fm-dep-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.detail-md-frontmatter .fm-dep-text {
+  font-size: 11px;
+  background: var(--surface-2);
+}
+.detail-md-frontmatter .fm-path-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-strong);
+  max-width: 100%;
+}
+.detail-md-frontmatter .fm-label-chip {
+  font-size: 11px;
+  background: var(--surface-elevated);
+}
+.detail-md-frontmatter .fm-val {
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.detail-md-frontmatter .fm-val code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+.detail-md-frontmatter .fm-val-note,
+.detail-md-frontmatter .fm-empty {
+  font-size: 12px;
+  color: var(--muted);
+}
+.detail-md-frontmatter .fm-more {
+  max-width: 100%;
+}
+.detail-md-frontmatter .fm-more > summary {
+  font-size: 11px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.detail-md-frontmatter .fm-more > summary:hover {
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.detail-md-frontmatter .fm-more[open] > summary {
+  margin-bottom: 5px;
+}
+@media (max-width: 520px) {
+  .detail-md-frontmatter .fm-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+}

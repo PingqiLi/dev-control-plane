@@ -14,7 +14,8 @@ from ...pipeline.milestone_views import build_dependency_graph
 from .bottlenecks import render_bottlenecks
 from .cards import build_live_task_datasets, render_attention_section, render_filter_controls, render_task_groups
 from .category_progress import compose_scorecard_body_html
-from .chrome import _render_project_inline_logo, _render_portal_nav_bar, build_worker_prompt, render_modals, render_sidebar_and_cross_project
+from .chrome import _render_project_inline_logo, _render_portal_nav_bar, render_modals, render_sidebar_and_cross_project
+from .prompt_templates import collect_goal_prompt_targets
 from .common import (
     _PREFIX_TOKEN_RE,
     _build_lease_acquired_map,
@@ -907,8 +908,7 @@ def render_board_page(
 
     dmode = delivery_mode_for(spec.get("provider"), active_project.get("effective_policy") or proj_cfg)
     prompt_kw = dict(default_branch=str(spec.get("default_branch") or "main"), delivery_mode=dmode, has_compound=show_compound, has_goal_catalog=goal_cat is not None, has_pre_land_review=is_pre_land_review_enabled(proj_cfg))
-    worker_prompt_template = build_worker_prompt(active_pid, **prompt_kw)
-    targeted_worker_prompt_template = build_worker_prompt(active_pid, task_id="__TASK_ID__", **prompt_kw)
+    goal_prompt_targets = collect_goal_prompt_targets(tasks, milestone_views_data)
 
     overview_cls = "overview-grid has-status" if review_res.status_panel_html else "overview-grid"
     att_cnt = len(escalated_tasks) + len(uncertain_ops)
@@ -979,8 +979,7 @@ def render_board_page(
         new_task_category_html=new_task_category_html,
         new_task_track_html=new_task_track_html,
         edit_task_category_html=edit_task_category_html,
-        worker_prompt_template=worker_prompt_template,
-        targeted_worker_prompt_template=targeted_worker_prompt_template,
+        goal_prompt_targets=goal_prompt_targets, prompt_kw=prompt_kw,
         is_github_provider=str(spec.get("provider") or "").lower() == "github",
         auto_close_on_complete=bool(gh_sync_cfg.get("auto_close_on_complete", False)),
     )

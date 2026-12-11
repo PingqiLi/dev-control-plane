@@ -1,0 +1,485 @@
+/* Unified <select> dropdown chevrons and collapsible drawer/summary chevron alignment
+ * Loaded after app.css and settings.css via modular asset loader (Zero external deps, Strict CSP). */
+
+/* ── 1. Unified Custom <select> Dropdown Chevron (Light, Dark, System, Forced Colors) ── */
+:root {
+  --dcp-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.25L6 7.75L9.5 4.25' stroke='%2358606e' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+:root[data-theme="dark"],
+:root[data-theme="system"][data-system-scheme="dark"] {
+  --dcp-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.25L6 7.75L9.5 4.25' stroke='%239ca3af' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"],
+  :root:not([data-theme="light"]) {
+    --dcp-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.25L6 7.75L9.5 4.25' stroke='%239ca3af' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+}
+
+/* Cover all app dropdowns: Compound filter bar, modals, board filter popover, task detail waiver */
+select.select-input,
+select.text-input,
+.filter-popover-body select.filter-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 34px;
+  padding-inline-end: 34px;
+  background-image: var(--dcp-select-chevron);
+  background-position: right 12px center;
+  background-repeat: no-repeat;
+  background-size: 12px 12px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+select.select-input:hover:not(:disabled),
+select.text-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+select.select-input:disabled,
+select.text-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Unify .filter-select on the single inline SVG chevron to prevent double chevron with .filter-field::after */
+.filter-field::after {
+  display: none;
+}
+
+/* Task detail pre-land waiver form layout so select.text-input aligns cleanly */
+.js-pre-land-waiver {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.js-pre-land-waiver > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.js-pre-land-waiver .text-input {
+  width: 100%;
+}
+
+@media (forced-colors: active) {
+  select.select-input,
+  select.text-input,
+  .filter-popover-body select.filter-select {
+    appearance: auto;
+    -webkit-appearance: auto;
+    background-image: none;
+    padding-right: 10px;
+    padding-inline-end: 10px;
+  }
+}
+
+/* ── 2. Collapsible Drawer, Card & Accordion Chevron Alignment ─────────────────────────── */
+
+/* Compound secondary drawer: fix zero padding, cramped 2px right-edge chevron & missing open rotation */
+.compound-secondary > .collapsible-summary {
+  padding: 12px 16px;
+  border-radius: 0;
+  font-weight: 600;
+  color: var(--text-strong);
+  transition: background 0.14s ease;
+}
+.compound-secondary > .collapsible-summary:hover {
+  background: var(--surface-hover);
+}
+.compound-secondary[open] > .collapsible-summary {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.compound-secondary[open] > .collapsible-summary::after {
+  transform: translateY(-2px) rotate(45deg);
+}
+.compound-secondary > .collapsible-body {
+  margin-top: 0;
+  border-top: none;
+  padding: 14px 16px 16px;
+}
+
+/* Shared collapsible card summaries (.infra-drawer, .goal-scorecard, .review-details) */
+.collapsible-summary {
+  border-radius: 6px;
+}
+.collapsible-summary::after {
+  margin-right: 4px;
+  transition: transform 0.14s ease;
+}
+.review-summary {
+  padding: 11px 16px 11px 14px;
+}
+
+/* Scorecard & Category Progress section drawers: balanced right breathing room & smooth transition */
+.score-section > summary {
+  grid-template-columns: minmax(0, 1fr) auto 14px;
+  gap: 12px;
+  padding: 9px 14px 9px 15px;
+}
+.score-section > summary::after {
+  justify-self: center;
+  transition: transform 0.14s ease;
+}
+@media (max-width: 639px) {
+  .score-section > summary {
+    gap: 10px;
+    padding: 9px 14px 9px 12px;
+  }
+}
+
+/* Unbound & Maintenance collapsible strips: generous right padding on both desktop & mobile */
+.unbound-strip-summary,
+.maint-strip-summary {
+  padding-right: 16px;
+  padding-inline-end: 16px;
+  gap: 6px 12px;
+}
+.unbound-toggle-hint,
+.maint-toggle-hint {
+  gap: 7px;
+}
+.unbound-toggle-hint::after,
+.maint-toggle-hint::after {
+  margin-right: 2px;
+  transition: transform 0.14s ease;
+}
+
+/* Decision review feedback history drawer */
+.history-drawer > summary {
+  padding: 6px 16px 6px 12px;
+  gap: 12px;
+}
+.history-drawer > summary::after {
+  margin-right: 2px;
+  transition: transform 0.14s ease;
+}
+
+/* Task Inspector accordions & A2A timeline card: optical vertical centering & balanced padding */
+.detail-accordion {
+  padding: 10px 14px;
+}
+.detail-accordion > summary,
+.detail-a2a-card > summary {
+  gap: 8px;
+  border-radius: 5px;
+}
+.detail-accordion[open] > summary::before,
+.detail-a2a-card[open] > summary::before {
+  transform: translateY(-1.5px) rotate(45deg);
+}
+
+/* Board task groups, Kanban subfolds & DAG isolated tray */
+.group-chevron {
+  transition: transform 0.14s ease;
+}
+.task-group > .group-summary {
+  gap: 12px;
+}
+@media (max-width: 640px) {
+  .task-group > .group-summary {
+    padding-right: 14px;
+    padding-inline-end: 14px;
+  }
+}
+
+/* Popover & inline disclosure triggers (.filter-trigger, .menu-trigger, .task-detail-toggle) */
+.filter-trigger {
+  gap: 7px;
+  padding: 0 12px 0 10px;
+}
+.filter-trigger::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1.5px) rotate(45deg);
+  transition: transform 0.14s ease;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+.filter-popover[open] > .filter-trigger::after {
+  transform: translateY(1.5px) rotate(-135deg);
+}
+
+.menu-trigger,
+.topbar-menu .menu-trigger {
+  gap: 7px;
+  padding-right: 12px;
+}
+.menu-trigger::after {
+  transition: transform 0.14s ease;
+}
+.topbar-menu[open] > .menu-trigger::after {
+  transform: translateY(1.5px) rotate(-135deg);
+}
+
+.task-detail-toggle {
+  gap: 8px;
+  padding: 0 14px 0 12px;
+}
+.task-detail-toggle::after {
+  transition: transform 0.14s ease;
+}
+
+/* Notification health collapsible pill: restore crisp right-edge chevron */
+.notify-health-pill {
+  padding: 9px 16px 9px 14px;
+}
+.notify-head {
+  gap: 8px 10px;
+  border-radius: 5px;
+}
+.notify-head::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform 0.14s ease;
+  flex-shrink: 0;
+  margin-right: 2px;
+}
+.notify-health-pill[open] > .notify-head::after {
+  transform: translateY(-2px) rotate(45deg);
+}
+
+/* Modal advanced drawers (.ms-advanced, .new-task-advanced, edit-task advanced) */
+.ms-advanced,
+.new-task-advanced,
+#form-edit-task > details {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 14px;
+  background: var(--surface-subtle);
+}
+.ms-advanced > summary,
+.new-task-advanced > summary,
+#form-edit-task > details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--muted);
+  border-radius: 5px;
+}
+.ms-advanced > summary::-webkit-details-marker,
+.new-task-advanced > summary::-webkit-details-marker,
+#form-edit-task > details > summary::-webkit-details-marker {
+  display: none;
+}
+.ms-advanced > summary:hover,
+.new-task-advanced > summary:hover,
+#form-edit-task > details > summary:hover {
+  color: var(--text-strong);
+}
+.ms-advanced > summary::after,
+.new-task-advanced > summary::after,
+#form-edit-task > details > summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform 0.14s ease;
+  flex-shrink: 0;
+  margin-right: 2px;
+}
+.ms-advanced[open] > summary::after,
+.new-task-advanced[open] > summary::after,
+#form-edit-task > details[open] > summary::after {
+  transform: translateY(-2px) rotate(45deg);
+}
+#form-edit-task > details[open] > .field {
+  margin-top: 10px;
+}
+
+/* Compound & Scorecard section-level <details> with right-aligned chevrons */
+.compound-tech-details[open],
+.compound-older-runs[open] {
+  padding: 4px 14px 10px;
+}
+.compound-tech-details > summary,
+.compound-older-runs > summary,
+.score-note > summary,
+.acceptance-notes > summary,
+.compound-secondary > .collapsible-body > details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-inline: 2px 4px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 5px;
+}
+.compound-tech-details > summary::-webkit-details-marker,
+.compound-older-runs > summary::-webkit-details-marker,
+.score-note > summary::-webkit-details-marker,
+.acceptance-notes > summary::-webkit-details-marker,
+.compound-secondary > .collapsible-body > details > summary::-webkit-details-marker {
+  display: none;
+}
+.compound-tech-details > summary::after,
+.compound-older-runs > summary::after,
+.score-note > summary::after,
+.acceptance-notes > summary::after,
+.compound-secondary > .collapsible-body > details > summary::after {
+  content: "";
+  width: 5.5px;
+  height: 5.5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.14s ease;
+  opacity: 0.78;
+  flex-shrink: 0;
+  margin-right: 2px;
+}
+.compound-tech-details[open] > summary::after,
+.compound-older-runs[open] > summary::after,
+.score-note[open] > summary::after,
+.acceptance-notes[open] > summary::after,
+.compound-secondary > .collapsible-body > details[open] > summary::after {
+  transform: translateY(-1.5px) rotate(45deg);
+}
+
+.compound-secondary > .collapsible-body > details > summary {
+  padding-block: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.compound-secondary > .collapsible-body > details > summary:hover {
+  color: var(--text-strong);
+}
+
+/* Compact inline disclosures: replace inconsistent native markers with crisp left chevron */
+.compound-cli-hint > summary,
+.detail-snapshot > summary,
+.detail-waiver-fold > summary,
+.delivery-evidence > summary,
+.score-l2-box details > summary,
+.compound-run-card > details > summary,
+#explain-result details > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 5px;
+}
+.detail-waiver-fold > summary {
+  padding: 4px 2px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--muted);
+}
+.detail-waiver-fold > summary:hover {
+  color: var(--text-strong);
+}
+.compound-cli-hint > summary::-webkit-details-marker,
+.detail-snapshot > summary::-webkit-details-marker,
+.detail-waiver-fold > summary::-webkit-details-marker,
+.delivery-evidence > summary::-webkit-details-marker,
+.score-l2-box details > summary::-webkit-details-marker,
+.compound-run-card > details > summary::-webkit-details-marker,
+#explain-result details > summary::-webkit-details-marker {
+  display: none;
+}
+.compound-cli-hint > summary::before,
+.detail-snapshot > summary::before,
+.detail-waiver-fold > summary::before,
+.delivery-evidence > summary::before,
+.score-l2-box details > summary::before,
+.compound-run-card > details > summary::before,
+#explain-result details > summary::before {
+  content: "";
+  width: 5.5px;
+  height: 5.5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.14s ease;
+  opacity: 0.72;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+.compound-cli-hint[open] > summary::before,
+.detail-snapshot[open] > summary::before,
+.detail-waiver-fold[open] > summary::before,
+.delivery-evidence[open] > summary::before,
+.score-l2-box details[open] > summary::before,
+.compound-run-card > details[open] > summary::before,
+#explain-result details[open] > summary::before {
+  transform: translateY(-1.5px) rotate(45deg);
+}
+
+/* Zero focus-ring clipping across collapsible summaries and overflow-hidden drawers */
+.collapsible-summary:focus-visible,
+.history-drawer > summary:focus-visible,
+.detail-accordion > summary:focus-visible,
+.detail-a2a-card > summary:focus-visible,
+.ms-advanced > summary:focus-visible,
+.new-task-advanced > summary:focus-visible,
+#form-edit-task > details > summary:focus-visible,
+.compound-tech-details > summary:focus-visible,
+.compound-older-runs > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.compound-secondary > .collapsible-summary:focus-visible,
+.unbound-strip-summary:focus-visible,
+.maint-strip-summary:focus-visible,
+.score-section > summary:focus-visible,
+.task-group > .group-summary:focus-visible,
+.dag-tray > .dag-tray-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapsible-summary::after,
+  .score-section > summary::after,
+  .unbound-toggle-hint::after,
+  .maint-toggle-hint::after,
+  .history-drawer > summary::after,
+  .detail-accordion > summary::before,
+  .detail-a2a-card > summary::before,
+  .domain-done-summary::before,
+  .group-chevron,
+  .filter-trigger::after,
+  .menu-trigger::after,
+  .task-detail-toggle::after,
+  .notify-head::after,
+  .ms-advanced > summary::after,
+  .new-task-advanced > summary::after,
+  #form-edit-task > details > summary::after,
+  .compound-tech-details > summary::after,
+  .compound-older-runs > summary::after,
+  .score-note > summary::after,
+  .acceptance-notes > summary::after,
+  .compound-secondary > .collapsible-body > details > summary::after,
+  .compound-cli-hint > summary::before,
+  .detail-snapshot > summary::before,
+  .detail-waiver-fold > summary::before,
+  .delivery-evidence > summary::before,
+  .score-l2-box details > summary::before,
+  .compound-run-card > details > summary::before,
+  #explain-result details > summary::before {
+    transition: none;
+  }
+}

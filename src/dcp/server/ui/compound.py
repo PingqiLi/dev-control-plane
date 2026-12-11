@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import PurePosixPath
 from typing import Any
@@ -56,8 +57,9 @@ def _badge(text, accent=False, *, title=""):
     return f'<span class="badge{" sb-badge-accent" if accent else ""}"{tooltip}>{_esc(text)}</span>'
 
 
-def _warn_badge(text):
-    return f'<span class="badge compound-warn-badge">{_esc(text)}</span>'
+def _warn_badge(text, *, title=""):
+    tooltip = f' title="{_esc(title)}"' if title else ""
+    return f'<span class="badge compound-warn-badge"{tooltip}>{_esc(text)}</span>'
 
 
 def _empty(message):
@@ -182,43 +184,189 @@ def _pass_rate(rate):
     return "—" if rate is None else f"{rate * 100:.1f}".removesuffix(".0") + "%"
 
 
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+")
+
+
+def _clean_card_text(raw: str) -> str:
+    """Strip raw markdown heading lines so card summaries never show '## Context' dumps."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    kept = [ln for ln in lines if not _MD_HEADING_RE.match(ln)]
+    if kept:
+        cleaned = " ".join(kept)
+    else:
+        cleaned = " ".join(_MD_HEADING_RE.sub("", ln).strip() for ln in lines)
+    cleaned = _MD_HEADING_RE.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _card(item, cross_project, metrics, broken_ids, directory):
     pid, status = item["project_id"], item.get("status")
     cid = item.get("card_id")
     metric = metrics.get(cid)
-    badges = [_badge(status)]
+    expired = bool(item.get("expired"))
+    broken = bool(cid in broken_ids)
+    category_dir = ""
     path = PurePosixPath(item.get("rel_path") or "")
     if path.is_relative_to(directory):
         parts = path.relative_to(directory).parts
         if len(parts) > 1:
-            badges.append(_badge(parts[0]))
-    expired = item.get("expired")
+            category_dir = parts[0]
+
+    is_healthy_active = status == "active" and not expired and not broken
+    status_cls = "badge compound-status-badge is-active" if is_healthy_active else "badge compound-status-badge"
+    badges = [f'<span class="{status_cls}">{_esc(status)}</span>']
+    if category_dir:
+        badges.append(f'<span class="badge compound-domain-badge">{_esc(category_dir)}</span>')
     if expired:
-        badges.append(_badge("已过期", True))
-    observations = []
+        badges.append(_warn_badge("已过期"))
+    if broken:
+        badges.append(_warn_badge("锚点失联", title="锚点失联 · 暂停注入，待整理"))
+
+    raw_title = (item.get("title") or "").strip()
+    display_title = raw_title or str(cid or "")
+    has_distinct_title = bool(raw_title and cid and raw_title != cid)
+    title_cls = "compound-card-title" if has_distinct_title else "compound-card-title is-mono"
+    title_html = f'<h3 class="{title_cls}">{_esc(display_title)}</h3>'
+    if has_distinct_title:
+        title_html += f'<p class="compound-card-id"><code>{_esc(cid)}</code></p>'
+
+    card_summary = (
+        _clean_card_text(item.get("plain_summary") or "")
+        or _clean_card_text(_mechanism_lead(item))
+        or _clean_card_text(item.get("summary") or "")
+    )
+    summary_html = f'<p class="compound-card-summary">{_esc(card_summary)}</p>' if card_summary else ""
+
+    code_anchors = [str(a) for a in (item.get("code_anchors") or []) if a]
+    applies_to_paths = [str(p) for p in (item.get("applies_to_paths") or []) if p]
+    evidence_tasks = [str(t) for t in (item.get("evidence_tasks") or []) if t]
+    anchor_count = len(code_anchors) if code_anchors else len(applies_to_paths)
+
+    foot_stats = []
+    if anchor_count:
+        foot_stats.append(f'<span>{anchor_count} 个锚点</span>')
     if metric is not None:
-        observations.append(_badge(f'30日命中 {metric.get("hit_tasks_30d", 0)} · 一次通过 {_pass_rate(metric.get("first_pass_rate"))}'))
-        if metric.get("low_effectiveness"):
-            observations.append(_warn_badge("低通过率或重复返工"))
-        if metric.get("zero_hit_30d"):
-            observations.append(_warn_badge("零命中"))
-    if cid in broken_ids:
-        badges.append(_warn_badge("锚点失联 · 暂停注入，待整理"))
-    anchors = item.get("code_anchors") or item.get("applies_to_paths") or []
-    anchor_summary = "、".join(f"<code>{_esc(a)}</code>" for a in anchors[:2])
-    anchor_summary = f'<p class="compound-anchor-row">锚点 · {anchor_summary}</p>' if anchor_summary else ""
-    category = "active" if status == "active" and not expired and cid not in broken_ids else "other"
-    excerpt = item.get("summary", "").strip()
-    lead = _mechanism_lead(item)
-    body = f'<p class="compound-card-excerpt">{_esc(excerpt)}</p>' if (excerpt and excerpt != lead) else ""
-    omit = ("mechanism",) if lead == (item.get("mechanism") or "").strip() else ()
-    return (f'<article class="compound-solution-card compound-filter-item" data-project="{_esc(pid)}" '
-            f'data-status="{_esc(category)}"><div class="compound-meta">{_project_badge(item, cross_project)}'
-            f'{"".join(badges)}</div><h3>{_esc(cid)}</h3><p>{_esc(lead)}</p>{body}{anchor_summary}'
-            '<details class="compound-tech-details"><summary>查看注入细节与触发路径</summary>'
-            f'{"".join(observations)}{_details(item, "applies_to_paths", omit=omit)}'
-            f'<p class="muted">验证于 {_esc(item.get("verified_at"))} · 到期 {_esc(item.get("expires_at") or "按复核周期")}</p>'
-            f'<code>{_esc(item.get("rel_path"))}</code></details></article>')
+        foot_stats.append(
+            f'<span>30日命中 {metric.get("hit_tasks_30d", 0)} · 一次通过 {_pass_rate(metric.get("first_pass_rate"))}</span>'
+        )
+    elif not foot_stats and item.get("verified_at"):
+        foot_stats.append(f'<span>{_esc(item.get("verified_at"))}</span>')
+    stats_html = f'<div class="compound-card-stats muted">{"".join(foot_stats)}</div>'
+
+    payload = {
+        "card_id": str(cid or ""),
+        "title": display_title,
+        "project_id": str(pid or ""),
+        "status": str(status or ""),
+        "category_dir": category_dir,
+        "expired": expired,
+        "broken": broken,
+        "plain_summary": str(item.get("plain_summary") or "").strip(),
+        "mechanism": str(item.get("mechanism") or "").strip(),
+        "check": str(item.get("check") or "").strip(),
+        "summary": str(item.get("summary") or "").strip(),
+        "code_anchors": code_anchors,
+        "applies_to_paths": applies_to_paths,
+        "guard_test": str(item.get("guard_test") or "").strip(),
+        "evidence_tasks": evidence_tasks,
+        "verified_at": str(item.get("verified_at") or "").strip(),
+        "expires_at": str(item.get("expires_at") or "").strip(),
+        "rel_path": str(item.get("rel_path") or "").strip(),
+        "metrics": (
+            {
+                "hit_tasks_30d": metric.get("hit_tasks_30d", 0),
+                "first_pass_rate": metric.get("first_pass_rate"),
+                "low_effectiveness": bool(metric.get("low_effectiveness")),
+                "zero_hit_30d": bool(metric.get("zero_hit_30d")),
+            }
+            if metric is not None
+            else None
+        ),
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    search_parts = [
+        display_title,
+        str(cid or ""),
+        str(pid or ""),
+        str(status or ""),
+        category_dir,
+        payload["plain_summary"],
+        payload["mechanism"],
+        payload["check"],
+        payload["summary"],
+        payload["guard_test"],
+        payload["rel_path"],
+        *code_anchors,
+        *applies_to_paths,
+        *evidence_tasks,
+    ]
+    search_text = " ".join(part for part in search_parts if part).lower()
+
+    category = "active" if is_healthy_active else "other"
+    card_cls = "compound-solution-card compound-filter-item"
+    if broken:
+        card_cls += " is-broken"
+    elif expired:
+        card_cls += " is-expired"
+
+    return (
+        f'<article class="{card_cls}" data-project="{_esc(pid)}" '
+        f'data-status="{_esc(category)}" data-search-text="{_esc(search_text)}">'
+        f'<div class="compound-meta">{_project_badge(item, cross_project)}{"".join(badges)}</div>'
+        f'{title_html}{summary_html}'
+        f'<footer class="compound-card-foot">{stats_html}'
+        '<button type="button" class="btn btn-ghost btn-xs js-open-solution-card" aria-haspopup="dialog">查看详情 →</button>'
+        '</footer>'
+        f'<textarea class="hidden js-solution-card-data" readonly tabindex="-1" aria-hidden="true">{_esc(payload_json)}</textarea>'
+        '</article>'
+    )
+
+
+def _solution_card_modal() -> str:
+    return """<dialog class="modal compound-detail-modal" id="dlg-solution-card" aria-labelledby="dlg-sol-title">
+  <div class="compound-modal-shell">
+    <header class="compound-modal-head">
+      <div class="compound-modal-head-main">
+        <div class="compound-meta compound-modal-badges" id="dlg-sol-badges"></div>
+        <h2 id="dlg-sol-title" class="compound-modal-title"></h2>
+        <div class="compound-modal-id-row" id="dlg-sol-id-row" hidden><code id="dlg-sol-card-id"></code></div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-xs compound-modal-close js-close-solution-modal" aria-label="关闭详情">✕</button>
+    </header>
+    <div class="compound-modal-body">
+      <section class="compound-modal-block compound-modal-callout" id="dlg-sol-mechanism-sec" hidden>
+        <h3 class="compound-modal-label">核心摘要 · 问题机制</h3>
+        <p class="compound-modal-lead" id="dlg-sol-plain" hidden></p>
+        <p class="compound-modal-text" id="dlg-sol-mechanism" hidden></p>
+      </section>
+      <section class="compound-modal-block compound-modal-check" id="dlg-sol-check-sec" hidden>
+        <h3 class="compound-modal-label">执行检查要点</h3>
+        <div class="compound-modal-check-text" id="dlg-sol-check"></div>
+      </section>
+      <section class="compound-modal-block" id="dlg-sol-summary-sec" hidden>
+        <h3 class="compound-modal-label">详细背景说明</h3>
+        <div class="compound-modal-prose" id="dlg-sol-summary"></div>
+      </section>
+      <section class="compound-modal-block" id="dlg-sol-paths-sec" hidden>
+        <h3 class="compound-modal-label">代码锚点与触发路径</h3>
+        <div class="compound-modal-path-groups" id="dlg-sol-paths"></div>
+      </section>
+      <section class="compound-modal-block" id="dlg-sol-meta-sec">
+        <h3 class="compound-modal-label">30日实证与元信息</h3>
+        <div class="compound-modal-alerts" id="dlg-sol-alerts" hidden></div>
+        <dl class="compound-modal-kpi-grid" id="dlg-sol-meta"></dl>
+      </section>
+    </div>
+    <footer class="compound-modal-foot">
+      <code class="compound-modal-relpath muted" id="dlg-sol-relpath"></code>
+      <button type="button" class="btn btn-ghost btn-sm js-close-solution-modal">关闭</button>
+    </footer>
+  </div>
+</dialog>"""
 
 
 def _filters(group, *, projects=None, kinds=False, statuses=False):
@@ -462,7 +610,7 @@ def _project_panel(p, now):
                  subtitle="查看来源任务和提案摘要，决定是否建单。",
                  extra_cls="" if pending_count else "is-compact"),
         _section(f"已沉淀方案卡片 · {directory}/", card_html, count=len(cards),
-                 subtitle="按任务路径自动挂载给执行 Agent，展开可查看检查方式与命中统计。",
+                 subtitle="按任务路径自动挂载给执行 Agent，点击卡片可查看检查要点、代码锚点与命中统计。",
                  filters=_filters("project-cards", statuses=True) if cards else ""),
         '<details class="compound-secondary"><summary class="collapsible-summary"><span class="collapsible-title">流程、配置与运行数据</span></summary><div class="collapsible-body">',
         history,
@@ -553,7 +701,8 @@ def render_compound_inner_html(overview: dict[str, Any] | None, *, active_pid: s
     </div>
   </div>
   <div data-compound-scope-panel="project" role="tabpanel" id="compound-project" aria-labelledby="compound-project-tab">{body}</div>
-  <div data-compound-scope-panel="global" role="tabpanel" id="compound-global" aria-labelledby="compound-global-tab" hidden>{global_body}</div>"""
+  <div data-compound-scope-panel="global" role="tabpanel" id="compound-global" aria-labelledby="compound-global-tab" hidden>{global_body}</div>
+  {_solution_card_modal()}"""
 
 
 def render_compound_panel(overview: dict[str, Any] | None, *, active_pid: str, ts_now: float) -> str:

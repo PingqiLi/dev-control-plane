@@ -36,7 +36,21 @@ for name, content_type in {
 }.items():
     ASSETS[name] = _asset(content_type, (_root / name).read_bytes())
 
-APP_JS = ASSETS["settings.js"].data + b"\n" + (_root / "app.js").read_bytes()
+_modules_dir = _root / "modules"
+_module_css = b"".join(
+    b"\n" + p.read_bytes()
+    for p in sorted(_modules_dir.iterdir(), key=lambda x: x.name)
+    if p.is_file() and p.name.endswith(".css")
+) if _modules_dir.is_dir() else b""
+_module_js = b"".join(
+    b"\n" + p.read_bytes()
+    for p in sorted(_modules_dir.iterdir(), key=lambda x: x.name)
+    if p.is_file() and p.name.endswith(".js")
+) if _modules_dir.is_dir() else b""
+if _module_css:
+    ASSETS["settings.css"] = _asset("text/css; charset=utf-8", ASSETS["settings.css"].data + _module_css)
+
+APP_JS = ASSETS["settings.js"].data + b"\n" + (_root / "app.js").read_bytes() + _module_js
 for dependency in ("dag.js", "dag.css"):
     APP_JS = APP_JS.replace(f"/ui/assets/{dependency}".encode(), asset_url(dependency).encode())
 ASSETS["app.js"] = _asset("application/javascript; charset=utf-8", CLOCK_JS + APP_JS)

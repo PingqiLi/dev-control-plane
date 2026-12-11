@@ -38,6 +38,7 @@ from .common import (
     _render_safe_markdown,
     _resolve_active_claimed_at,
 )
+from .md_frontmatter import render_markdown_frontmatter_html, split_markdown_frontmatter
 from .scorecard import _format_completion_summary_for_display
 from .task_tree import GoalNavigation, task_link
 
@@ -125,16 +126,40 @@ def _render_chip_overflow(items: list[str], *, limit: int, more_label: str) -> s
     )
 
 
-def _render_markdown_card(heading: str, raw_text: str, *, label: str = "需求说明") -> str:
-    rendered_md = _render_safe_markdown(raw_text) or f"<p>{_esc(raw_text)}</p>"
-    is_long = len(raw_text) > 520 or raw_text.count("\n") >= 9
-    wrap_cls = "detail-desc-wrap is-collapsible is-collapsed" if is_long else "detail-desc-wrap"
-    expand_btn = (
-        '<button type="button" class="detail-expand-btn js-toggle-desc-expand" aria-expanded="false">'
-        "展开全部说明 ▾</button>"
-        if is_long
-        else ""
+def _render_markdown_card(
+    heading: str,
+    raw_text: str,
+    *,
+    label: str = "需求说明",
+    task_state_map: dict[str, str] | None = None,
+) -> str:
+    entries, body_md = split_markdown_frontmatter(raw_text)
+    body_clean = body_md.strip()
+    fm_html = render_markdown_frontmatter_html(
+        entries,
+        task_state_map=task_state_map,
+        standalone=not body_clean,
     )
+    body_wrap_html = ""
+    if body_clean:
+        rendered_md = _render_safe_markdown(body_clean) or f"<p>{_esc(body_clean)}</p>"
+        is_long = len(body_clean) > 520 or body_clean.count("\n") >= 9
+        wrap_cls = "detail-desc-wrap is-collapsible is-collapsed" if is_long else "detail-desc-wrap"
+        expand_btn = (
+            '<button type="button" class="detail-expand-btn js-toggle-desc-expand" aria-expanded="false">'
+            "展开全部说明 ▾</button>"
+            if is_long
+            else ""
+        )
+        body_wrap_html = (
+            f'<div class="{wrap_cls}">'
+            f'<div class="detail-markdown md-body">{rendered_md}</div>'
+            f"{expand_btn}"
+            "</div>"
+        )
+    elif not fm_html:
+        rendered_md = _render_safe_markdown(raw_text) or f"<p>{_esc(raw_text)}</p>"
+        body_wrap_html = f'<div class="detail-desc-wrap"><div class="detail-markdown md-body">{rendered_md}</div></div>'
     return (
         '<div class="detail-block detail-desc-block detail-surface-card">'
         '<div class="detail-block-head">'
@@ -143,12 +168,46 @@ def _render_markdown_card(heading: str, raw_text: str, *, label: str = "需求�
         f'data-copy-label="{_esc(label)}" title="复制原始 Markdown" aria-label="复制{_esc(label)} Markdown">'
         f'{_COPY_ICON_SVG}<span class="js-copy-btn-text">复制</span></button>'
         "</div>"
-        f'<div class="{wrap_cls}">'
-        f'<div class="detail-markdown md-body">{rendered_md}</div>'
-        f"{expand_btn}"
-        "</div>"
+        f"{fm_html}"
+        f"{body_wrap_html}"
         f'<textarea class="detail-md-source hidden" readonly tabindex="-1" aria-hidden="true">{_esc(raw_text)}</textarea>'
         "</div>"
+    )
+
+
+def _render_issue_snapshot_block(
+    raw_text: str,
+    *,
+    task_state_map: dict[str, str] | None = None,
+) -> str:
+    entries, body_md = split_markdown_frontmatter(raw_text)
+    body_clean = body_md.strip()
+    fm_html = render_markdown_frontmatter_html(
+        entries,
+        task_state_map=task_state_map,
+        standalone=not body_clean,
+    )
+    if body_clean:
+        rendered_md = _render_safe_markdown(body_clean) or f"<p>{_esc(body_clean)}</p>"
+        body_html = f'<div class="detail-markdown md-body">{rendered_md}</div>'
+    elif not fm_html:
+        rendered_md = _render_safe_markdown(raw_text) or f"<p>{_esc(raw_text)}</p>"
+        body_html = f'<div class="detail-markdown md-body">{rendered_md}</div>'
+    else:
+        body_html = ""
+    return (
+        '<div class="detail-block detail-desc-block">'
+        + _render_accordion(
+            "GitHub Issue 离线快照（离线可读）",
+            '<div class="detail-snapshot-tools">'
+            '<button type="button" class="btn btn-subtle btn-xs detail-copy-btn js-copy-markdown" '
+            'data-copy-label="Issue 正文" title="复制原始 Markdown" aria-label="复制 Issue 正文 Markdown">'
+            f'{_COPY_ICON_SVG}<span class="js-copy-btn-text">复制</span></button></div>'
+            f"{fm_html}{body_html}"
+            f'<textarea class="detail-md-source hidden" readonly tabindex="-1" aria-hidden="true">{_esc(raw_text)}</textarea>',
+            extra_cls="detail-snapshot",
+        )
+        + "</div>"
     )
 
 
@@ -721,12 +780,12 @@ def render_task_details_html(
             )
         elif d_text:
             rendered_desc_text = d_text
-            detail_blocks.append(_render_markdown_card("需求说明", d_text, label="需求说明"))
+            detail_blocks.append(_render_markdown_card("需求说明", d_text, label="需求说明", task_state_map=task_state_map))
     else:
         desc_ex = str(ctx.get("description_excerpt") or "").strip()
         if desc_ex:
             rendered_desc_text = desc_ex
-            detail_blocks.append(_render_markdown_card("需求说明（摘要）", desc_ex, label="需求说明"))
+            detail_blocks.append(_render_markdown_card("需求说明（摘要）", desc_ex, label="需求说明", task_state_map=task_state_map))
 
     if not rendered_desc_text:
         if isinstance(issue_body_info, dict):
@@ -739,21 +798,7 @@ def render_task_details_html(
                     '<span class="muted">本地缓存的 GitHub Issue 正文对象不可用，可在 GitHub 恢复后点击同步重新拉取。</span></div>'
                 )
             elif b_text:
-                rendered_issue_md = _render_safe_markdown(b_text) or f"<p>{_esc(b_text)}</p>"
-                detail_blocks.append(
-                    '<div class="detail-block detail-desc-block">'
-                    + _render_accordion(
-                        "GitHub Issue 离线快照（离线可读）",
-                        '<div class="detail-snapshot-tools">'
-                        '<button type="button" class="btn btn-subtle btn-xs detail-copy-btn js-copy-markdown" '
-                        'data-copy-label="Issue 正文" title="复制原始 Markdown" aria-label="复制 Issue 正文 Markdown">'
-                        f'{_COPY_ICON_SVG}<span class="js-copy-btn-text">复制</span></button></div>'
-                        f'<div class="detail-markdown md-body">{rendered_issue_md}</div>'
-                        f'<textarea class="detail-md-source hidden" readonly tabindex="-1" aria-hidden="true">{_esc(b_text)}</textarea>',
-                        extra_cls="detail-snapshot",
-                    )
-                    + "</div>"
-                )
+                detail_blocks.append(_render_issue_snapshot_block(b_text, task_state_map=task_state_map))
         else:
             body_ex = str(ctx.get("issue_body_excerpt") or "").strip()
             if body_ex:

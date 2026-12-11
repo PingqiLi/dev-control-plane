@@ -17,6 +17,12 @@ from .common import (
     _truncate_text,
 )
 
+from .prompt_templates import (
+    build_goal_prompt,
+    build_worker_prompt,
+    collect_goal_prompt_targets,
+    render_worker_prompt_modal,
+)
 from .static import asset_url
 
 
@@ -113,72 +119,6 @@ _FOOTER_ICONS: dict[str, str] = {
     ),
 }
 
-
-def build_worker_prompt(
-    active_pid: str,
-    *,
-    default_branch: str = "main",
-    delivery_mode: str = "local_main",
-    has_compound: bool = False,
-    has_goal_catalog: bool = False,
-    has_pre_land_review: bool = False,
-    task_id: str | None = None,
-) -> str:
-    """Build a crisp, project-aware DCP v1.0 execution prompt for short-lived Worker agents."""
-    pid = str(active_pid or "").strip()
-    branch = str(default_branch or "main").strip() or "main"
-    dmode = str(delivery_mode or "local_main").strip().lower()
-    tid = str(task_id or "").strip()
-    target_id = tid or "<TASK_ID>"
-    if tid:
-        step1_head = f"1. 读取项目契约并认领指定任务 `{tid}`"
-        next_line = ""
-    else:
-        step1_head = "1. 读取项目契约并自动领单"
-        next_line = f"   - 获取下一个无冲突任务：`dcp task next --project {pid} --limit 1`（若队列为空直接说明并退出）。\n"
-    compound_line = (
-        "\n   - 若上下文返回 `compound_lessons`，动手前先逐条阅读 `mechanism`/`check`，提交前核对落实。"
-        if has_compound else ""
-    )
-    catalog_line = (
-        "\n   - 严禁在特性提交中修改目标验收目录（目录治理变更必须单独通过 `--catalog-governance-reason` 提交）。"
-        if has_goal_catalog else ""
-    )
-    preland_line = (
-        "\n   - 若合入前预审返回返工意见，先在同一分支修复、复测后再执行 `dcp land --wait`。"
-        if has_pre_land_review else ""
-    )
-    if dmode == "github_pr":
-        land_line = (
-            f"   - 推送分支并创建/更新 PR 后，在任务工作树内执行："
-            f"`dcp land --project {pid} --pr <PR_NUMBER> --task {target_id} --commit HEAD --wait`"
-        )
-    else:
-        land_line = (
-            f"   - 本地 `dcp-local` 检出可直接执行；远端权威库先推送候选提交到分支或 `refs/staging/{target_id}`，"
-            f"再在任务工作树内执行：`dcp land --project {pid} --task {target_id} --commit HEAD --wait`"
-        )
-    return (
-        f"你是 `{pid}` 项目的短生命周期执行 Worker。请严格按以下步骤完成 1 项任务后汇报结果并立即退出：\n\n"
-        f"{step1_head}\n"
-        f"   - 先执行 `dcp guide --project {pid}` 确认项目验证、合入与治理规则。\n"
-        f"{next_line}"
-        f"   - 在独立工作树认领（Codex / Antigravity 自动识别会话 ID；Claude Code 自动读取 `CLAUDE_CODE_SESSION_ID`；"
-        f"其他工具补 `--owner <SESSION_ID>`；已配 `DCP_HARNESS` 可省略 `--harness`）：\n"
-        f"     `dcp task claim --project {pid} --id {target_id} --worktree --harness <HARNESS>`\n"
-        f"   - 进入返回的 `worktree_path` 目录（`cd <worktree_path>`），再读取完整上下文（严禁在主检出目录改代码）：\n"
-        f"     `dcp task context --project {pid} --id {target_id}`\n\n"
-        f"2. 按契约实现与本地自测\n"
-        f"   - 仅在 `owned_paths` 范围内改动，确保新模块真实接入生产运行时入口并逐条满足验收标准（AC）。"
-        f"{compound_line}{catalog_line}\n"
-        f"   - 在任务工作树内运行针对性自测通过后再提交 commit（严禁直接推送 `{branch}`）。\n\n"
-        f"3. 交付合入并确认回执\n"
-        f"{land_line}\n"
-        f"   - 确认 `operation.state == \"succeeded\"` 且任务流转为 `done` 或 `awaiting_acceptance`。{preland_line}\n\n"
-        f"4. 遇阻规范上报（禁止猜测需求或越界修改）\n"
-        f"   - 需求歧义、方案取舍或重试仍失败：执行 `dcp task escalate --project {pid} --id {target_id} --reason \"<原因>\" --question \"<问题>\"`。\n"
-        f"   - 外部条件未就绪：执行 `dcp task block --project {pid} --id {target_id} --reason \"<阻塞与恢复条件>\"` 挂起并释放路径锁。"
-    )
 
 _THEME_ICONS_HTML = (
     '<svg class="theme-icon theme-icon-system" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
@@ -804,17 +744,26 @@ def render_modals(
     active_pid: str,
     new_task_category_html: str,
     edit_task_category_html: str,
-    worker_prompt_template: str,
+    worker_prompt_template: str = "",
     targeted_worker_prompt_template: str = "",
     new_task_track_html: str = "",
     is_github_provider: bool = False,
     auto_close_on_complete: bool = False,
+    goal_prompt_targets: list[dict[str, Any]] | None = None,
+    prompt_kw: dict[str, Any] | None = None,
 ) -> str:
-    """Render the New Task, Edit Task, Complete Confirmation, and Worker Prompt `<dialog>` modals."""
+    """Render the New Task, Edit Task, Complete Confirmation, and Worker/Goal Prompt `<dialog>` modals."""
     gh_complete_wrap_cls = "field field-checkbox" if is_github_provider else "field field-checkbox hidden"
     gh_checked_attr = " checked" if (is_github_provider and auto_close_on_complete) else ""
     gh_default_flag = "1" if (is_github_provider and auto_close_on_complete) else "0"
     gh_provider_flag = "1" if is_github_provider else "0"
+    worker_prompt_modal_html = render_worker_prompt_modal(
+        active_pid=active_pid,
+        worker_prompt_template=worker_prompt_template,
+        targeted_worker_prompt_template=targeted_worker_prompt_template,
+        goal_prompt_targets=goal_prompt_targets,
+        prompt_kw=prompt_kw,
+    )
     return f"""
   <datalist id="priority-presets"><option value="10">P0</option><option value="30">P1</option><option value="60">P2</option><option value="100">P3</option></datalist>
   <dialog id="dlg-requeue-task" class="modal" aria-labelledby="requeue-task-heading">
@@ -975,23 +924,4 @@ def render_modals(
         <button type="button" class="btn btn-ghost js-close-dialog">取消</button>
       </div>
     </form>
-  </dialog>
-
-  <dialog id="dlg-worker-prompt" class="modal" aria-labelledby="worker-prompt-heading">
-    <div class="modal-body">
-      <div class="modal-head">
-        <h2 id="worker-prompt-heading">任务执行者（Worker）指令</h2>
-        <button type="button" class="btn btn-ghost btn-sm js-close-dialog">关闭</button>
-      </div>
-      <p class="muted">新开任意干净会话直接粘贴，自动领取无冲突任务或指定单号按契约执行合入：</p>
-      <label class="worker-prompt-toolbar">
-        <span>指定任务 ID（可选）</span>
-        <input type="text" id="worker-prompt-task-id" class="text-input" placeholder="留空自动领单，例如 CORE-12" autocomplete="off">
-      </label>
-      <pre class="code-box worker-prompt-box" id="worker-prompt-text" data-auto-template="{_esc(worker_prompt_template)}" data-targeted-template="{_esc(targeted_worker_prompt_template or worker_prompt_template)}">{_esc(worker_prompt_template)}</pre>
-      <div class="actions-row">
-        <button type="button" class="btn btn-primary" id="btn-copy-prompt">复制提示词</button>
-        <button type="button" class="btn btn-ghost js-close-dialog">关闭</button>
-      </div>
-    </div>
-  </dialog>"""
+  </dialog>{worker_prompt_modal_html}"""

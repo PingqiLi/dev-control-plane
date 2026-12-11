@@ -226,7 +226,7 @@ def test_worker_prompt_is_v1_accurate_project_aware_and_supports_task_id() -> No
     assert 'id="worker-prompt-task-id"' in html
     assert "data-auto-template=" in html and "data-targeted-template=" in html
     assert "dcp guide --project demo" in html
-    assert "dcp task next --project demo --limit 1" in html
+    assert "dcp task next --project demo --limit 4" in html
     assert "--worktree --harness" in html
     assert "cd &lt;worktree_path&gt;" in html
     assert "dcp task context --project demo --id &lt;TASK_ID&gt;" in html

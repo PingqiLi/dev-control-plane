@@ -368,8 +368,21 @@ def test_card_hygiene_roi_and_run_details(board, monkeypatch):
         for prefix in ("source", "target", "merge", "renew", "reason"):
             assert html.escape(prefix + bad) in view
         for label in ("查看合并建议", "查看续期建议", "30日命中 5 · 一次通过 40%", "30日命中 0 · 一次通过 —",
-                      "低通过率或重复返工</span>", "零命中</span>", "锚点失联 · 暂停注入，待整理</span>", "失锚卡片"):
+                      'title="锚点失联 · 暂停注入，待整理">锚点失联</span>', "失锚卡片"):
             assert label in view
+        payloads = {
+            data["card_id"]: data
+            for raw in re.findall(r'<textarea class="hidden js-solution-card-data"[^>]*>(.*?)</textarea>', view, re.S)
+            for data in (json.loads(html.unescape(raw)),)
+        }
+        assert payloads[cid]["broken"] is True
+        assert payloads[cid]["metrics"] == {
+            "hit_tasks_30d": 5, "first_pass_rate": .4, "low_effectiveness": True, "zero_hit_30d": False,
+        }
+        assert payloads["expired-a"]["expired"] is True
+        assert payloads["expired-a"]["metrics"] == {
+            "hit_tasks_30d": 0, "first_pass_rate": None, "low_effectiveness": False, "zero_hit_30d": True,
+        }
     for prefix in ("path", "test", "card"):
         assert html.escape(prefix + bad) in project_html
     assert XSS not in project_html
@@ -501,11 +514,26 @@ def test_solution_subsystem_and_folded_fields():
     project = {"project_id": "p", "config": {"solutions_dir": "notes/cards"}, "cards": [card]}
     for panel in render_scopes(project, global_cards=[card]):
         article = panel.split('<article class="compound-solution-card')[1].split("</article>")[0]
-        front, spec = article.split('<details class="compound-tech-details"><summary>查看注入细节与触发路径</summary>')
-        assert "parser</span>" in front and "<h3>boundary-check</h3><p>输入缺少边界检查。</p>" in front
-        assert "锚点 · <code>src/parse</code>" in front
+        assert "<details" not in article
+        front, raw_payload = article.split('<textarea class="hidden js-solution-card-data"', 1)
+        payload = json.loads(html.unescape(raw_payload.split(">", 1)[1].split("</textarea>", 1)[0]))
+        assert "parser</span>" in front
+        assert '<h3 class="compound-card-title is-mono">boundary-check</h3>' in front
+        assert '<p class="compound-card-summary">输入缺少边界检查。</p>' in front
+        assert "1 个锚点" in front and "js-open-solution-card" in front
+        assert "锚点 · <code>" not in front
+        # Detailed fields live in the modal payload (and data-search-text), not as cluttered card-face markup.
+        visible_face = front.split(">", 1)[1]
         for field in ("check inputs", "tests/parse", "T-3", "2026-12-01", "2027-01-01", card["rel_path"]):
-            assert field in spec and field not in front
+            assert field not in visible_face
+        assert payload["category_dir"] == "parser"
+        assert payload["check"] == "check inputs"
+        assert payload["applies_to_paths"] == ["src/parse"]
+        assert payload["guard_test"] == "tests/parse"
+        assert payload["evidence_tasks"] == ["T-3"]
+        assert payload["verified_at"] == "2026-12-01"
+        assert payload["expires_at"] == "2027-01-01"
+        assert payload["rel_path"] == card["rel_path"]
 
 
 @pytest.mark.parametrize(("injected", "holdout", "unmatched", "hint"), [
