@@ -57,7 +57,9 @@ def write_card(root, cid, verified="2025-01-15", *, anchors=()):
 
 
 def proposal(kind, title=None):
-    return {"kind": kind, "title": title or kind, "mechanism": "Check inputs", "check": "Run both cases",
+    return {"kind": kind, "title": title or kind,
+            "plain_summary": "Prevent recurring regressions on this module.",
+            "mechanism": "Check inputs", "check": "Run both cases",
             "target_paths": ["src/module.py"], "evidence_tasks": ["T-1"], "rationale": "Observed rejection"}
 
 
@@ -459,10 +461,16 @@ def test_schema_v2_and_legacy_defaults(db):
             assert node["type"] == ["string", "null"]
     strict(c.COMPOUND_DISTILL_SCHEMA)
     schema = c.COMPOUND_DISTILL_SCHEMA["properties"]["proposals"]["items"]
-    assert schema["properties"]["plain_summary"] == {"type": ["string", "null"]}
-    for extra in ({}, {"plain_summary": None}, {"plain_summary": "Owners can rely on the submitted result."}):
-        payload = report(proposal("guard_test") | extra)
-        assert c.validate_compound_distill_report(payload) == payload
+    assert schema["properties"]["plain_summary"] == {"type": "string"}
+    assert "plain_summary" in schema["required"]
+    valid_payload = report(proposal("guard_test") | {"plain_summary": "Owners can rely on the submitted result."})
+    assert c.validate_compound_distill_report(valid_payload) == valid_payload
+    for bad_ps in (None, "", "   ", "x" * 401):
+        with pytest.raises(ValidationError):
+            c.validate_compound_distill_report(report(proposal("guard_test") | {"plain_summary": bad_ps}))
+    missing_ps = {k: v for k, v in proposal("guard_test").items() if k != "plain_summary"}
+    with pytest.raises(ValidationError):
+        c.validate_compound_distill_report(report(missing_ps))
     for field in ("merge_candidates", "renew_candidates"):
         assert field in c.COMPOUND_DISTILL_SCHEMA["required"]
     raw = report(merge_candidates=[MERGE], renew_candidates=[RENEW])
@@ -581,8 +589,11 @@ def test_status_and_overview_project_bounded_task_details_with_one_board_read(db
         board.add_task("demo", TaskSpec(task_id=f"gov-{i:02}", title=title, depends_on=tuple(ids),
                                        context={"kind": "guard_test"}, labels=("compound:governance",)),
                        blocked_reason=reason, now=NOW + (i == 0))
-    proposals = [proposal("guard_test", str(i)) | {"evidence_tasks": ["missing", *ids]} | extra
-                 for i, extra in enumerate(({}, {"plain_summary": None}, {"plain_summary": "Prevent lost updates."}))]
+    proposals = [
+        ({k: v for k, v in proposal("guard_test", str(i)).items() if k != "plain_summary"}
+         | {"evidence_tasks": ["missing", *ids]} | extra)
+        for i, extra in enumerate(({}, {"plain_summary": None}, {"plain_summary": "Prevent lost updates."}))
+    ]
     db.kv_cas_put("demo", "compound", "current", {"pending_proposals": proposals})
 
     reads = []

@@ -105,17 +105,26 @@ def _mechanism_lead(item):
     return first if len(first) <= 120 else first[:119].rstrip() + "…"
 
 
-def _proposal_queue(proposals, cross_project, auto_by_project):
-    pending, history = [], []
-    for item in proposals:
-        target = pending if item.get("status", "pending") == "pending" else history
-        target.append(_proposal(item, cross_project, auto_by_project.get(item["project_id"], False)))
+def _proposal_queue(proposals, cross_project, auto_by_project, now=None):
+    pending_items = [item for item in proposals if item.get("status", "pending") == "pending"]
+    history_items = [item for item in proposals if item.get("status", "pending") != "pending"]
+    # Surface proposals with human-readable summaries first and newest first so legacy backlog cannot bury new output.
+    pending_items.sort(
+        key=lambda item: (
+            not bool((item.get("plain_summary") or "").strip()),
+            -(item.get("recorded_at") or 0),
+        )
+    )
+    pending = [_proposal(item, cross_project, auto_by_project.get(item["project_id"], False), now)
+               for item in pending_items]
+    history = [_proposal(item, cross_project, auto_by_project.get(item["project_id"], False), now)
+               for item in history_items]
     archived = (f'<details><summary>已处理提案 · {len(history)}</summary>{"".join(history)}</details>'
                 if history else "")
     return "".join(pending), archived, len(pending)
 
 
-def _proposal(item, cross_project, auto_governance):
+def _proposal(item, cross_project, auto_governance, now=None):
     pid, kind = item["project_id"], item.get("kind", "")
     status, prop_id = item.get("status", "pending"), item.get("proposal_id")
     actions = ""
@@ -145,9 +154,11 @@ def _proposal(item, cross_project, auto_governance):
     if not lead and (mechanism := _mechanism_lead(item)):
         lead = f'<span class="muted">问题要点：</span>{_esc(mechanism)}'
     summary = f'<p class="compound-plain-summary">{lead}</p>' if lead else ""
+    age_html = (f'<span class="muted">{_esc(_fmt_age(item.get("recorded_at"), now))}</span>'
+                if item.get("recorded_at") is not None and now is not None else "")
     return (f'<article class="compound-proposal-card compound-filter-item" data-project="{_esc(pid)}" '
             f'data-kind="{_esc(kind)}"><div class="compound-meta">{_project_badge(item, cross_project)}'
-            f'{_badge(_KINDS.get(kind, kind))}{state}</div><h3>{_esc(item.get("title"))}</h3>{origin}{summary}'
+            f'{_badge(_KINDS.get(kind, kind))}{state}{age_html}</div><h3>{_esc(item.get("title"))}</h3>{origin}{summary}'
             '<details class="compound-tech-details"><summary>查看执行规格（供接单 Agent）</summary>'
             f'{_details(item, "target_paths", omit=("evidence_tasks",))}</details>{actions}</article>')
 
@@ -230,8 +241,6 @@ def _card(item, cross_project, metrics, broken_ids, directory):
     has_distinct_title = bool(raw_title and cid and raw_title != cid)
     title_cls = "compound-card-title" if has_distinct_title else "compound-card-title is-mono"
     title_html = f'<h3 class="{title_cls}">{_esc(display_title)}</h3>'
-    if has_distinct_title:
-        title_html += f'<p class="compound-card-id"><code>{_esc(cid)}</code></p>'
 
     card_summary = (
         _clean_card_text(item.get("plain_summary") or "")
@@ -577,7 +586,7 @@ def _project_panel(p, now):
     status += _drift_notice(p.get("card_drift", {}).get("broken_anchor_cards", []))
     runs = p.get("recent_runs", [])
     proposal_html, history, pending_count = _proposal_queue(
-        p.get("pending_proposals", []), False, {pid: flags["auto_create_governance_tasks"]})
+        p.get("pending_proposals", []), False, {pid: flags["auto_create_governance_tasks"]}, now)
     if not pending_count:
         reason = (runs[0].get("no_action_reason") or runs[0].get("summary")) if runs else None
         command = (f"dcp compound distill --project {pid} --mode auto" if p.get("enabled") else
@@ -664,7 +673,7 @@ def _global_panel(overview, now):
     telemetry = {p["project_id"]: (*_card_telemetry(p), _solutions_dir(p)) for p in projects}
     pids = list(auto_by_project)
     proposals, runs, cards = (overview.get(k, []) for k in ("global_proposals", "global_runs", "global_cards"))
-    proposal_html, history, pending_count = _proposal_queue(proposals, True, auto_by_project)
+    proposal_html, history, pending_count = _proposal_queue(proposals, True, auto_by_project, now)
     return "".join((
         _section("跨项目蒸馏提案", proposal_html or _empty("暂无待落地提案。"),
                  subtitle="按项目和类型筛选复盘提案，查看摘要与派单进度。",

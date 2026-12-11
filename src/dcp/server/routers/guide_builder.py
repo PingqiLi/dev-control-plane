@@ -4,6 +4,7 @@ import shlex
 
 from ...harnesses import HarnessRegistry
 from ...core.policy import delivery_mode_for
+from ...core.projects import resolve_compound_summary_language, resolve_project_summary_language
 from ...core.review_policy import public_review_settings
 from ...core.tasks import resolve_prefix_for_labels
 from ...core.tasks.path_scope import resolve_path_scope_policy
@@ -44,6 +45,13 @@ def _path_scope_rule(config):
     return ("Only files verified as newly added against the diff base can qualify outside owned_paths: "
             + " or ".join(exceptions) + ". Protected paths, another task's exclusive lease, and exact "
             "shared reservations are excluded.")
+
+
+def _summary_language_meta(config):
+    proj_lang = resolve_project_summary_language(config)
+    comp_lang = resolve_compound_summary_language(config)
+    suffix = f" (compound override: `{comp_lang}`)" if comp_lang != proj_lang else ""
+    return proj_lang, comp_lang, f"- **Summary Language**: `{proj_lang}`{suffix}"
 
 
 def build_guide(spec, prefix_rules, review_gate, *, compact=False):
@@ -143,13 +151,13 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
     )
     harnesses_str = ", ".join(f"`{h}`" for h in harness_options)
     gh_status = "enabled" if github_sync_enabled else "disabled"
+    proj_lang, comp_lang, lang_line = _summary_language_meta(cfg)
     md_lines = [
-        f"# DCP Collaboration Guide: `{pid}`",
-        "",
+        f"# DCP Collaboration Guide: `{pid}`", "",
         f"- **Repo**: `{spec.repository_slug}` | **Branch**: `{spec.default_branch}` | **Provider**: `{spec.provider}` | **Delivery**: `{delivery_mode}`",
         f"- **Task Authority**: `{task_authority}` | **GitHub Sync**: `{gh_status}`, auto_close_on_complete={gh_policy['auto_close_on_complete']} (default False)",
         f"- **Category Labels -> Prefix**: {prefix_summary}",
-        f"- **Allowed Harnesses**: {harnesses_str}",
+        f"- **Allowed Harnesses**: {harnesses_str}", lang_line,
         "- Codex and Antigravity claims automatically use the current session ID. Other harnesses require `--owner`.",
     ]
     if compact:
@@ -349,7 +357,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "task_authority": task_authority,
         "github_sync_enabled": github_sync_enabled,
         "github_sync_auto_pull": github_sync_auto_pull,
-        "delivery_mode": delivery_mode,
+        "delivery_mode": delivery_mode, "summary_language": proj_lang, "compound_summary_language": comp_lang,
         "category_labels": category_labels,
         "harness_options": harness_options,
         "goal_catalog_policy": goal_catalog_policy,

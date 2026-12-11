@@ -368,6 +368,38 @@ def is_git_backup_enabled(config: dict[str, Any] | None) -> bool:
     return resolve_git_backup_config(config)["enabled"]
 
 
+DEFAULT_SUMMARY_LANGUAGE = "en"
+_BCP47_TAG_RE = re.compile(
+    r"^[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|\d{3}))?(?:-(?:[A-Za-z0-9]{5,8}|\d[A-Za-z0-9]{3}))*$"
+)
+
+
+def validate_language_tag(raw: Any, label: str = "summary_language") -> str:
+    """Validate and canonicalize a BCP-47 language tag (e.g. 'en', 'zh-CN', 'ja')."""
+    tag = check_text(raw, label, max_len=32, allow_whitespace=False)
+    require(_BCP47_TAG_RE.fullmatch(tag) is not None, f"{label} must be a valid BCP-47 language tag (e.g. en, zh-CN)")
+    parts = tag.split("-")
+    canonical = [parts[0].lower()]
+    for part in parts[1:]:
+        if len(part) == 4 and part.isalpha():
+            canonical.append(part.capitalize())
+        elif len(part) == 2 and part.isalpha():
+            canonical.append(part.upper())
+        else:
+            canonical.append(part.lower())
+    return "-".join(canonical)
+
+
+def resolve_project_summary_language(config: dict[str, Any] | None) -> str:
+    """Resolve the project-level human summary language (open-source default: 'en')."""
+    if isinstance(config, dict):
+        for key in ("summary_language", "language"):
+            raw = config.get(key)
+            if raw is not None and (not isinstance(raw, str) or raw.strip()):
+                return validate_language_tag(raw, f"config.{key}")
+    return DEFAULT_SUMMARY_LANGUAGE
+
+
 COMPOUND_SUBFEATURES: tuple[str, ...] = ("collect", "distill", "inject_author", "inject_review")
 _COMPOUND_INT_LIMITS = {
     # default, minimum, maximum
@@ -397,6 +429,7 @@ _COMPOUND_DEFAULTS = {
     **{k: bounds[0] for k, bounds in _COMPOUND_INT_LIMITS.items()},
     "solutions_dir": "docs/solutions",
     "test_conventions_path": None,
+    "summary_language": None,
     "fast_done_ratio": 0.3,
     "reviewer_profile": None,
     "governance_labels": None,
@@ -434,6 +467,8 @@ def validate_compound_config(raw: Any) -> dict[str, Any]:
         out["solutions_dir"] = _compound_relative_path(obj["solutions_dir"], "solutions_dir")
     if obj.get("test_conventions_path") is not None:
         out["test_conventions_path"] = _compound_relative_path(obj["test_conventions_path"], "test_conventions_path")
+    if obj.get("summary_language") is not None:
+        out["summary_language"] = validate_language_tag(obj["summary_language"], "config.compound.summary_language")
     if obj.get("reviewer_profile") is not None:
         out["reviewer_profile"] = check_text(obj["reviewer_profile"], "config.compound.reviewer_profile",
                                              max_len=80, allow_whitespace=False)
@@ -459,6 +494,14 @@ def resolve_compound_config(config: dict[str, Any] | None) -> dict[str, Any]:
     return _COMPOUND_DEFAULTS | validate_compound_config(config["compound"])
 
 
+def resolve_compound_summary_language(config: dict[str, Any] | None) -> str:
+    """Resolve effective compound human summary language: compound override -> project -> 'en'."""
+    override = resolve_compound_config(config).get("summary_language")
+    if override:
+        return str(override)
+    return resolve_project_summary_language(config)
+
+
 def is_compound_enabled(config: dict[str, Any] | None) -> bool:
     return resolve_compound_config(config)["enabled"] is True
 
@@ -472,6 +515,9 @@ def is_compound_subfeature_enabled(config: dict[str, Any] | None, feature: str) 
 def _validate_project_config(config: dict[str, Any], provider: str, adapter: str) -> dict[str, Any]:
     validate_policy(config, provider, adapter)
     result = dict(config)
+    for lang_key in ("summary_language", "language"):
+        if lang_key in result and result[lang_key] is not None:
+            result[lang_key] = validate_language_tag(result[lang_key], f"config.{lang_key}")
     if "compound" in result:
         result["compound"] = validate_compound_config(result["compound"])
     if "patrol" in result:

@@ -11,7 +11,9 @@ from typing import Any
 
 from dcp.core.db import StateDB
 from dcp.core.errors import ConflictError
-from dcp.core.projects import ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config
+from dcp.core.projects import (
+    ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config, resolve_compound_summary_language,
+)
 from dcp.core.schema import check_exact_keys, require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
 from dcp.pipeline.patrol_signals import extract_historical_patterns
@@ -517,7 +519,7 @@ _STRINGS = {"type": "array", "items": _STRING}
 _PROPOSAL = _object_schema({
     "kind": {"type": "string", "enum": ["solution_card", "guard_test", "rubric_update", "process_fix"]},
     "title": _STRING,
-    "plain_summary": _OPT_STRING,
+    "plain_summary": _STRING,
     "target_paths": _STRINGS,
     "mechanism": _STRING,
     "check": _STRING,
@@ -577,6 +579,12 @@ def _normalized_distill_report(raw: Any) -> dict[str, Any]:
     require(isinstance(raw, dict), "report must be a JSON object")
     report = {"merge_candidates": [], "renew_candidates": [], **raw}
     _check_report_field(report, COMPOUND_DISTILL_SCHEMA, "report")
+    for idx, proposal in enumerate(report["proposals"]):
+        require(bool(proposal["title"].strip()), f"report.proposals[{idx}].title must be non-empty")
+        plain = proposal["plain_summary"]
+        require(isinstance(plain, str) and bool(plain.strip()),
+                f"report.proposals[{idx}].plain_summary must be a non-empty string")
+        require(len(plain.strip()) <= 400, f"report.proposals[{idx}].plain_summary exceeds 400 characters")
     for candidate in report["merge_candidates"]:
         ids = candidate["source_card_ids"]
         require(len(set(ids)) >= 2 and all(cid.strip() for cid in ids),
@@ -679,6 +687,7 @@ def build_compound_distill_dossier(
              for c in loaded["cards"] if c.status == "active"]
     body = {
         "project_id": spec.project_id, "mode": mode,
+        "summary_language": resolve_compound_summary_language(spec.config),
         "cases": _case_batch(tasks, state["pending_evidence"], mode, cfg["max_cases_per_batch"]),
         "card_drift": {key: drift[key][:20] for key in ("broken_anchor_cards", "crowded_dirs")},
         "roi_summary": {**_cohort_totals([roi]), **{key: roi.get(key, [])[:20]

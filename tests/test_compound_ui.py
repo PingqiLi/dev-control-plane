@@ -51,7 +51,9 @@ def record(db, spec, when, label):
     return record_compound_distill_run(db, spec, {
         "mode": "fast", "summary": "run-" + label, "retire_candidates": [
             {"card_id": "old-card", "recommended_status": "superseded", "reason": "covered", "superseded_by": "new-card"},
-        ], "proposals": [{"kind": "guard_test", "title": "proposal-" + label + XSS, "mechanism": XSS,
+        ], "proposals": [{"kind": "guard_test", "title": "proposal-" + label + XSS,
+                          "plain_summary": "Prevent parser failures on edge inputs.",
+                          "mechanism": XSS,
                           "check": "Check boundaries", "target_paths": ["src/parser.py"],
                           "evidence_tasks": ["T-1"], "rationale": "Prevent recurrence"}],
     }, dossier_sha256=digest, now=when)

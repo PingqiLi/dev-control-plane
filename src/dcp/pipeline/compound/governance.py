@@ -12,8 +12,11 @@ from typing import Any
 
 from dcp.core.db import StateDB
 from dcp.core.errors import ConflictError, NotFoundError, ValidationError
-from dcp.core.projects import COMPOUND_SUBFEATURES, ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config
-from dcp.core.schema import require, sha256_json
+from dcp.core.projects import (
+    COMPOUND_SUBFEATURES, ProjectSpec, is_compound_subfeature_enabled,
+    resolve_compound_config, resolve_compound_summary_language,
+)
+from dcp.core.schema import check_exact_keys, require, sha256_json
 from dcp.core.tasks import TaskBoard, TaskSpec, resolve_prefix_for_labels
 from dcp.pipeline.goal_catalog import resolve_goal_catalog_track_policy, resolve_task_track_label
 from .cadence import (
@@ -109,13 +112,26 @@ def _create_task(
     return {**receipt, "task": task.to_dict()}
 
 
-_CARD_AC = ("Each added or renewed Markdown card has valid frontmatter with id, status, mechanism, check, "
-            "narrow applies_to_paths and an ISO verified_at date.")
-_LOAD_AC = "Run load_compound_cards against the updated repository and verify all changed cards parse without errors."
+def card_acceptance_criteria(config: dict[str, Any] | None = None) -> str:
+    lang = resolve_compound_summary_language(config)
+    return (
+        f"Each added or renewed Markdown card has valid frontmatter with id, status, title, plain_summary "
+        f"(written in BCP-47 language '{lang}' as 1–2 plain-language sentences without internal symbol names "
+        f"or temporary/mock filenames), mechanism, check, narrow applies_to_paths and an ISO verified_at date."
+    )
+
+
+_CARD_AC = card_acceptance_criteria(None)
+_LOAD_AC = (
+    "Run load_compound_cards(..., require_human_summary=True) (or `dcp compound cards --strict`) "
+    "against the updated repository and verify all changed cards parse without errors."
+)
 
 
 def _proposal_description(p: dict) -> str:
-    return (f"{p['title']}\nMechanism: {p['mechanism']}\nCheck: {p['check']}\n"
+    plain = (p.get("plain_summary") or "").strip()
+    plain_line = f"Plain summary: {plain}\n" if plain else ""
+    return (f"{p['title']}\n{plain_line}Mechanism: {p['mechanism']}\nCheck: {p['check']}\n"
             f"Applies to: {', '.join(p['target_paths'])}\nEvidence: {', '.join(p['evidence_tasks'])}\n"
             f"Rationale: {p['rationale']}")
 
@@ -171,7 +187,12 @@ def _adopt_proposals(
     if docs:
         directory = cfg["solutions_dir"]
         paths = [f"{directory}/{proposal_id}.md"]
-        acceptance = [_CARD_AC, _LOAD_AC, proposal["check"]]
+        lang = resolve_compound_summary_language(spec.config)
+        description += (
+            f"\n\nHuman-readable frontmatter language (BCP-47): `{lang}`. "
+            "Populate frontmatter `title` and `plain_summary` in this language while keeping machine fields exact."
+        )
+        acceptance = [card_acceptance_criteria(spec.config), _LOAD_AC, proposal["check"]]
     else:
         paths = proposal["target_paths"]
         if len(proposals) > 1:
@@ -210,6 +231,72 @@ def dismiss_compound_proposal(
         proposal = _pending_proposal(state, proposal_id)
         _, receipt = _dismiss_in_tx(db, conn, spec.project_id, version, state, proposal, reason[:300], actor, ts)
     return receipt
+
+
+def backfill_compound_proposal_summaries(
+    db: StateDB, spec: ProjectSpec, updates: Sequence[dict[str, Any]], *,
+    overwrite: bool = False, actor: str = "operator", now: float | None = None,
+) -> dict[str, Any]:
+    """Backfill human-readable plain_summary (and optional title) on stored pending proposals."""
+    require(isinstance(updates, list) and 1 <= len(updates) <= 50, "updates must be a list of 1..50 items")
+    require(isinstance(overwrite, bool), "overwrite must be a boolean")
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, raw in enumerate(updates):
+        item = check_exact_keys(raw, {"proposal_id", "plain_summary"}, f"updates[{idx}]", optional={"title"})
+        pid_val = item["proposal_id"]
+        plain_val = item["plain_summary"]
+        require(isinstance(pid_val, str) and bool(pid_val.strip()), f"updates[{idx}].proposal_id must be non-empty")
+        require(isinstance(plain_val, str) and bool(plain_val.strip()),
+                f"updates[{idx}].plain_summary must be a non-empty string")
+        plain = plain_val.strip()
+        require(len(plain) <= 400, f"updates[{idx}].plain_summary exceeds 400 characters")
+        pid_key = pid_val.strip()
+        require(pid_key not in seen_ids, f"duplicate proposal_id in backfill batch: {pid_key}")
+        seen_ids.add(pid_key)
+        entry: dict[str, Any] = {"proposal_id": pid_key, "plain_summary": plain}
+        if "title" in item and item["title"] is not None:
+            title_val = item["title"]
+            require(isinstance(title_val, str) and bool(title_val.strip()),
+                    f"updates[{idx}].title must be a non-empty string")
+            title = title_val.strip()
+            require(len(title) <= 200, f"updates[{idx}].title exceeds 200 characters")
+            entry["title"] = title
+        normalized.append(entry)
+
+    ts = time.time() if now is None else now
+    updated: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    with db.write() as conn:
+        version, state = load_compound_state(db, spec.project_id)
+        by_id = {p["proposal_id"]: p for p in state["pending_proposals"]}
+        for entry in normalized:
+            if entry["proposal_id"] not in by_id:
+                raise NotFoundError(f"compound proposal not found: {entry['proposal_id']}")
+        for entry in normalized:
+            prop = by_id[entry["proposal_id"]]
+            status = prop.get("status", "pending")
+            if status != "pending":
+                skipped.append({"proposal_id": entry["proposal_id"], "reason": f"status_{status}"})
+                continue
+            existing_plain = (prop.get("plain_summary") or "").strip()
+            if existing_plain and not overwrite:
+                skipped.append({"proposal_id": entry["proposal_id"], "reason": "already_has_plain_summary"})
+                continue
+            prop["plain_summary"] = entry["plain_summary"]
+            rec: dict[str, Any] = {"proposal_id": entry["proposal_id"], "plain_summary": entry["plain_summary"]}
+            if "title" in entry:
+                prop["title"] = entry["title"]
+                rec["title"] = entry["title"]
+            updated.append(rec)
+        if updated:
+            entity_id = updated[0]["proposal_id"] if len(updated) == 1 else f"batch:{len(updated)}"
+            _persist(
+                db, conn, spec.project_id, version, state, "proposal_summaries_backfilled", entity_id,
+                actor, ts, {"updated_ids": [u["proposal_id"] for u in updated],
+                            "updated_count": len(updated), "overwrite": overwrite},
+            )
+    return {"project_id": spec.project_id, "updated_count": len(updated), "updated": updated, "skipped": skipped}
 
 
 def _dismiss_in_tx(db, conn, pid, version, state, proposal, reason, actor, ts):
@@ -286,9 +373,16 @@ def create_compound_curate_task(
 
 def _submit_curation(db, spec, version, state, items, *, enforce_budget, actor, ts):
     directory = resolve_compound_config(spec.config)["solutions_dir"]
+    lang = resolve_compound_summary_language(spec.config)
+    desc = (
+        _curation_description(items)
+        + f"\n\nHuman-readable frontmatter language (BCP-47): `{lang}`. "
+        "Ensure every added or renewed card includes concise `title` and `plain_summary` in this language."
+    )
     return _create_task(db, spec, version, state, title="Curate compound solution cards",
-                        description=_curation_description(items), paths=[f"{directory}/"],
-                        acceptance=[_CARD_AC, _LOAD_AC, "Verify repaired anchors and guard tests exist."],
+                        description=desc, paths=[f"{directory}/"],
+                        acceptance=[card_acceptance_criteria(spec.config), _LOAD_AC,
+                                    "Verify repaired anchors and guard tests exist."],
                         context={"kind": "curate"}, proposals=items["solution_cards"], is_docs_only=True,
                         enforce_budget=enforce_budget, actor=actor, ts=ts,
                         receipt={"bundled_counts": {k: len(v) for k, v in items.items()}})
@@ -536,12 +630,14 @@ def build_compound_status_view(
                 "cards": [{**card.to_dict(), "project_id": spec.project_id,
                            "expired": card.is_expired(ts, default_review_days=days)} for card in loaded["cards"]],
                 "invalid_cards": loaded["invalid_cards"],
+                "missing_human_summary_cards": loaded.get("missing_human_summary_cards", []),
             }
     tasks = TaskBoard(db).list_tasks(spec.project_id)
     task_map = {t.task_id: t for t in tasks}
     open_tasks = sorted(filter(_is_open_governance, tasks), key=lambda t: (t.created_at, t.task_id))
     return {
         "project_id": spec.project_id, "enabled": cfg["enabled"], "config": cfg,
+        "summary_language": resolve_compound_summary_language(spec.config),
         "effective": {key: cfg["enabled"] and cfg[key] for key in COMPOUND_SUBFEATURES},
         **(index if include_cards else {}),
         "triggers": evaluate_compound_triggers(state, spec.config, now=ts),

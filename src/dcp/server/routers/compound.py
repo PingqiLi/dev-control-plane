@@ -11,10 +11,12 @@ from ...core.projects import (
     is_compound_enabled,
     is_compound_subfeature_enabled,
     resolve_compound_config,
+    resolve_compound_summary_language,
 )
 from ...core.schema import check_exact_keys, loads_strict_json, require
 from ...pipeline.compound import (
     adopt_compound_proposal,
+    backfill_compound_proposal_summaries,
     build_compound_distill_dossier,
     build_compound_global_overview,
     build_compound_status_view,
@@ -66,6 +68,13 @@ def append_compound_guide_rule(rules: list[str], config: dict[str, Any], command
             f"After claiming a task, read `compound_lessons` in `{commands['context']}`. Use each lesson's "
             f"`mechanism` and `check` as guardrails before coding and verify them before `{commands['land']}`. "
             "Consult `compound_more_cards` when touching overlapping modules."
+        )
+    if is_compound_enabled(config):
+        lang = resolve_compound_summary_language(config)
+        rules.append(
+            f"Compound human-readable fields (`title` and `plain_summary` on solution cards and proposals) must use "
+            f"BCP-47 language `{lang}` in concise plain language without internal symbol names or mock/temp filenames; "
+            "keep machine fields (`id`, `applies_to_paths`, `code_anchors`, `guard_test`, `mechanism`, `check`) exact."
         )
 
 
@@ -125,16 +134,20 @@ class CompoundRouterMixin:
         proj = self.projects.get(pid)
         config = proj.spec.config
         cfg = resolve_compound_config(config)
-        loaded = load_compound_cards(proj.spec)
+        strict = str(query.get("strict") or "").strip().lower() in ("1", "true", "yes")
+        loaded = load_compound_cards(proj.spec, require_human_summary=strict)
         result = {
             "project_id": pid,
             "enabled": is_compound_enabled(config),
             "effective": {k: is_compound_subfeature_enabled(config, k) for k in COMPOUND_SUBFEATURES},
+            "summary_language": resolve_compound_summary_language(config),
+            "strict": strict,
             "solutions_dir": cfg["solutions_dir"],
             "source": loaded["source"],
             "tree_oid": loaded["tree_oid"],
             "error": loaded["error"],
             "invalid_cards": loaded["invalid_cards"],
+            "missing_human_summary_cards": loaded.get("missing_human_summary_cards", []),
             "cards": [
                 {**card.to_dict(), "expired": card.is_expired(default_review_days=cfg["card_review_days"])}
                 for card in loaded["cards"]
@@ -177,6 +190,19 @@ class CompoundRouterMixin:
         pid = params["pid"]
         principal = self._authenticate(headers, "tasks:write", pid)
         return HttpResponse(200, self._compound_dismiss(pid, params["prop_id"], raw_body, principal.name or "compound-api"))
+
+    def _handle_compound_backfill_proposals(self, params, raw_body, headers, query) -> HttpResponse:
+        pid = params["pid"]
+        principal = self._authenticate(headers, "tasks:write", pid)
+        body = check_exact_keys(
+            loads_strict_json(raw_body), {"updates"}, "compound proposal backfill", optional={"overwrite"},
+        )
+        overwrite = body.get("overwrite", False)
+        require(isinstance(overwrite, bool), "overwrite must be a boolean")
+        proj = self.projects.get(pid)
+        return HttpResponse(200, backfill_compound_proposal_summaries(
+            self.db, proj.spec, body["updates"], overwrite=overwrite, actor=principal.name or "compound-api",
+        ))
 
     def _handle_compound_curate(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]

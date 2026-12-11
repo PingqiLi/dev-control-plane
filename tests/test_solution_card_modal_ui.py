@@ -113,11 +113,12 @@ def test_compact_card_face_human_title_clean_summary_and_strict_csp():
     articles = re.findall(r'<article class="compound-solution-card\b.*?</article>', project_part, re.S)
     assert len(articles) == 2
 
-    # Card 1: human-readable title + compact monospace card_id underneath + cleaned summary + compact footer
+    # Card 1: human-readable title + cleaned summary + compact footer (English slug card_id lives inside detail modal)
     card1 = articles[0]
     face1 = card1.split('<textarea class="hidden js-solution-card-data"', 1)[0].split(">", 1)[1]
     assert '<h3 class="compound-card-title">保留升级任务的路径锁不变量</h3>' in face1
-    assert '<p class="compound-card-id"><code>preserve-claim-invariants</code></p>' in face1
+    assert "compound-card-id" not in face1
+    assert "preserve-claim-invariants" not in face1
     assert '<p class="compound-card-summary">升级任务保留租约时必须同步更新路径锁与过期清理。</p>' in face1
     assert "## Context" not in face1
     assert "## Invariant" not in face1

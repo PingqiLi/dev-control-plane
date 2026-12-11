@@ -61,6 +61,16 @@ class CompoundCard:
     code_anchors: tuple[str, ...] = ()
     summary: str = ""
     card_version: str | None = None
+    title: str | None = None
+    plain_summary: str | None = None
+
+    def missing_human_fields(self) -> list[str]:
+        missing: list[str] = []
+        if not (self.title or "").strip():
+            missing.append("title")
+        if not (self.plain_summary or "").strip():
+            missing.append("plain_summary")
+        return missing
 
     def is_expired(self, now: float | None = None, *, default_review_days: int = 30) -> bool:
         expiry = (_iso_timestamp(self.expires_at) if self.expires_at is not None
@@ -124,7 +134,7 @@ def _frontmatter_value(text: str) -> Any:
 
 
 def parse_compound_card_markdown(
-    text: str, *, rel_path: str, default_review_days: int = 30,
+    text: str, *, rel_path: str, default_review_days: int = 30, require_human_summary: bool = False,
 ) -> tuple[CompoundCard | None, list[str]]:
     try:
         require(isinstance(text, str), "card must be Markdown text")
@@ -153,6 +163,13 @@ def parse_compound_card_markdown(
         require(fields["status"] in COMPOUND_CARD_STATUSES, "invalid status")
         for key, cap in (("mechanism", 300), ("check", 400)):
             require(len(fields[key]) <= cap, f"{key} exceeds {cap} characters")
+        for key, cap in (("title", 160), ("plain_summary", 400)):
+            if key in fields and fields[key] is not None:
+                require(isinstance(fields[key], str) and fields[key].strip(), f"{key} must be non-empty text")
+                fields[key] = fields[key].strip()
+                require(len(fields[key]) <= cap, f"{key} exceeds {cap} characters")
+            elif require_human_summary:
+                require(False, f"{key} must be non-empty text")
         paths = fields.get("applies_to_paths")
         require(isinstance(paths, list) and paths and all(is_narrow_compound_path(p) for p in paths),
                 "applies_to_paths must contain only narrow paths")
@@ -174,6 +191,8 @@ def parse_compound_card_markdown(
             code_anchors=tuple(fields.get("code_anchors", ())),
             card_version=hashlib.sha256(text.encode("utf-8")).hexdigest(),
             summary="\n".join(lines[end + 1:]).strip()[:300],
+            title=fields.get("title"),
+            plain_summary=fields.get("plain_summary"),
         ), []
     except (ValidationError, ValueError, OverflowError) as exc:
         return None, [str(exc)]
@@ -331,6 +350,7 @@ def scan_compound_card_drift(
 
 def load_compound_cards(
     spec: ProjectSpec, *, repo_dir: str | Path | None = None, now: float | None = None,
+    require_human_summary: bool = False,
 ) -> dict[str, Any]:
     cfg = resolve_compound_config(spec.config)
     source = None
@@ -355,12 +375,12 @@ def load_compound_cards(
                         stat = path.stat()
                         signature.append((path.relative_to(directory).as_posix(), stat.st_mtime_ns, stat.st_size))
             signature.sort()
-            key = (str(directory), tuple(signature), days)
+            key = (str(directory), tuple(signature), days, require_human_summary)
         else:
             source = "git"
             tree_ref = "HEAD^{tree}" if solutions == "." else f"HEAD:{solutions}"
             oid = _git(repo, "rev-parse", "--verify", tree_ref).strip()
-            key = (str(repo), solutions, oid, days)
+            key = (str(repo), solutions, oid, days, require_human_summary)
 
         with _CACHE_LOCK:
             cached = _CARD_CACHE.get(key)
@@ -378,7 +398,9 @@ def load_compound_cards(
                 raw = ((directory / rel).read_text(encoding="utf-8") if oid is None
                        else _git(repo, "cat-file", "-p", f"{oid}:{rel}"))
                 card_path = (PurePosixPath(solutions) / rel).as_posix()
-                card, errors = parse_compound_card_markdown(raw, rel_path=card_path, default_review_days=days)
+                card, errors = parse_compound_card_markdown(
+                    raw, rel_path=card_path, default_review_days=days, require_human_summary=require_human_summary,
+                )
                 if card is None:
                     invalid.append((card_path, tuple(errors)))
                 else:
@@ -388,11 +410,18 @@ def load_compound_cards(
                 _CARD_CACHE[key] = cached
                 if len(_CARD_CACHE) > 64:
                     _CARD_CACHE.popitem(last=False)
-        return {"cards": list(cached[0]), "invalid_cards": [
+        loaded_cards = list(cached[0])
+        missing_human = [
+            {"card_id": c.card_id, "rel_path": c.rel_path, "missing_fields": c.missing_human_fields()}
+            for c in loaded_cards
+            if c.missing_human_fields()
+        ]
+        return {"cards": loaded_cards, "invalid_cards": [
             {"path": path, "errors": list(errors)} for path, errors in cached[1]
-        ], "source": source, "tree_oid": oid, "error": None}
+        ], "missing_human_summary_cards": missing_human, "source": source, "tree_oid": oid, "error": None}
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, TypeError) as exc:
-        return {"cards": [], "invalid_cards": [], "source": source, "tree_oid": None, "error": str(exc)}
+        return {"cards": [], "invalid_cards": [], "missing_human_summary_cards": [],
+                "source": source, "tree_oid": None, "error": str(exc)}
 
 
 def _json_size(value: Any) -> int:
@@ -507,7 +536,7 @@ def match_compound_cards_for_task(
             if _json_size([*lessons, guarded]) <= budget:
                 lesson = guarded
         heading = next((line[2:].strip() for line in card.summary.splitlines() if line.startswith("# ")), "")
-        mounts.append({"id": card.card_id, "title": heading or card.card_id, "matched_paths": sorted(paths)[:8],
+        mounts.append({"id": card.card_id, "title": card.title or heading or card.card_id, "matched_paths": sorted(paths)[:8],
                        "path": card.rel_path, "check": lesson["check"]})
         versions[card.card_id] = card.card_version or sha256_json(card.to_dict())
         lessons.append(lesson)

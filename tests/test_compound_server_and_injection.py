@@ -411,7 +411,8 @@ def test_compound_scopes_and_audit_actor(app):
 def test_compound_governance_lifecycle(app, prefix):
     configure(app, enabled=True, distill=True, max_open_governance_tasks=0)
     proposals = [
-        {"kind": kind, "title": title, "target_paths": [OWNED_PATH], "mechanism": "Validate input",
+        {"kind": kind, "title": title, "plain_summary": "Prevent recurring parser edge-case failures.",
+         "target_paths": [OWNED_PATH], "mechanism": "Validate input",
          "check": "Exercise empty input", "evidence_tasks": ["T-1"], "rationale": "Repeated parser failure"}
         for kind, title in [("guard_test", "Add parser regression"), ("process_fix", "Change process"),
                             ("solution_card", "Document parser check")]

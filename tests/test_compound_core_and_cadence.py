@@ -315,7 +315,9 @@ def test_dual_loop_boundaries():
 
 def report(mode="fast", refs=None):
     proposals = [] if refs is None else [{
-        "kind": "guard_test", "title": "Enforce invariant", "target_paths": ["src/pkg/"],
+        "kind": "guard_test", "title": "Enforce invariant",
+        "plain_summary": "Prevent invalid inputs from silently passing validation.",
+        "target_paths": ["src/pkg/"],
         "mechanism": "check input", "check": "exercise both branches", "evidence_tasks": refs,
         "rationale": "regression",
     }]
@@ -533,7 +535,8 @@ def test_distill_schema_satisfies_openai_strict_structured_output_rules():
     strict_payload = {
         "mode": "fast", "summary": "ok", "no_action_reason": None, "dossier_sha256": None,
         "proposals": [{
-            "kind": "solution_card", "title": "t", "target_paths": ["src/dcp/core/db.py"],
+            "kind": "solution_card", "title": "t", "plain_summary": "Keep database invariants intact.",
+            "target_paths": ["src/dcp/core/db.py"],
             "mechanism": "m", "check": "c", "evidence_tasks": ["T-1"], "rationale": "r", "card_id": None,
         }],
         "retire_candidates": [{

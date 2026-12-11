@@ -44,7 +44,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `verify` | Queue exact-commit verification | — |
 | `schedule` | Manage recurring project schedules (e.g. daily/idle full test runs) | `list`, `upsert`, `delete` |
 | `patrol` | Inspect current board health | `status`, `run` |
-| `compound` | Manage solution cards and distill project evidence | `status`, `cards`, `collect`, `toggle`, `distill`, `curate`, `adopt`, `dismiss` |
+| `compound` | Manage solution cards and distill project evidence | `status`, `cards`, `collect`, `toggle`, `distill`, `curate`, `adopt`, `dismiss`, `backfill-proposals` |
 | `deliver` | Queue fenced delivery (verify + gate + atomic cas merge) | — |
 | `land` | Submit a candidate for verified delivery | — |
 | `task` | Multi-agent task dag & path-lease blackboard | `decision`, `add`, `show`, `update`, `list`, `consolidate`, `note`, `next`, `wait`, `context`, `claim`, `heartbeat`, `ack`, `release-paths`, `complete`, `cancel`, `requeue`, `block`, `unblock`, `escalate`, `evidence-wait`, `rebuttal`, `sync-github`, `progress` |

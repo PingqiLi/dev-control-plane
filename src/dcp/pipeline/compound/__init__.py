@@ -15,7 +15,7 @@ from .cadence import (
     evaluate_compound_triggers, validate_compound_distill_report,
 )
 from .governance import (
-    adopt_compound_proposal, build_compound_global_overview, build_compound_status_view,
-    collect_compound_signals, create_compound_curate_task, dismiss_compound_proposal,
-    drain_pending_compound_governance, record_compound_distill_run,
+    adopt_compound_proposal, backfill_compound_proposal_summaries, build_compound_global_overview,
+    build_compound_status_view, card_acceptance_criteria, collect_compound_signals, create_compound_curate_task,
+    dismiss_compound_proposal, drain_pending_compound_governance, record_compound_distill_run,
 )

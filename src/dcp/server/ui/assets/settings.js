@@ -560,6 +560,9 @@
       for (const field of draft.elements) {
         if (field.type === "checkbox" && field.checked !== field.defaultChecked) changes[field.name] = field.checked;
         if (field.name === "task_display_prefixes" && field.value !== field.defaultValue) changes[field.name] = readPrefixes(field.value);
+        if ((field.name === "summary_language" || field.name === "compound.summary_language") && field.value.trim() !== field.defaultValue.trim()) {
+          changes[field.name] = field.value.trim();
+        }
       }
       if (!Object.keys(changes).length) return "没有配置变更";
       const data = await request(base + "/settings/patch-preview", {changes});

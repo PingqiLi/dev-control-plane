@@ -13,7 +13,8 @@ from urllib.parse import urlsplit, urlunsplit
 from ...core.policy import effective_config
 from ...core.projects import (
     COMPOUND_SUBFEATURES, ProjectSpec, project_repo_targets, resolve_compound_config,
-    resolve_git_backup_config, resolve_operator_notify_config,
+    resolve_compound_summary_language, resolve_git_backup_config, resolve_operator_notify_config,
+    resolve_project_summary_language, validate_language_tag,
 )
 from ...core.schema import require
 from ...core.review_policy import candidate_reviewer_config
@@ -132,6 +133,34 @@ def prepare_draft(project, changes):
                 config.pop(key, None)
             rendered_changes[key] = normalized
             continue
+        if key == "summary_language":
+            if "summary_language" in config:
+                old[key] = config["summary_language"]
+            elif "language" in config:
+                old[key] = config["language"]
+            if value is None or (isinstance(value, str) and not value.strip()):
+                config.pop("summary_language", None)
+                config.pop("language", None)
+            else:
+                tag = validate_language_tag(value, "config.summary_language")
+                config["summary_language"] = tag
+                rendered_changes[key] = tag
+            continue
+        if key == "compound.summary_language":
+            base = dict(config.get("compound") or {})
+            if base.get("summary_language"):
+                old[key] = base["summary_language"]
+            if value is None or (isinstance(value, str) and not value.strip()):
+                base.pop("summary_language", None)
+                if base:
+                    config["compound"] = base
+                else:
+                    config.pop("compound", None)
+            else:
+                tag = validate_language_tag(value, "config.compound.summary_language")
+                config["compound"] = {**base, "summary_language": tag}
+                rendered_changes[key] = tag
+            continue
         require(key in TOGGLES and type(value) is bool, "only supported settings toggles may be changed")
         section, field = key.split(".")
         base = config.get(section, {})
@@ -220,6 +249,10 @@ def project_settings(app, project):
     for key, val in pick(project.to_dict(), "project_id provider host repository_slug default_branch adapter state updated_at").items():
         add("overview", key, val, "Core")
     policy("overview", "delivery_mode", cfg["delivery_mode"])
+    proj_lang = resolve_project_summary_language(cfg)
+    proj_lang_src = ("注册配置与默认策略" if any(spec.config.get(k) for k in ("summary_language", "language"))
+                     else "默认策略")
+    add("overview", "summary_language", proj_lang, proj_lang_src)
     linked = manifest_linked(spec)
     add("overview", "manifest_linked", linked, "Git")
     rows = [pick(r, "label prefix") for r in cfg.get("task_display_prefixes", []) if isinstance(r, dict)]
@@ -266,7 +299,10 @@ def project_settings(app, project):
     policy("patrol", "patrol", {"enabled": False, "interval_seconds": 300, "stale_acceptance_seconds": 1800,
                                 "debounce_seconds": 180, **pick(cfg.get("patrol", {}), "enabled interval_seconds stale_acceptance_seconds debounce_seconds")})
     compound = resolve_compound_config(cfg)
-    policy("patrol", "compound", {k: v for k, v in compound.items() if type(v) in (bool, float, int)})
+    compound_public = {k: v for k, v in compound.items() if type(v) in (bool, float, int)}
+    compound_public["summary_language"] = resolve_compound_summary_language(cfg)
+    compound_public["summary_language_override"] = compound.get("summary_language")
+    policy("patrol", "compound", compound_public)
     task_dicts = [t.to_dict() for t in app.tasks.list_tasks(spec.project_id)]
     anchor_candidates = _milestone_anchor_candidates(task_dicts)
     return {"project_id": spec.project_id, "sections": sections, "expected_updated_at": project.updated_at,

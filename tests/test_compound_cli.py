@@ -248,7 +248,9 @@ def test_distill_collects_uses_readonly_harness_and_posts(parser, monkeypatch, t
     snapshot = {**dossier(), "mode": "slow"}
     parsed = {
         "mode": "slow", "summary": "Validate the path before opening the file.",
-        "proposals": [{"kind": "guard_test", "title": "Check path containment", "target_paths": ["src/files.py"],
+        "proposals": [{"kind": "guard_test", "title": "Check path containment",
+                       "plain_summary": "Prevent path traversal outside the repository root.",
+                       "target_paths": ["src/files.py"],
                        "mechanism": "A relative path escapes the root", "check": "Exercise parent paths",
                        "evidence_tasks": ["T-5"], "rationale": "The reader lacks a containment check"}],
         "retire_candidates": [],

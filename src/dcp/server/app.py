@@ -265,6 +265,7 @@ class ControlPlaneApp(
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/collect$"), self._handle_compound_collect),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/proposals/(?P<prop_id>[^/]+)/adopt$"), self._handle_compound_adopt),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/proposals/(?P<prop_id>[^/]+)/dismiss$"), self._handle_compound_dismiss),
+            Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/proposals/backfill$"), self._handle_compound_backfill_proposals),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/curate$"), self._handle_compound_curate),
             Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/dossier$"), self._handle_compound_dossier),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/runs$"), self._handle_compound_run),

@@ -64,6 +64,7 @@ ENUM_FIELDS = {"state", "status", "last_status", "delivery_mode", "mode", "revie
 LABELS = {
     "project_id": "项目编号", "provider": "提供方", "host": "主机", "repository_slug": "仓库",
     "default_branch": "默认分支", "adapter": "适配器", "delivery_mode": "交付模式", "state": "项目状态",
+    "summary_language": "人读摘要语言（BCP-47）", "summary_language_override": "知识沉淀专属语言覆盖",
     "updated_at": "配置更新时间", "manifest_linked": "目标分支根目录含 project.toml", "task_display_prefixes": "分类前缀",
     "milestone_views": "里程碑目标", "anchor_tasks": "终局锚点任务", "include_labels": "补充包含标签",
     "exclude_labels": "排除标签", "include_cancelled": "计入已取消任务", "default": "设为默认目标",
@@ -251,6 +252,22 @@ def _tools(section, data, permissions):
                     label = "启用" + LABELS[name] if field == "enabled" else LABELS[field]
                     checked = " checked" if values[name]["value"][field] else ""
                     inputs.append(f'<label><input type="checkbox" name="{name}.{field}"{checked}> {label}</label>')
+            if section == "patrol":
+                proj_lang_val = data["sections"]["overview"].get("summary_language", {}).get("value") or "en"
+                comp_override = values["compound"]["value"].get("summary_language_override") or ""
+                presets = "".join(
+                    f'<option value="{code}"></option>'
+                    for code in ("en", "zh-CN", "zh-TW", "ja", "ko", "de", "fr", "es")
+                )
+                inputs.append(
+                    f'<datalist id="summary-lang-presets">{presets}</datalist>'
+                    '<label for="settings-summary-lang">项目人读摘要语言（BCP-47，如 en / zh-CN）'
+                    f'<input type="text" class="text-input" id="settings-summary-lang" name="summary_language" '
+                    f'list="summary-lang-presets" value="{_esc(proj_lang_val)}" placeholder="en 或 zh-CN" spellcheck="false"></label>'
+                    '<label for="settings-compound-lang">知识沉淀专属语言覆盖（留空则继承项目语言）'
+                    f'<input type="text" class="text-input" id="settings-compound-lang" name="compound.summary_language" '
+                    f'list="summary-lang-presets" value="{_esc(comp_override)}" placeholder="留空表示继承项目语言偏好" spellcheck="false"></label>'
+                )
         apply_button = ('<button type="button" class="btn" id="apply-settings" hidden>应用已预览变更</button>'
                         if data["can_apply_directly"] and manage else "")
         html += f'''<form class="settings-tool" id="settings-draft"><h3>配置变更草稿</h3>{"".join(inputs)}
