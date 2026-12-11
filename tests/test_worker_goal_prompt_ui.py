@@ -68,6 +68,24 @@ def test_worker_prompt_default_limit_4_and_chrome_reexport() -> None:
     assert "dcp land --project demo --pr <PR_NUMBER> --task CORE-42 --commit HEAD --wait" in targeted
     assert "dcp task escalate --project demo --id CORE-42" in targeted
     assert "dcp task block --project demo --id CORE-42" in targeted
+    assert (
+        'dcp task escalate --project demo --id CORE-42 --claim-token <CLAIM_TOKEN> --reason "<原因>" --question "<问题>"'
+        in targeted
+    )
+    assert (
+        'dcp task block --project demo --id CORE-42 --claim-token <CLAIM_TOKEN> --reason "<阻塞与恢复条件>"'
+        in targeted
+    )
+    assert "task.claim_token" in auto_prompt
+    assert "--claim-token <CLAIM_TOKEN>" in auto_prompt
+    assert (
+        'dcp task escalate --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<原因>" --question "<问题>"'
+        in auto_prompt
+    )
+    assert (
+        'dcp task block --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<阻塞与恢复条件>"'
+        in auto_prompt
+    )
     assert "compound_lessons" in targeted
     assert "--catalog-governance-reason" in targeted
     assert "合入前预审返回返工意见" in targeted
@@ -119,6 +137,21 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     assert "--catalog-governance-reason" in prompt
     assert "合入前预审返回返工意见" in prompt
     assert "dcp task escalate --project demo" in prompt
+    assert (
+        'dcp task escalate --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<原因>" --question "<问题>"'
+        in prompt
+    )
+    assert (
+        'dcp task block --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<阻塞与恢复条件>"'
+        in prompt
+    )
+    assert (
+        'dcp task escalate --project demo --id <TASK_ID> --reason "<原因>" --question "<问题>"'
+        in prompt
+    )
+    assert "已领取任务（claimed）" in prompt
+    assert "未领取任务的协调升级（unclaimed）" in prompt
+    assert "task.claim_token" in prompt
     # 5. Termination
     assert "- (a)" in prompt and "- (b)" in prompt and "- (c)" in prompt
     assert "禁止提前停止" in prompt
@@ -133,11 +166,46 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     assert "compound_lessons" not in plain_gh
     assert "--catalog-governance-reason" not in plain_gh
     assert "预审返工" not in plain_gh
+    assert "DAG 前置闭包" in plain_gh
+    assert "milestone_views.views" not in plain_gh
 
-    # Label-only milestone view renders cleanly without placeholder anchor ID
-    label_only = build_goal_prompt("demo", goal_name="V2 Wave", include_labels=("phase:v2",))
+    # Hybrid milestone view preserves milestone_id + anchors + supplemental labels + exclude_labels + task_ids parity
+    hybrid = build_goal_prompt(
+        "demo",
+        goal_name="Release v1",
+        milestone_id="release-v1",
+        anchor_task_ids=("OPS-603", "OPS-95"),
+        include_labels=("scope:v1", "area:runtime"),
+        exclude_labels=("post-gate", "deferred"),
+    )
+    assert "<TARGET_TASK_ID>" not in hybrid
+    assert "里程碑 ID：`release-v1`" in hybrid
+    assert "锚点：`OPS-603, OPS-95`" in hybrid
+    assert "补充标签：`scope:v1, area:runtime`" in hybrid
+    assert "排除标签：`post-gate, deferred`" in hybrid
+    assert "绝不移除锚点 DAG 依赖闭包内的任务" in hybrid
+    assert 'milestone_views.views` 中 `id == "release-v1"` 的 `task_ids`' in hybrid
+    assert "禁止认领全项目队列中不属于 `task_ids` 的范围外任务" in hybrid
+    assert 'milestone_views.views`（`id == "release-v1"`）的权威 `task_ids` 全部验证为 `done`' in hybrid
+
+    # Label-only milestone view includes milestone_id, labels, exclude_labels and task_ids parity without placeholder
+    label_only = build_goal_prompt(
+        "demo",
+        goal_name="V2 Wave",
+        milestone_id="v2-wave",
+        include_labels=("phase:v2",),
+        exclude_labels=("post-gate",),
+    )
     assert "phase:v2" in label_only
+    assert "post-gate" in label_only
+    assert "里程碑 ID：`v2-wave`" in label_only
+    assert 'milestone_views.views` 中 `id == "v2-wave"`' in label_only
     assert "<TARGET_TASK_ID>" not in label_only
+
+    # Empty direct build_goal_prompt never exposes a copyable <TARGET_TASK_ID> placeholder
+    empty_goal = build_goal_prompt("demo")
+    assert "<TARGET_TASK_ID>" not in empty_goal
+    assert "请先填写目标任务 ID" in empty_goal
 
 
 def test_collect_goal_prompt_targets_merges_milestones_and_uncovered_highlights_secret_free() -> None:
@@ -150,6 +218,7 @@ def test_collect_goal_prompt_targets_merges_milestones_and_uncovered_highlights_
                 "default": False,
                 "anchor_tasks": [],
                 "include_labels": ["phase:v2"],
+                "exclude_labels": ["post-gate"],
             },
             {
                 "id": "release-gate",
@@ -158,6 +227,16 @@ def test_collect_goal_prompt_targets_merges_milestones_and_uncovered_highlights_
                 "default": True,
                 "anchor_tasks": ["OPS-603", "OPS-95"],
                 "include_labels": [],
+                "exclude_labels": [],
+            },
+            {
+                "id": "hybrid-gate",
+                "name": "Hybrid Gate",
+                "description": "Anchors plus supplemental labels",
+                "default": False,
+                "anchor_tasks": ["OPS-603"],
+                "include_labels": ["scope:v1"],
+                "exclude_labels": ["deferred"],
             },
         ]
     }
@@ -205,14 +284,25 @@ def test_collect_goal_prompt_targets_merges_milestones_and_uncovered_highlights_
     assert [t["id"] for t in targets] == [
         "milestone:release-gate",
         "milestone:v2-wave",
+        "milestone:hybrid-gate",
         "highlight:CORE-88",
         "highlight:UI-12",
     ]
+    assert targets[0]["milestone_id"] == "release-gate"
     assert targets[0]["option_label"] == "Release Gate (OPS-603, OPS-95)"
     assert targets[0]["anchor_task_ids"] == ["OPS-603", "OPS-95"]
+    assert targets[0]["exclude_labels"] == []
+    assert targets[1]["milestone_id"] == "v2-wave"
     assert targets[1]["option_label"] == "V2 Wave (phase:v2)"
-    assert targets[2]["anchor_task_ids"] == ["CORE-88"]
-    assert "Phase-1" in targets[2]["option_label"]
+    assert targets[1]["include_labels"] == ["phase:v2"]
+    assert targets[1]["exclude_labels"] == ["post-gate"]
+    assert targets[2]["milestone_id"] == "hybrid-gate"
+    assert targets[2]["anchor_task_ids"] == ["OPS-603"]
+    assert targets[2]["include_labels"] == ["scope:v1"]
+    assert targets[2]["exclude_labels"] == ["deferred"]
+    assert targets[2]["option_label"] == "Hybrid Gate (OPS-603 + scope:v1)"
+    assert targets[3]["anchor_task_ids"] == ["CORE-88"]
+    assert "Phase-1" in targets[3]["option_label"]
     # Covered anchor OPS-603 and cancelled OPS-99 must not appear as highlight targets
     assert all(t["id"] != "highlight:OPS-603" for t in targets)
     assert all(t["id"] != "highlight:OPS-99" for t in targets)
@@ -240,6 +330,8 @@ def test_board_http_renders_dual_mode_modal_with_dynamic_targets_and_strict_csp(
                         "name": 'Release v1 </textarea><script>alert(1)</script>',
                         "description": 'Verify closure <img src=x onerror="alert(2)">',
                         "anchor_tasks": ["REL-1", "OPS-2"],
+                        "include_labels": ["scope:v1"],
+                        "exclude_labels": ["post-gate"],
                         "default": True,
                     }
                 ],
@@ -270,6 +362,7 @@ def test_board_http_renders_dual_mode_modal_with_dynamic_targets_and_strict_csp(
     assert "目标闭环 Goal Prompt" in doc
     assert 'id="worker-prompt-goal-select"' in doc
     assert 'id="worker-prompt-goal-task-id"' in doc
+    assert 'id="worker-prompt-goal-error"' in doc
     assert 'id="worker-prompt-task-id"' in doc
     assert "<script>alert(1)</script>" not in doc
     assert '<img src=x onerror="alert(2)">' not in doc
@@ -281,8 +374,17 @@ def test_board_http_renders_dual_mode_modal_with_dynamic_targets_and_strict_csp(
     assert "__TASK_ID__" in cfg["worker"]["targeted"]
     assert "__TARGET_ID__" in cfg["goal"]["custom_template"]
     assert [t["id"] for t in cfg["goal"]["targets"]] == ["milestone:release-v1", "highlight:CORE-9"]
-    assert "REL-1, OPS-2" in cfg["goal"]["targets"][0]["prompt"]
+    ms_target = cfg["goal"]["targets"][0]
+    assert ms_target["milestone_id"] == "release-v1"
+    assert ms_target["include_labels"] == ["scope:v1"]
+    assert ms_target["exclude_labels"] == ["post-gate"]
+    assert "REL-1, OPS-2" in ms_target["prompt"]
+    assert "scope:v1" in ms_target["prompt"]
+    assert "post-gate" in ms_target["prompt"]
+    assert 'id == "release-v1"' in ms_target["prompt"]
+    assert "task_ids" in ms_target["prompt"]
     assert "CORE-9" in cfg["goal"]["targets"][1]["prompt"]
+    assert "milestone_views.views" not in cfg["goal"]["targets"][1]["prompt"]
 
 
 def test_board_without_milestones_still_exposes_custom_goal_prompt_mode() -> None:
@@ -384,9 +486,8 @@ class ClassList {
   contains(cls) { return this.set.has(cls); }
 }
 
-class FakeEl extends EventTarget {
+class FakeEl {
   constructor(id, { classes = [], dataset = {}, value = "", textContent = "" } = {}) {
-    super();
     this.id = id;
     this.classList = new ClassList(classes);
     this.dataset = { ...dataset };
@@ -394,9 +495,67 @@ class FakeEl extends EventTarget {
     this.textContent = textContent;
     this.attrs = {};
     this.focused = false;
+    this.disabled = false;
+    this.closed = 0;
+    this.parent = null;
+    this._listeners = [];
+  }
+  addEventListener(type, fn, capture = false) {
+    const useCapture = typeof capture === "boolean" ? capture : Boolean(capture?.capture);
+    this._listeners.push({ type, fn, capture: useCapture });
+  }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    ev.defaultPrevented = false;
+    ev._stopped = false;
+    ev._immediateStopped = false;
+    ev.preventDefault = () => { ev.defaultPrevented = true; };
+    ev.stopPropagation = () => { ev._stopped = true; };
+    ev.stopImmediatePropagation = () => { ev._stopped = true; ev._immediateStopped = true; };
+
+    const chain = [];
+    for (let cur = this; cur; cur = cur.parent) chain.unshift(cur);
+
+    // Capture phase (ancestors -> parent)
+    for (let i = 0; i < chain.length - 1 && !ev._stopped; i++) {
+      const node = chain[i];
+      for (const l of node._listeners) {
+        if (l.type === ev.type && l.capture) {
+          l.fn(ev);
+          if (ev._immediateStopped) break;
+        }
+      }
+    }
+    if (ev._stopped) return !ev.defaultPrevented;
+
+    // Target phase
+    for (const l of this._listeners) {
+      if (l.type === ev.type) {
+        l.fn(ev);
+        if (ev._immediateStopped) break;
+      }
+    }
+    if (ev._stopped) return !ev.defaultPrevented;
+
+    // Bubble phase (parent -> root)
+    for (let i = chain.length - 2; i >= 0 && !ev._stopped; i--) {
+      const node = chain[i];
+      for (const l of node._listeners) {
+        if (l.type === ev.type && !l.capture) {
+          l.fn(ev);
+          if (ev._immediateStopped) break;
+        }
+      }
+    }
+    return !ev.defaultPrevented;
+  }
+  closest(sel) {
+    if (sel === "#" + this.id) return this;
+    return this.parent ? this.parent.closest(sel) : null;
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   focus() { this.focused = true; }
+  close() { this.closed += 1; }
 }
 
 const tabWorker = new FakeEl("prompt-tab-worker", { classes: ["is-active"], dataset: { promptMode: "worker" } });
@@ -406,81 +565,184 @@ const goalPanel = new FakeEl("prompt-panel-goal", { classes: ["hidden"] });
 const workerInput = new FakeEl("worker-prompt-task-id");
 const goalSelect = new FakeEl("worker-prompt-goal-select", { value: "milestone:rel-v1" });
 const goalInput = new FakeEl("worker-prompt-goal-task-id");
+const goalError = new FakeEl("worker-prompt-goal-error", { classes: ["hidden"], textContent: "请先填写目标任务 ID" });
 const goalMeta = new FakeEl("worker-prompt-goal-meta", { classes: ["hidden"] });
+const copyBtn = new FakeEl("btn-copy-prompt");
+const statusToast = new FakeEl("status-toast");
 const configEl = new FakeEl("worker-prompt-config", { value: JSON.stringify(payload) });
 const promptText = new FakeEl("worker-prompt-text", {
   dataset: { autoTemplate: payload.worker.auto, targetedTemplate: payload.worker.targeted },
   textContent: payload.worker.auto,
 });
 const dlg = new FakeEl("dlg-worker-prompt", { dataset: { promptMode: "worker" } });
+copyBtn.parent = dlg;
 dlg.querySelectorAll = (sel) => (sel === "[data-prompt-mode]" ? [tabWorker, tabGoal] : []);
+
+// Simulate app.js:3826 bubble/target listener registered before prompt_modal.js runs
+let legacyAppJsCopyCalls = 0;
+copyBtn.addEventListener("click", () => {
+  legacyAppJsCopyCalls += 1;
+});
+
+const copiedHistory = [];
+let failClipboard = false;
+const navigator = {
+  clipboard: {
+    writeText: async (txt) => {
+      if (failClipboard) throw new Error("clipboard denied");
+      copiedHistory.push(txt);
+    },
+  },
+};
 
 const byId = new Map([
   [dlg.id, dlg], [configEl.id, configEl], [promptText.id, promptText],
   [workerPanel.id, workerPanel], [goalPanel.id, goalPanel],
   [workerInput.id, workerInput], [goalSelect.id, goalSelect],
-  [goalInput.id, goalInput], [goalMeta.id, goalMeta],
+  [goalInput.id, goalInput], [goalError.id, goalError], [goalMeta.id, goalMeta],
+  [copyBtn.id, copyBtn], [statusToast.id, statusToast],
 ]);
 const document = { getElementById: (id) => byId.get(id) || null };
 
-vm.runInContext(script, vm.createContext({ document, Event, Map, Set, Array, JSON, String, Boolean }));
+vm.runInContext(
+  script,
+  vm.createContext({ document, navigator, Event, Map, Set, Array, JSON, String, Boolean, Error })
+);
 
-// 1. Initial worker mode uses --limit 4
-assert.equal(dlg.dataset.promptMode, "worker");
-assert.match(promptText.textContent, /--limit 4/);
-assert.equal(workerPanel.classList.contains("hidden"), false);
-assert.equal(goalPanel.classList.contains("hidden"), true);
+async function flushMicrotasks() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
 
-// 2. Targeted worker task ID substitution
-workerInput.value = "CORE-77";
-workerInput.dispatchEvent(new Event("input"));
-assert.match(promptText.textContent, /--id CORE-77/);
-assert.doesNotMatch(promptText.textContent, /--limit 4/);
-workerInput.value = "";
-workerInput.dispatchEvent(new Event("input"));
-assert.match(promptText.textContent, /--limit 4/);
+(async () => {
+  // 1. Initial worker mode uses --limit 4 and enables copy
+  assert.equal(dlg.dataset.promptMode, "worker");
+  assert.match(promptText.textContent, /--limit 4/);
+  assert.equal(workerPanel.classList.contains("hidden"), false);
+  assert.equal(goalPanel.classList.contains("hidden"), true);
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(goalError.classList.contains("hidden"), true);
 
-// 3. Switch to Goal tab -> default milestone selected + description shown
-tabGoal.dispatchEvent(new Event("click"));
-assert.equal(dlg.dataset.promptMode, "goal");
-assert.equal(tabGoal.classList.contains("is-active"), true);
-assert.equal(tabGoal.attrs["aria-selected"], "true");
-assert.equal(workerPanel.classList.contains("hidden"), true);
-assert.equal(goalPanel.classList.contains("hidden"), false);
-assert.match(promptText.textContent, /Release v1/);
-assert.match(promptText.textContent, /REL-9/);
-assert.equal(goalMeta.textContent, "Ship v1 cleanly");
-assert.equal(goalMeta.classList.contains("hidden"), false);
+  // Copy in Worker auto mode preempts app.js listener and shows Worker receipt
+  copyBtn.dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(legacyAppJsCopyCalls, 0);
+  assert.equal(copiedHistory.length, 1);
+  assert.match(copiedHistory[0], /--limit 4/);
+  assert.equal(statusToast.textContent, "已复制 Worker 执行指令");
+  assert.equal(statusToast.classList.contains("error"), false);
+  assert.equal(dlg.closed, 1);
 
-// 4. Switch dropdown to highlighted DAG task
-goalSelect.value = "highlight:CORE-7";
-goalSelect.dispatchEvent(new Event("change"));
-assert.match(promptText.textContent, /CORE-7/);
-assert.doesNotMatch(promptText.textContent, /REL-9/);
+  // 2. Targeted worker task ID substitution + targeted Worker receipt + blank restores auto-claim
+  workerInput.value = "CORE-77";
+  workerInput.dispatchEvent({ type: "input" });
+  assert.match(promptText.textContent, /--id CORE-77/);
+  assert.doesNotMatch(promptText.textContent, /--limit 4/);
+  copyBtn.dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(statusToast.textContent, "已复制 Worker 执行指令（CORE-77）");
+  assert.equal(dlg.closed, 2);
 
-// 5. Type custom target IDs -> switches to __custom__ and substitutes normalized IDs
-goalInput.value = "OPS-10， OPS-20  OPS-10";
-goalInput.dispatchEvent(new Event("input"));
-assert.equal(goalSelect.value, "__custom__");
-assert.match(promptText.textContent, /OPS-10, OPS-20/);
-assert.equal(goalMeta.classList.contains("hidden"), true);
+  workerInput.value = "";
+  workerInput.dispatchEvent({ type: "input" });
+  assert.match(promptText.textContent, /--limit 4/);
+  assert.equal(copyBtn.disabled, false);
 
-// 6. Empty custom input -> shows <TARGET_TASK_ID> placeholder
-goalInput.value = "";
-goalInput.dispatchEvent(new Event("input"));
-assert.match(promptText.textContent, /<TARGET_TASK_ID>/);
+  // 3. Switch to Goal tab -> default milestone selected + description shown + Goal receipt
+  tabGoal.dispatchEvent({ type: "click" });
+  assert.equal(dlg.dataset.promptMode, "goal");
+  assert.equal(tabGoal.classList.contains("is-active"), true);
+  assert.equal(tabGoal.attrs["aria-selected"], "true");
+  assert.equal(workerPanel.classList.contains("hidden"), true);
+  assert.equal(goalPanel.classList.contains("hidden"), false);
+  assert.match(promptText.textContent, /Release v1/);
+  assert.match(promptText.textContent, /REL-9/);
+  assert.equal(goalMeta.textContent, "Ship v1 cleanly");
+  assert.equal(goalMeta.classList.contains("hidden"), false);
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(goalError.classList.contains("hidden"), true);
 
-// 7. Re-select milestone restores milestone Goal Prompt and clears custom input
-goalInput.value = "TEMP-1";
-goalSelect.value = "milestone:rel-v1";
-goalSelect.dispatchEvent(new Event("change"));
-assert.equal(goalInput.value, "");
-assert.match(promptText.textContent, /Release v1/);
+  copyBtn.dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(legacyAppJsCopyCalls, 0);
+  assert.equal(statusToast.textContent, "已复制 Goal 闭环指令（Release v1）");
+  assert.equal(statusToast.classList.contains("error"), false);
+  assert.equal(dlg.closed, 3);
 
-// 8. Switch back to Worker mode
-tabWorker.dispatchEvent(new Event("click"));
-assert.equal(dlg.dataset.promptMode, "worker");
-assert.match(promptText.textContent, /--limit 4/);
+  // 4. Switch dropdown to highlighted DAG task
+  goalSelect.value = "highlight:CORE-7";
+  goalSelect.dispatchEvent({ type: "change" });
+  assert.match(promptText.textContent, /CORE-7/);
+  assert.doesNotMatch(promptText.textContent, /REL-9/);
+
+  // 5. Type custom target IDs -> switches to __custom__, substitutes normalized IDs, Goal custom receipt
+  goalInput.value = "OPS-10， OPS-20  OPS-10";
+  goalInput.dispatchEvent({ type: "input" });
+  assert.equal(goalSelect.value, "__custom__");
+  assert.match(promptText.textContent, /OPS-10, OPS-20/);
+  assert.equal(goalMeta.classList.contains("hidden"), true);
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(goalError.classList.contains("hidden"), true);
+  copyBtn.dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(statusToast.textContent, "已复制 Goal 闭环指令（OPS-10, OPS-20）");
+  assert.equal(dlg.closed, 4);
+
+  // 6. Empty custom input -> inline hint shown, copy disabled, NEVER exposes <TARGET_TASK_ID>
+  goalInput.value = "";
+  goalInput.dispatchEvent({ type: "input" });
+  assert.doesNotMatch(promptText.textContent, /<TARGET_TASK_ID>/);
+  assert.equal(promptText.classList.contains("is-empty"), true);
+  assert.equal(copyBtn.disabled, true);
+  assert.equal(copyBtn.attrs["aria-disabled"], "true");
+  assert.equal(goalError.classList.contains("hidden"), false);
+  assert.equal(goalError.textContent, "请先填写目标任务 ID");
+  assert.equal(goalInput.classList.contains("is-invalid"), true);
+  assert.equal(goalInput.attrs["aria-invalid"], "true");
+
+  // Even a forced click while empty custom goal does NOT copy, does NOT close, and preempts app.js
+  const beforeCount = copiedHistory.length;
+  copyBtn.dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(legacyAppJsCopyCalls, 0);
+  assert.equal(copiedHistory.length, beforeCount);
+  assert.equal(dlg.closed, 4);
+  assert.equal(statusToast.textContent, "请先填写目标任务 ID");
+  assert.equal(statusToast.classList.contains("error"), true);
+
+  // 7. Re-select milestone restores milestone Goal Prompt, clears custom input & error, re-enables copy
+  goalInput.value = "TEMP-1";
+  goalSelect.value = "milestone:rel-v1";
+  goalSelect.dispatchEvent({ type: "change" });
+  assert.equal(goalInput.value, "");
+  assert.match(promptText.textContent, /Release v1/);
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(goalError.classList.contains("hidden"), true);
+  assert.equal(goalInput.classList.contains("is-invalid"), false);
+
+  // 8. Clipboard failure shows fallback error notice and keeps dialog open
+  failClipboard = true;
+  copyBtn.dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(legacyAppJsCopyCalls, 0);
+  assert.equal(dlg.closed, 4);
+  assert.equal(statusToast.classList.contains("error"), true);
+  assert.match(statusToast.textContent, /手动全选复制/);
+  failClipboard = false;
+
+  // 9. Switch back to Worker mode -> blank input keeps auto-claim & copy enabled
+  goalSelect.value = "__custom__";
+  goalSelect.dispatchEvent({ type: "change" });
+  assert.equal(copyBtn.disabled, true);
+  tabWorker.dispatchEvent({ type: "click" });
+  assert.equal(dlg.dataset.promptMode, "worker");
+  assert.match(promptText.textContent, /--limit 4/);
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(goalError.classList.contains("hidden"), true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 """
     res = subprocess.run(
         ["node", "-e", node_harness, json.dumps(cfg, ensure_ascii=False)],
@@ -489,3 +751,31 @@ assert.match(promptText.textContent, /--limit 4/);
         capture_output=True,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_prompt_embedded_dcp_commands_parse_with_real_cli() -> None:
+    from dcp.cli.main import build_parser
+    from test_docs_as_caller import argv, examples
+
+    parser = build_parser()
+    samples = [
+        build_worker_prompt("demo"),
+        build_worker_prompt("demo", task_id="CORE-1", delivery_mode="github_pr"),
+        build_goal_prompt(
+            "demo",
+            goal_name="Release v1",
+            milestone_id="release-v1",
+            anchor_task_ids=("REL-1",),
+            include_labels=("scope:v1",),
+            exclude_labels=("post-gate",),
+        ),
+        build_goal_prompt("demo", anchor_task_ids=("REL-2",), delivery_mode="github_pr"),
+    ]
+    checked = 0
+    for text in samples:
+        for cmd in examples(text):
+            if cmd == "dcp res":
+                continue
+            parser.parse_args(argv(cmd, CLAIM_TOKEN="ct-123456"))
+            checked += 1
+    assert checked >= 12

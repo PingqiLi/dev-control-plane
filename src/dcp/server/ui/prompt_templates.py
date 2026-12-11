@@ -115,19 +115,41 @@ def build_worker_prompt(
         f"3. 交付合入与确认回执\n"
         f"{land_line}\n"
         f"   - 确认 `operation.state == \"succeeded\"` 且任务流转为 `done` 或 `awaiting_acceptance`。{preland_line}\n\n"
-        f"4. 遇阻规范上报（禁止猜测需求或越界修改）\n"
-        f"   - 歧义/方案取舍/重试仍失败：`dcp task escalate --project {pid} --id {target_id} --reason \"<原因>\" --question \"<问题>\"`。\n"
-        f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --reason \"<阻塞与恢复条件>\"` 挂起并释放路径锁。"
+        f"4. 遇阻规范上报（禁止猜测需求或越界修改；操作已领取任务时必须携带本 Worker `task claim` 回执中的 `task.claim_token`，防止陈旧会话误伤其他 Worker 接管的任务）\n"
+        f"   - 歧义/方案取舍/重试仍失败：`dcp task escalate --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\"`。\n"
+        f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"` 挂起并释放路径锁。"
     )
+
+
+def _format_goal_scope_clauses(
+    *,
+    milestone_id: str,
+    anchors: Sequence[str],
+    labels: Sequence[str],
+    excludes: Sequence[str],
+) -> list[str]:
+    clauses: list[str] = []
+    if milestone_id:
+        clauses.append(f"里程碑 ID：`{milestone_id}`")
+    if anchors:
+        clauses.append(f"锚点：`{', '.join(anchors)}`")
+    if labels:
+        label_kind = "补充标签" if anchors else "标签范围"
+        clauses.append(f"{label_kind}：`{', '.join(labels)}`")
+    if excludes:
+        clauses.append(f"排除标签：`{', '.join(excludes)}`")
+    return clauses
 
 
 def build_goal_prompt(
     active_pid: str,
     *,
     goal_name: str = "",
+    milestone_id: str = "",
     anchor_task_ids: Sequence[str] = (),
     goal_description: str = "",
     include_labels: Sequence[str] = (),
+    exclude_labels: Sequence[str] = (),
     default_branch: str = "main",
     delivery_mode: str = "local_main",
     has_compound: bool = False,
@@ -139,22 +161,131 @@ def build_goal_prompt(
     branch = str(default_branch or "main").strip() or "main"
     dmode = str(delivery_mode or "local_main").strip().lower()
     gname = str(goal_name or "").strip()
+    mid = str(milestone_id or "").strip()
     gdesc = str(goal_description or "").strip()
     anchors = [str(a).strip() for a in (anchor_task_ids or ()) if str(a).strip()]
     labels = [str(lbl).strip() for lbl in (include_labels or ()) if str(lbl).strip()]
+    excludes = [str(lbl).strip() for lbl in (exclude_labels or ()) if str(lbl).strip()]
 
-    if anchors:
-        target_ids = ", ".join(anchors)
-        goal_subject = f"里程碑「{gname}」（锚点：`{target_ids}`）" if gname else f"目标锚点任务 `{target_ids}`"
-        target_ref = f"目标锚点 `{target_ids}`"
-    elif labels:
-        label_str = ", ".join(labels)
-        goal_subject = f"里程碑「{gname}」（标签范围：`{label_str}`）" if gname else f"标签范围 `{label_str}`"
-        target_ref = f"目标范围（标签 `{label_str}`）"
+    if not mid and not anchors and not labels:
+        return "请先填写目标任务 ID（多个用逗号分隔，例如 REL-9），填写后即可生成可复制的 Goal 闭环指令。"
+
+    clauses = _format_goal_scope_clauses(
+        milestone_id=mid,
+        anchors=anchors,
+        labels=labels,
+        excludes=excludes,
+    )
+    clauses_text = "；".join(clauses)
+    anchors_str = ", ".join(anchors)
+    labels_str = ", ".join(labels)
+    excludes_str = ", ".join(excludes)
+
+    if mid:
+        goal_subject = f"里程碑「{gname}」（{clauses_text}）" if gname else f"里程碑 `{mid}`（{clauses_text}）"
+        if anchors and labels:
+            excl_note = (
+                f"（其中 `exclude_labels` `{excludes_str}` 仅排除标签匹配侧，绝不移除锚点 DAG 依赖闭包内的任务）"
+                if excludes
+                else ""
+            )
+            scope_line = (
+                f"\n- 范围口径：里程碑视图 `{mid}` 由锚点 `{anchors_str}` 的直接与传递 DAG 依赖闭包"
+                f"与补充标签 `{labels_str}` 匹配任务的并集构成{excl_note}；"
+                f"每轮以 `dcp task progress --project {pid}` 返回的 `milestone_views.views` 中 `id == \"{mid}\"` 的 `task_ids` 为唯一权威范围。"
+            )
+        elif anchors:
+            excl_note = f"（声明了排除标签 `{excludes_str}`，仅作用于标签匹配，不排除锚点依赖闭包）" if excludes else ""
+            scope_line = (
+                f"\n- 范围口径：里程碑视图 `{mid}` 以锚点 `{anchors_str}` 的直接与传递 DAG 依赖闭包为准{excl_note}；"
+                f"每轮以 `dcp task progress --project {pid}` 返回的 `milestone_views.views` 中 `id == \"{mid}\"` 的 `task_ids` 为唯一权威范围。"
+            )
+        elif labels:
+            excl_note = f"（并排除标签 `{excludes_str}`）" if excludes else ""
+            scope_line = (
+                f"\n- 范围口径：里程碑视图 `{mid}` 覆盖标签 `{labels_str}` 匹配的任务{excl_note}；"
+                f"每轮以 `dcp task progress --project {pid}` 返回的 `milestone_views.views` 中 `id == \"{mid}\"` 的 `task_ids` 为唯一权威范围。"
+            )
+        else:
+            scope_line = (
+                f"\n- 范围口径：每轮以 `dcp task progress --project {pid}` 返回的 `milestone_views.views` "
+                f"中 `id == \"{mid}\"` 的 `task_ids` 为唯一权威范围。"
+            )
+        ref_state_line = (
+            f"- 期望终态：里程碑视图 `{mid}` 的权威 `task_ids` 中全部任务均达到经验证的 `done`"
+            "（含必需的验收证据与签收），而非仅代码合并或停留于 `awaiting_acceptance`。"
+        )
+        progress_obs_line = (
+            f"  - `dcp task progress --project {pid}`（读取 `milestone_views.views` 中 `id == \"{mid}\"` 的视图及其权威 `task_ids`，"
+            "同时作为本轮调度边界与终止核对依据）"
+        )
+        next_obs_line = (
+            f"  - `dcp task next --project {pid} --limit 4`（仅从中筛选并调度属于该里程碑 `task_ids` 的 `ready` 任务，"
+            "禁止认领全项目队列中不属于 `task_ids` 的范围外任务）"
+        )
+        controller_scope_line = (
+            f"- 仅在里程碑 `{mid}` 视图的权威 `task_ids` 内调度并认领 `ready` 任务"
+            "（优先解除关键路径上的前置依赖与高扇出阻塞点），切勿无过滤认领全项目 `task next` 的范围外任务。"
+        )
+        fanout_scope = f"里程碑 `{mid}` 的 `task_ids` 内"
+        term_a = (
+            f"- (a) `dcp task progress --project {pid}` 中 `milestone_views.views`（`id == \"{mid}\"`）"
+            "的权威 `task_ids` 全部验证为 `done`（含必需证据与签收，无遗留 `awaiting_acceptance`）；"
+        )
+        term_b = (
+            f"- (b) 该里程碑 `task_ids` 中其余所有未完成任务均为已确认的纯人工门禁/决策"
+            "（均已带证据、所需动作与恢复点完成 `escalate`），且 `task_ids` 内零可并行推进任务剩余；"
+        )
+        term_tail = f"只要里程碑 `{mid}` 的 `task_ids` 内仍有在途验证/验收运行中，或存在可并行 `ready` 任务，禁止提前停止。"
+    elif anchors and labels:
+        goal_subject = f"里程碑「{gname}」（{clauses_text}）" if gname else f"复合目标（{clauses_text}）"
+        excl_note = f"（标签匹配侧排除 `{excludes_str}`，不排除锚点依赖闭包）" if excludes else ""
+        scope_line = (
+            f"\n- 范围口径：锚点 `{anchors_str}` 的直接与传递 DAG 依赖闭包与补充标签 `{labels_str}` 匹配任务的并集{excl_note}。"
+        )
+        target_ref = f"锚点 `{anchors_str}` 依赖闭包及补充标签 `{labels_str}` 覆盖的全部任务"
+        ref_state_line = (
+            f"- 期望终态：{target_ref}均达到经验证的 `done`（含必需的验收证据与签收），"
+            "而非仅代码合并或停留于 `awaiting_acceptance`。"
+        )
+        progress_obs_line = f"  - `dcp task progress --project {pid}`"
+        next_obs_line = f"  - `dcp task next --project {pid} --limit 4`（仅筛选并调度上述目标范围内的 `ready` 任务）"
+        controller_scope_line = f"- 优先解除通往{target_ref}关键路径上的前置依赖与高扇出阻塞点，仅认领目标范围内的 `ready` 任务。"
+        fanout_scope = "目标范围内"
+        term_a = f"- (a) {target_ref}全部验证为 `done`，证据与签收齐全；"
+        term_b = "- (b) 范围内其余所有未完成任务均为已确认的纯人工门禁/决策（均已带证据、所需动作与恢复点完成 `escalate`），且零可并行推进任务剩余；"
+        term_tail = "只要目标范围内仍有在途验证/验收运行中，或队列中存在可并行就绪任务，禁止提前停止。"
+    elif anchors:
+        goal_subject = f"里程碑「{gname}」（锚点：`{anchors_str}`）" if gname else f"目标锚点任务 `{anchors_str}`"
+        target_ref = f"目标锚点 `{anchors_str}`"
+        scope_line = ""
+        ref_state_line = (
+            f"- 期望终态：{target_ref} 及其全部直接与传递 DAG 前置依赖均达到经验证的 `done`"
+            "（含必需的验收证据与签收），而非仅代码合并或停留于 `awaiting_acceptance`。"
+        )
+        progress_obs_line = f"  - `dcp task progress --project {pid}`"
+        next_obs_line = f"  - `dcp task next --project {pid} --limit 4`（仅调度属于 {target_ref} 及其 DAG 前置闭包的 `ready` 任务）"
+        controller_scope_line = f"- 优先解除通往 {target_ref} 关键路径上的前置依赖与高扇出阻塞点。"
+        fanout_scope = f"{target_ref} 的 DAG 前置闭包内"
+        term_a = f"- (a) {target_ref} 及其 DAG 前置闭包全部验证为 `done`，证据与签收齐全；"
+        term_b = "- (b) 其余所有未完成任务均为已确认的纯人工门禁/决策（均已带证据、所需动作与恢复点完成 `escalate`），且零可并行推进任务剩余；"
+        term_tail = "只要仍有在途验证/验收运行中，或队列中存在可并行就绪任务，禁止提前停止。"
     else:
-        target_ids = "<TARGET_TASK_ID>"
-        goal_subject = f"里程碑「{gname}」（锚点：`{target_ids}`）" if gname else f"目标锚点任务 `{target_ids}`"
-        target_ref = f"目标锚点 `{target_ids}`"
+        goal_subject = f"里程碑「{gname}」（{clauses_text}）" if gname else f"标签范围 `{labels_str}`"
+        excl_note = f"（排除标签 `{excludes_str}`）" if excludes else ""
+        target_ref = f"目标范围（标签 `{labels_str}`{excl_note}）"
+        scope_line = ""
+        ref_state_line = (
+            f"- 期望终态：{target_ref} 内全部任务均达到经验证的 `done`"
+            "（含必需的验收证据与签收），而非仅代码合并或停留于 `awaiting_acceptance`。"
+        )
+        progress_obs_line = f"  - `dcp task progress --project {pid}`"
+        next_obs_line = f"  - `dcp task next --project {pid} --limit 4`（仅调度属于 {target_ref} 的 `ready` 任务）"
+        controller_scope_line = f"- 优先解除 {target_ref} 关键路径上的前置依赖与高扇出阻塞点。"
+        fanout_scope = f"{target_ref} 内"
+        term_a = f"- (a) {target_ref} 内全部任务验证为 `done`，证据与签收齐全；"
+        term_b = "- (b) 其余所有未完成任务均为已确认的纯人工门禁/决策（均已带证据、所需动作与恢复点完成 `escalate`），且零可并行推进任务剩余；"
+        term_tail = "只要仍有在途验证/验收运行中，或队列中存在可并行就绪任务，禁止提前停止。"
 
     desc_line = f"\n- 目标范围说明：{gdesc}" if gdesc else ""
     if dmode == "github_pr":
@@ -181,28 +312,32 @@ def build_goal_prompt(
     return (
         f"你是 `{pid}` 项目的目标闭环协调者（Autonomous Goal Controller）。按闭环控制原则自主调度多代理并行推进，直到目标终态经权威验证达成，严禁中途空等或以“已合并”替代“已完成”。\n\n"
         f"## 1. Goal（期望终态 / Reference State）\n"
-        f"- 项目：`{pid}` · 目标：{goal_subject}{desc_line}\n"
-        f"- 期望终态：{target_ref} 及其全部直接与传递 DAG 前置依赖均达到经验证的 `done`（含必需的验收证据与签收），而非仅代码合并或停留于 `awaiting_acceptance`。\n\n"
+        f"- 项目：`{pid}` · 目标：{goal_subject}{desc_line}{scope_line}\n"
+        f"{ref_state_line}\n\n"
         f"## 2. Evaluation（闭环观测 / Feedback）\n"
         f"- 启动、上下文恢复、任务合入或任意状态变更后，必须从 DCP 重新观测权威状态，禁止凭记忆假设：\n"
-        f"  - `dcp task progress --project {pid}`\n"
-        f"  - `dcp task next --project {pid} --limit 4`\n"
+        f"{progress_obs_line}\n"
+        f"{next_obs_line}\n"
         f"  - `dcp status --project {pid}`\n"
         f"- 接管疑似陈旧认领或重排队前，先核查原会话活性、未推送提交及在途操作（`dcp status --project {pid} --operation <OP_ID>`），避免抢单或覆盖未合入进展。\n\n"
         f"## 3. Controller（调度与 Multi-Agent 并行执行）\n"
-        f"- 优先解除通往 {target_ref} 关键路径上的前置依赖与高扇出阻塞点。\n"
-        f"- 只要存在多项 `owned_paths` 互不重叠的就绪任务，并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。\n"
+        f"{controller_scope_line}\n"
+        f"- 只要{fanout_scope}存在多项 `owned_paths` 互不重叠的 `ready` 任务，并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。\n"
         f"- 每次通过 `{land_cmd}` 合入后，持续追踪直至验证与独立验收全部流转为 `done`；若出现打回或失败立即归因修复，形成闭环。\n\n"
         f"## 4. Constraints（运行约束）\n"
         f"- 严格遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`；仅在隔离 worktree 的 `owned_paths` 内改动，严禁直接推送受保护分支 `{branch}`。"
         f"{compound_line}{catalog_line}{preland_line}\n"
-        f"- 遇需求歧义、方案取舍或人工签收门禁，尽早通过 `dcp task escalate --project {pid} --id <TASK_ID> --reason \"<原因>\" --question \"<问题>\"` 上报（附证据、所需动作与恢复点），同时继续推进其他无阻塞并行任务。\n\n"
+        f"- 上报与阻塞（严格区分已领取任务与未领取协调升级，避免陈旧会话误伤其他 Worker 接管的任务）：\n"
+        f"  - **已领取任务（claimed）**：须由持有该任务的 Worker 携带其 `task claim` 回执中的 `task.claim_token` 执行：\n"
+        f"    - 升级决策：`dcp task escalate --project {pid} --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\"`\n"
+        f"    - 外部阻塞：`dcp task block --project {pid} --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"`\n"
+        f"  - **未领取任务的协调升级（unclaimed）**：需求歧义、方案取舍或人工签收门禁可直接不带 `--claim-token` 执行 `dcp task escalate --project {pid} --id <TASK_ID> --reason \"<原因>\" --question \"<问题>\"`（附证据、所需动作与恢复点），同时继续推进其他无阻塞并行任务。\n\n"
         f"## 5. Termination（终止条件）\n"
         f"仅在以下任一可验证条件满足时停止并输出终态报告：\n"
-        f"- (a) {target_ref} 及其 DAG 前置闭包全部验证为 `done`，证据与签收齐全；\n"
-        f"- (b) 其余所有未完成任务均为已确认的纯人工门禁/决策（均已带证据、所需动作与恢复点完成 `escalate`），且零可并行推进任务剩余；\n"
+        f"{term_a}\n"
+        f"{term_b}\n"
         f"- (c) 触发显式停止指令或预算上限，并给出有证据支撑的负向报告。\n"
-        f"只要仍有在途验证/验收运行中，或队列中存在可并行就绪任务，禁止提前停止。"
+        f"{term_tail}"
     )
 
 
@@ -235,6 +370,11 @@ def collect_goal_prompt_targets(
                 for lbl in (view.get("include_labels") or ())
                 if isinstance(lbl, str) and str(lbl).strip()
             ]
+            exclude_labels = [
+                str(lbl).strip()
+                for lbl in (view.get("exclude_labels") or ())
+                if isinstance(lbl, str) and str(lbl).strip()
+            ]
             if not anchors and not include_labels:
                 continue
             covered_anchor_ids.update(anchors)
@@ -242,7 +382,10 @@ def collect_goal_prompt_targets(
             if target_id in used_target_ids:
                 target_id = f"{target_id}:{idx}"
             used_target_ids.add(target_id)
-            if anchors:
+            if anchors and include_labels:
+                suffix = f"{_format_anchor_preview(anchors)} + {_format_anchor_preview(include_labels, limit=2)}"
+                option_label = f"{name} ({suffix})"
+            elif anchors:
                 suffix = _format_anchor_preview(anchors)
                 option_label = f"{name} ({suffix})"
             else:
@@ -250,11 +393,13 @@ def collect_goal_prompt_targets(
             targets.append(
                 {
                     "id": target_id,
+                    "milestone_id": vid,
                     "kind": "milestone",
                     "name": name,
                     "description": desc,
                     "anchor_task_ids": anchors,
                     "include_labels": include_labels,
+                    "exclude_labels": exclude_labels,
                     "option_label": option_label,
                     "is_default": bool(view.get("default")),
                 }
@@ -299,11 +444,13 @@ def collect_goal_prompt_targets(
                 tid,
                 {
                     "id": target_id,
+                    "milestone_id": "",
                     "kind": "highlight",
                     "name": goal_name,
                     "description": desc,
                     "anchor_task_ids": [tid],
                     "include_labels": [],
+                    "exclude_labels": [],
                     "option_label": option_label,
                     "is_default": False,
                 },
@@ -346,24 +493,33 @@ def render_worker_prompt_modal(
         desc = str(t.get("description") or "").strip()
         anchors = [str(a).strip() for a in (t.get("anchor_task_ids") or ()) if str(a).strip()]
         inc_labels = [str(lbl).strip() for lbl in (t.get("include_labels") or ()) if str(lbl).strip()]
+        exc_labels = [str(lbl).strip() for lbl in (t.get("exclude_labels") or ()) if str(lbl).strip()]
         opt_label = str(t.get("option_label") or (f"{name} ({_format_anchor_preview(anchors)})" if anchors else name))
         kind = str(t.get("kind") or "milestone")
+        mid = str(t.get("milestone_id") or "").strip()
+        if not mid and kind == "milestone" and tid.startswith("milestone:"):
+            mid = tid[len("milestone:") :].strip()
         prompt_text = build_goal_prompt(
             active_pid,
             goal_name=name,
+            milestone_id=mid if kind == "milestone" else "",
             anchor_task_ids=anchors,
             goal_description=desc,
             include_labels=inc_labels,
+            exclude_labels=exc_labels,
             **pkw,
         )
         rendered_targets.append(
             {
                 "id": tid,
+                "milestone_id": mid if kind == "milestone" else "",
                 "kind": kind,
                 "name": name,
                 "label": opt_label,
                 "description": desc,
                 "anchor_task_ids": anchors,
+                "include_labels": inc_labels,
+                "exclude_labels": exc_labels,
                 "prompt": prompt_text,
             }
         )
@@ -418,10 +574,13 @@ def render_worker_prompt_modal(
             <span>选择目标</span>
             <select id="worker-prompt-goal-select" class="select-input">{"".join(goal_options)}</select>
           </label>
-          <label class="worker-prompt-toolbar">
-            <span>自定义目标 ID</span>
-            <input type="text" id="worker-prompt-goal-task-id" class="text-input" placeholder="可选：直接输入目标任务 ID（多个用逗号分隔），例如 REL-9" autocomplete="off">
-          </label>
+          <div class="prompt-goal-custom-field">
+            <label class="worker-prompt-toolbar">
+              <span>自定义目标 ID</span>
+              <input type="text" id="worker-prompt-goal-task-id" class="text-input" placeholder="直接输入目标任务 ID（多个用逗号分隔），例如 REL-9" autocomplete="off" aria-describedby="worker-prompt-goal-error">
+            </label>
+            <p class="prompt-goal-error hidden" id="worker-prompt-goal-error" role="alert">请先填写目标任务 ID</p>
+          </div>
           <p class="prompt-goal-meta hidden" id="worker-prompt-goal-meta"></p>
         </div>
       </div>

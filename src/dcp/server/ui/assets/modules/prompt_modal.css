@@ -71,6 +71,36 @@
   font-size: 12.5px;
 }
 
+.prompt-goal-custom-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prompt-goal-error {
+  margin: 0;
+  padding-left: 122px;
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 500;
+  color: var(--esc-text);
+}
+
+.worker-prompt-toolbar .text-input.is-invalid {
+  border-color: var(--esc);
+  background: var(--esc-bg);
+}
+
+.worker-prompt-box.is-empty {
+  color: var(--muted);
+  border-style: dashed;
+}
+
+#btn-copy-prompt:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 .prompt-goal-meta {
   margin: 0;
   padding: 7px 10px;
@@ -96,4 +126,5 @@
 @media (max-width: 560px) {
   .prompt-mode-switch { grid-template-columns: 1fr; }
   .worker-prompt-toolbar > span { min-width: 0; width: 100%; }
+  .prompt-goal-error { padding-left: 0; }
 }

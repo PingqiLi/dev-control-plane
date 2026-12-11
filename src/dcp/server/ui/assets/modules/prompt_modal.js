@@ -14,13 +14,19 @@
   }
   if (!cfg || typeof cfg !== "object") return;
 
+  const EMPTY_CUSTOM_GOAL_ERROR = "请先填写目标任务 ID";
+  const EMPTY_CUSTOM_GOAL_PLACEHOLDER =
+    "请先填写目标任务 ID（多个用逗号分隔，例如 REL-9），填写后即可生成可复制的 Goal 闭环指令。";
+
   const tabBtns = Array.from(dlg.querySelectorAll ? dlg.querySelectorAll("[data-prompt-mode]") : []);
   const workerPanel = document.getElementById("prompt-panel-worker");
   const goalPanel = document.getElementById("prompt-panel-goal");
   const workerTaskInput = document.getElementById("worker-prompt-task-id");
   const goalSelect = document.getElementById("worker-prompt-goal-select");
   const goalTaskInput = document.getElementById("worker-prompt-goal-task-id");
+  const goalError = document.getElementById("worker-prompt-goal-error");
   const goalMeta = document.getElementById("worker-prompt-goal-meta");
+  const copyBtn = document.getElementById("btn-copy-prompt");
 
   const targetsById = new Map();
   const goalTargets = Array.isArray(cfg.goal?.targets) ? cfg.goal.targets : [];
@@ -31,6 +37,13 @@
   }
 
   let mode = cfg.default_mode === "goal" ? "goal" : "worker";
+
+  function showToast(msg, isErr) {
+    const toast = document.getElementById("status-toast");
+    if (!toast) return;
+    toast.textContent = msg;
+    toast.classList?.toggle("error", Boolean(isErr));
+  }
 
   function normalizeIds(raw) {
     const out = [];
@@ -44,6 +57,58 @@
     return out.join(", ");
   }
 
+  function resolvePromptState() {
+    if (mode === "worker") {
+      const tid = String(workerTaskInput?.value || "").trim();
+      const autoTpl = String(cfg.worker?.auto ?? promptText.dataset?.autoTemplate ?? "");
+      const targetTpl = String(cfg.worker?.targeted ?? promptText.dataset?.targetedTemplate ?? autoTpl);
+      return {
+        canCopy: true,
+        isEmptyCustomGoal: false,
+        text: tid ? targetTpl.split("__TASK_ID__").join(tid) : autoTpl,
+        meta: "",
+        error: "",
+        receipt: tid ? `已复制 Worker 执行指令（${tid}）` : "已复制 Worker 执行指令",
+      };
+    }
+
+    const selectedId = String(goalSelect?.value || "__custom__");
+    const customIds = normalizeIds(goalTaskInput?.value || "");
+    if (selectedId !== "__custom__" && targetsById.has(selectedId) && !customIds) {
+      const target = targetsById.get(selectedId);
+      const targetName = String(target.name || target.label || selectedId).trim();
+      return {
+        canCopy: true,
+        isEmptyCustomGoal: false,
+        text: String(target.prompt || ""),
+        meta: String(target.description || "").trim(),
+        error: "",
+        receipt: targetName ? `已复制 Goal 闭环指令（${targetName}）` : "已复制 Goal 闭环指令",
+      };
+    }
+
+    if (!customIds) {
+      return {
+        canCopy: false,
+        isEmptyCustomGoal: true,
+        text: EMPTY_CUSTOM_GOAL_PLACEHOLDER,
+        meta: "",
+        error: EMPTY_CUSTOM_GOAL_ERROR,
+        receipt: "",
+      };
+    }
+
+    const customTpl = String(cfg.goal?.custom_template || "");
+    return {
+      canCopy: true,
+      isEmptyCustomGoal: false,
+      text: customTpl.split("__TARGET_ID__").join(customIds),
+      meta: "",
+      error: "",
+      receipt: `已复制 Goal 闭环指令（${customIds}）`,
+    };
+  }
+
   function renderPrompt() {
     if (dlg.dataset) dlg.dataset.promptMode = mode;
     for (const btn of tabBtns) {
@@ -54,35 +119,62 @@
     workerPanel?.classList?.toggle("hidden", mode !== "worker");
     goalPanel?.classList?.toggle("hidden", mode !== "goal");
 
-    if (mode === "worker") {
-      const tid = String(workerTaskInput?.value || "").trim();
-      const autoTpl = String(cfg.worker?.auto ?? promptText.dataset?.autoTemplate ?? "");
-      const targetTpl = String(cfg.worker?.targeted ?? promptText.dataset?.targetedTemplate ?? autoTpl);
-      promptText.textContent = tid ? targetTpl.split("__TASK_ID__").join(tid) : autoTpl;
-      return;
-    }
+    const state = resolvePromptState();
+    promptText.textContent = state.text;
+    promptText.classList?.toggle("is-empty", state.isEmptyCustomGoal);
 
-    const selectedId = String(goalSelect?.value || "__custom__");
-    const customIds = normalizeIds(goalTaskInput?.value || "");
-    if (selectedId !== "__custom__" && targetsById.has(selectedId) && !customIds) {
-      const target = targetsById.get(selectedId);
-      promptText.textContent = String(target.prompt || "");
-      if (goalMeta) {
-        const desc = String(target.description || "").trim();
-        goalMeta.textContent = desc;
-        goalMeta.classList?.toggle("hidden", !desc);
-      }
-      return;
-    }
-
-    const customTpl = String(cfg.goal?.custom_template || "");
-    const replacement = customIds || "<TARGET_TASK_ID>";
-    promptText.textContent = customTpl.split("__TARGET_ID__").join(replacement);
     if (goalMeta) {
-      goalMeta.textContent = "";
-      goalMeta.classList?.add("hidden");
+      goalMeta.textContent = state.meta;
+      goalMeta.classList?.toggle("hidden", !state.meta);
+    }
+    if (goalError) {
+      goalError.textContent = state.error || EMPTY_CUSTOM_GOAL_ERROR;
+      goalError.classList?.toggle("hidden", !state.isEmptyCustomGoal);
+    }
+    if (goalTaskInput) {
+      goalTaskInput.classList?.toggle("is-invalid", state.isEmptyCustomGoal);
+      goalTaskInput.setAttribute?.("aria-invalid", state.isEmptyCustomGoal ? "true" : "false");
+    }
+    if (copyBtn) {
+      copyBtn.disabled = !state.canCopy;
+      copyBtn.setAttribute?.("aria-disabled", state.canCopy ? "false" : "true");
     }
   }
+
+  // Preempt app.js's bubble-phase listener on #btn-copy-prompt via capture on #dlg-worker-prompt.
+  dlg.addEventListener(
+    "click",
+    async (event) => {
+      const btn = copyBtn || document.getElementById("btn-copy-prompt");
+      if (!btn) return;
+      const rawTarget = event.target;
+      const hitCopy =
+        rawTarget === btn ||
+        (rawTarget && typeof rawTarget.closest === "function" && rawTarget.closest("#btn-copy-prompt") === btn);
+      if (!hitCopy) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      event.stopImmediatePropagation?.();
+      const state = resolvePromptState();
+      if (!state.canCopy) {
+        renderPrompt();
+        goalTaskInput?.focus?.();
+        showToast(state.error || EMPTY_CUSTOM_GOAL_ERROR, true);
+        return;
+      }
+      try {
+        if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+          throw new Error("clipboard unavailable");
+        }
+        await navigator.clipboard.writeText(state.text);
+        showToast(state.receipt, false);
+        dlg.close?.();
+      } catch (_) {
+        showToast("复制失败，请手动全选复制", true);
+      }
+    },
+    true
+  );
 
   for (const btn of tabBtns) {
     btn.addEventListener("click", () => {

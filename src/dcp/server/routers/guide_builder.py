@@ -54,21 +54,16 @@ def _summary_language_meta(config):
     return proj_lang, comp_lang, f"- **Summary Language**: `{proj_lang}`{suffix}"
 
 
-def build_guide(spec, prefix_rules, review_gate, *, compact=False):
-    pid = spec.project_id
-    cfg = spec.config if isinstance(spec.config, dict) else {}
-    gh_policy = resolve_github_sync_policy(spec)
-    task_authority = gh_policy["task_authority"]
-    github_sync_enabled = gh_policy["enabled"]
-    github_sync_auto_pull = gh_policy["auto_pull"]
-    delivery_mode = delivery_mode_for(spec.provider, cfg)
-
-    category_labels = _category_labels(prefix_rules)
-    harness_options = HarnessRegistry(cfg).list_harnesses()
-    category = " --label " + shlex.quote(category_labels[0]["label"]) if category_labels else ""
-    goal_catalog_policy = resolve_goal_catalog_track_policy(cfg)
-    gc_enabled = bool(goal_catalog_policy["enabled"])
-    track_flag = " --track bug" if gc_enabled else ""
+def _build_guide_commands(
+    pid: str,
+    *,
+    category: str,
+    track_flag: str,
+    gc_enabled: bool,
+    has_catalog_path: bool,
+    github_sync_enabled: bool,
+    delivery_mode: str,
+) -> dict[str, str]:
     commands: dict[str, str] = {
         "guide": f"dcp guide --project {pid}",
         "init": f"dcp project init --project {pid}",
@@ -101,6 +96,9 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
             else f'dcp task update --project {pid} --id <TASK_ID> --track <bug|roadmap|chore|post-gate|gate> --paths <path> --reason "<reason>"'
         ),
         "claim": f"dcp task claim --project {pid} --id <TASK_ID> --harness codex --author-model <model>",
+        "claim_worktree": (
+            f"dcp task claim --project {pid} --id <TASK_ID> --harness <HARNESS> --worktree --author-model <model>"
+        ),
         "block": f'dcp task block --project {pid} --id <TASK_ID> --kind external_wait --reason "<reason>"',
         "unblock": f'dcp task unblock --project {pid} --id <TASK_ID> --note "<note>"',
         "escalate": (
@@ -128,8 +126,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         ),
         "sync_github": f"dcp task sync-github --project {pid}",
     }
-
-    if not gc_enabled or not cfg["goal_catalog"].get("repo_relpath"):
+    if not has_catalog_path:
         del commands["catalog_governance"]
     if not github_sync_enabled:
         del commands["add_sync_github"], commands["sync_github"]
@@ -137,6 +134,36 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         for key in ("land", "catalog_governance"):
             if key in commands:
                 commands[key] += " --pr <PR_NUMBER>"
+    return commands
+
+
+def build_guide(spec, prefix_rules, review_gate, *, compact=False):
+    pid = spec.project_id
+    cfg = spec.config if isinstance(spec.config, dict) else {}
+    gh_policy = resolve_github_sync_policy(spec)
+    task_authority = gh_policy["task_authority"]
+    github_sync_enabled = gh_policy["enabled"]
+    github_sync_auto_pull = gh_policy["auto_pull"]
+    delivery_mode = delivery_mode_for(spec.provider, cfg)
+
+    category_labels = _category_labels(prefix_rules)
+    harness_options = HarnessRegistry(cfg).list_harnesses()
+    category = " --label " + shlex.quote(category_labels[0]["label"]) if category_labels else ""
+    goal_catalog_policy = resolve_goal_catalog_track_policy(cfg)
+    gc_enabled = bool(goal_catalog_policy["enabled"])
+    track_flag = " --track bug" if gc_enabled else ""
+    has_catalog_path = bool(
+        gc_enabled and isinstance(cfg.get("goal_catalog"), dict) and cfg["goal_catalog"].get("repo_relpath")
+    )
+    commands = _build_guide_commands(
+        pid,
+        category=category,
+        track_flag=track_flag,
+        gc_enabled=gc_enabled,
+        has_catalog_path=has_catalog_path,
+        github_sync_enabled=github_sync_enabled,
+        delivery_mode=delivery_mode,
+    )
     delivery_rule = ("Confirm the candidate commit is pushed to the authoritative repository/staging ref. "
                      f"Run `{commands['land']}`. Without --wait, exit 0 for HTTP 202 only confirms enqueue. "
                      "Check operation.state and task_completion.state (done or awaiting_acceptance). "
@@ -158,13 +185,20 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         f"- **Task Authority**: `{task_authority}` | **GitHub Sync**: `{gh_status}`, auto_close_on_complete={gh_policy['auto_close_on_complete']} (default False)",
         f"- **Category Labels -> Prefix**: {prefix_summary}",
         f"- **Allowed Harnesses**: {harnesses_str}", lang_line,
-        "- Codex and Antigravity claims automatically use the current session ID. Other harnesses require `--owner`.",
+        f"- Claim in an isolated worktree with `{commands['claim_worktree']}`, then `cd` into the returned `worktree_path` before reading context or editing code. Codex and Antigravity claims automatically use the current session ID; other harnesses require `--owner`.",
     ]
     if compact:
-        subset = {k: commands[k] for k in ("next", "claim", "context", "ack", "decision", "land", "status_operation", "resolve")}
+        subset = {
+            k: commands[k]
+            for k in ("next", "claim", "claim_worktree", "context", "ack", "decision", "land", "status_operation", "resolve")
+        }
+        compact_cmds = [
+            commands[k]
+            for k in ("next", "claim_worktree", "context", "ack", "decision", "land", "status_operation", "resolve")
+        ]
         return {"project_id": pid, "task_authority": task_authority, "category_labels": category_labels,
                 "commands": subset, "markdown": "\n".join([*md_lines, delivery_rule, recovery_rule, "```bash",
-                                                          *subset.values(), "```"])}
+                                                          *compact_cmds, "```"])}
     md_lines.append("## Rules")
     milestone_views = parse_milestone_views(cfg)
     milestone_views_dicts = [v.to_dict() for v in milestone_views]
@@ -334,7 +368,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
             commands["add_blocked"],
             *([commands["add_sync_github"]] if github_sync_enabled else []),
             commands["update"],
-            commands["claim"],
+            commands["claim_worktree"],
             commands["escalate"],
             commands["land"],
             *([commands["catalog_governance"]] if "catalog_governance" in commands else []),
