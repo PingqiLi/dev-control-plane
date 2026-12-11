@@ -63,21 +63,24 @@ def test_non_scored_goal_catalog_hides_all_score_labels_and_keeps_sidebar_badge_
 
     proj = {"project_id": "demo", "provider": "local", "config": {"goal_catalog": {"progress_mode": "tasks"}}}
     tasks = [
-        {"task_id": "T-1", "title": "发布前验证", "state": "ready", "priority": 20, "context": {"goal_alignment": {"track": "goal", "remaining_weight": 40, "unaccepted_items": [{"id": "N-2", "code": "REL-01", "remaining_weight": 40, "outcome": "完成生产演练"}]}}},
-        {"task_id": "T-2", "title": "已完成任务", "state": "done", "priority": 40, "context": {}},
+        {"task_id": "T-1", "title": "发布前验证", "state": "ready", "priority": 20, "depends_on": ["T-2"], "context": {"goal_alignment": {"track": "goal", "remaining_weight": 40, "unaccepted_items": [{"id": "N-2", "code": "REL-01", "remaining_weight": 40, "outcome": "完成生产演练"}]}}},
+        {"task_id": "T-2", "title": "已完成前置任务", "state": "done", "priority": 40, "depends_on": [], "context": {}},
+        {"task_id": "T-3", "title": "闭环外维护任务", "state": "ready", "priority": 80, "depends_on": [], "context": {}},
     ]
     progress = {
-        "total": 2, "done": 1, "completion_pct": 50.0,
-        "counts": {"done": 1, "ready": 1},
+        "total": 3, "done": 1, "completion_pct": 33.3,
+        "counts": {"done": 1, "ready": 2},
         "goal_catalog": _sample_catalog(),
     }
     html = render_board_page(
         projects=[proj], active_project=proj, tasks=tasks, progress=progress,
-        ready_next_ids={"T-1"}, operations=[], health={"status": "ok"},
+        ready_next_ids={"T-1", "T-3"}, operations=[], health={"status": "ok"},
     )
     assert 'data-nav-view="scorecard" data-view-label="进度概览"' in html
     assert '<span class="sb-nav-text">准入计分卡</span>' not in html
+    # Goal closure includes T-1 + prerequisite T-2 (1/2 = 50.0%), excluding non-gate T-3
     assert '<span class="sb-badge sb-badge-done" title="已完成 1/2 项（50.0%）">1/2</span>' in html
+    assert "闭环外另有 1 项在途任务" in html
     assert "已验收 0 / 1 项" in html
     assert "已验收 0 / 40 分" not in html
     assert "待验收 40 分" not in html
@@ -281,18 +284,23 @@ def test_category_progress_cards_and_drilldown_without_goal_catalog() -> None:
         {"task_id": "UI-2", "title": "UI active work", "state": "claimed", "priority": 10, "context": {"labels": ["domain:ui"]}},
         {"task_id": "OPS-1", "title": "Ops ready", "state": "ready", "priority": 20, "context": {"labels": ["domain:ops"]}},
     ]
-    prog = {"total": 5, "done": 2, "completion_pct": 40.0, "counts": {"done": 2, "claimed": 1, "ready": 1, "cancelled": 1}}
+    prog = {"total": 4, "done": 2, "cancelled": 1, "completion_pct": 50.0, "counts": {"done": 2, "claimed": 1, "ready": 1, "cancelled": 1}}
     html = render_board_page(
         projects=[proj], active_project=proj, tasks=tasks, progress=prog,
         ready_next_ids={"OPS-1"}, operations=[], health={"status": "ok"},
     )
+    # Without a goal/milestone, top panel shows inventory + CTA instead of a misleading `%` bar
+    assert "progress-panel-no-goal" in html
+    assert "未设定目标" in html
+    assert "+ 设定目标" in html
+    assert 'role="progressbar"' not in html
+    assert "另有 1 项已取消（不计入统计）" in html
     assert 'id="category-progress"' in html
-    assert "按类别进度" in html
-    assert "progress-legend" in html and "已取消 1" in html
+    assert "按类别分布" in html
     assert 'data-category="UI"' in html and 'data-category="OPS"' in html and 'data-category="CORE"' in html
-    # Open categories (UI, OPS) sort before 100%-done CORE; cancelled excluded from CORE count (1/1)
+    # Open categories (UI, OPS) sort before delivered CORE; cancelled excluded from CORE count
     assert html.index('data-category="UI"') < html.index('data-category="CORE"')
-    assert "已完成 <b>1</b> / 1 项" in html
+    assert "累计已完成 <b>1</b> 项" in html
     assert 'href="/ui/projects/demo?view=scorecard&amp;category=UI#category-progress"' in html
 
     detail_html = render_board_page(

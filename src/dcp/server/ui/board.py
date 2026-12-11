@@ -24,11 +24,12 @@ from .common import (
     _fmt_age,
     _fmt_elapsed_short,
     _truncate_text,
+    inbox_count,
 )
-from .common import inbox_count
 from .compound import compound_nav_counts, render_compound_panel
 from .delivery import render_delivery_panel, render_status_and_review_panel
 from .details import is_pre_land_review_enabled
+from .goal_views import render_milestone_editor_modal
 from .scorecard import _build_board_url, is_scored_goal_catalog, render_progress_panel, resolve_active_milestone_view
 
 from .static import asset_url
@@ -39,7 +40,7 @@ _VIEW_LEADS = {
     "tasks": "用看板按状态看进度，用列表逐项查找或按领域分组，用依赖图看哪些任务必须先完成。",
     "infra": "实时监控交付流水线：正在跑的自动化验证与合入队列、各执行者当前锁定的代码路径，以及最近交付结果；平时无报错无需介入，排查卡单或失败时来这里看现场。",
     "review": "查看合入前预审与合入后独立验收的队列、结论和复审报告。",
-    "scorecard": "按任务类别、里程碑或能力分组查看项目整体完成度与各模块在途进展。",
+    "scorecard": "查看目标（里程碑/准入门禁）的前置闭环进度，以及各任务类别的在途与交付分布。",
     "goal": "查看达成项目核心目标还要完成哪些任务，以及哪些前置任务阻碍了进度。",
     "compound": "沉淀从历史返工与复审中提炼的避坑经验卡与改进提案；按任务路径自动挂载给开发 Agent 并追踪 30 天实证效果。",
 }
@@ -634,7 +635,6 @@ def render_board_page(
     active_mv, all_mvs = resolve_active_milestone_view(milestone_views_data, eff_milestone)
     has_dep_edges = any(bool(v) for v in (dep_graph.get("depends_on") or {}).values())
     show_milestone_tab = bool(all_mvs) or has_dep_edges or eff_group_by == "milestone"
-    has_milestone_panel = goal_cat is None and active_mv is not None
 
     # Extract authoritative 4-way awaiting_acceptance classification & unified buckets
     (
@@ -962,7 +962,8 @@ def render_board_page(
         active_ops=[op for op in active_ops if op.get("kind") in ("verify", "deliver")],
         sidebar_progress_sub=prog_res.sidebar_progress_sub,
         sidebar_progress_title=prog_res.sidebar_progress_title,
-        scored_catalog=is_scored_goal_catalog(proj_cfg),
+        sidebar_has_goal=prog_res.has_goal,
+        scored_catalog=scored_cat,
         patrol_count=len((effective_patrol_state or {}).get("findings", ())),
         total=visible_total,
         active_cnt=active_cnt,
@@ -984,6 +985,8 @@ def render_board_page(
         auto_close_on_complete=bool(gh_sync_cfg.get("auto_close_on_complete", False)),
     )
 
+    modals_html += render_milestone_editor_modal(active_pid=active_pid, tasks=tasks, dep_graph=dep_graph, milestone_views_cfg=proj_cfg.get("milestone_views"))
+    has_milestone_panel = (not (goal_cat is not None and scored_cat)) and active_mv is not None
     board_rev_attr = f' data-board-revision="{_esc(board_revision)}"' if board_revision else ""
     milestone_panel_attr = ' data-has-milestone-panel="1"' if has_milestone_panel else ""
     scorecard_head_views = "scorecard tasks" if has_milestone_panel else "scorecard"

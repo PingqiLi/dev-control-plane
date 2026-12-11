@@ -589,12 +589,14 @@ class TaskBoardViewsMixin:
                 escalations.append(
                     {"task_id": t.task_id, "title": t.title, "reason": t.escalation_reason}
                 )
-        total = len(tasks)
+        cancelled = counts.get("cancelled", 0)
+        total = len(tasks) - cancelled
         done = counts.get("done", 0)
         return {
             "project_id": project_id,
             "total": total,
             "done": done,
+            "cancelled": cancelled,
             "completion_pct": round((done / total) * 100.0, 1) if total else 0.0,
             "counts": counts,
             "active_leases": self.active_leases(project_id),

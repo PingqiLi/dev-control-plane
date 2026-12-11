@@ -162,13 +162,13 @@ def compute_overall_progress(
     local_only_done = 0
     local_done_open_on_gh = 0
     for t in tasks_list:
-        ctx = t.context if hasattr(t, "context") else (t.get("context") or {})
         st = t.state if hasattr(t, "state") else t.get("state")
-        is_gh = _is_github_linked_source(ctx.get("source")) or _is_positive_issue_number(ctx.get("issue_number"))
-        if not is_gh:
+        if st == "cancelled":
+            continue
+        ctx = t.context if hasattr(t, "context") else (t.get("context") or {})
+        if not (_is_github_linked_source(ctx.get("source")) or _is_positive_issue_number(ctx.get("issue_number"))):
             local_only_total += 1
-            if st == "done":
-                local_only_done += 1
+            local_only_done += int(st == "done")
         elif st == "done" and str(ctx.get("github_state") or "open").lower() == "open":
             local_done_open_on_gh += 1
 

@@ -1742,6 +1742,7 @@
     }
     for (const link of document.querySelectorAll(".group-by-tab, .milestone-pill, .group-bar-dag-link, .dag-back-group-link")) {
       const dest = taskNavigationUrl(link.href, url);
+      if (view === "scorecard" && link.classList.contains("milestone-pill")) dest.searchParams.set("view", "scorecard");
       if (link.href !== dest.href) link.href = dest.href;
     }
     if (url.href !== window.location.href) window.history[method](window.history.state, "", url);

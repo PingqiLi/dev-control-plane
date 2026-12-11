@@ -205,6 +205,8 @@ def test_github_issues_bidirectional_sync_and_idempotency(tmp_path: Path) -> Non
 def test_claim_harness_follows_current_owner_on_task_card(tmp_path: Path, monkeypatch, capsys) -> None:
     from dcp.cli import main
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     db_path = tmp_path / "state.sqlite3"
     app = ControlPlaneApp(StateDB(db_path))
     app.projects.register(_make_project_spec())

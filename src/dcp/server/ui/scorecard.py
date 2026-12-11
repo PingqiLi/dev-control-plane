@@ -15,7 +15,7 @@ from ...pipeline.goal_catalog import (
     resolve_catalog_item_bindings,
     resolve_goal_catalog_track_policy,
 )
-from .category_progress import render_task_progress_legend
+from .goal_views import compute_goal_catalog_closure, render_no_goal_inventory_panel
 from .task_tree import issue_number, prerequisite_ids, task_link
 from .common import (
     present_task_status,
@@ -859,6 +859,7 @@ class ProgressPanelResult:
     sidebar_progress_bar_html: str
     sidebar_blocking_gates: int
     sidebar_progress_title: str = ""
+    has_goal: bool = True
 
 
 def _build_board_url(
@@ -912,6 +913,115 @@ def resolve_active_milestone_view(
     return views[0], views
 
 
+def _build_goal_catalog_artifacts(
+    *,
+    active_pid: str,
+    spec: dict[str, Any],
+    spec_cfg: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    tasks_by_id: dict[str, dict[str, Any]],
+    tasks_by_issue_num: dict[int, Any],
+    goal_cat: dict[str, Any],
+    alignment_drifts: list[dict[str, Any]],
+    acc_pol: dict[str, Any],
+    scorecard_group: str | None,
+    node_group_by_id: dict[str, str],
+    group_id_by_ref: dict[str, str],
+    bucket_by_tid: dict[str, tuple[str, str, str]] | None,
+    scored: bool,
+) -> dict[str, Any]:
+    """Compute goal_catalog visibility, hard-gate strip, unbound/maintenance strips, and scorecard HTML."""
+    gc_policy = resolve_goal_catalog_track_policy(spec_cfg)
+    maintenance_active_tasks: list[tuple[str, dict[str, Any]]] = []
+    (
+        node_weights, node_bound_states, node_task_stats, total_unfinished_linked, unbound_active_tasks,
+    ) = _compute_goal_task_visibility(
+        goal_cat, tasks, tasks_by_id, tasks_by_issue_num,
+        gate_scope_labels=gc_policy["gate_scope_labels"],
+        non_gate_labels=gc_policy["non_gate_labels"],
+        maintenance_tasks_out=maintenance_active_tasks,
+    )
+
+    hard_gates = goal_cat.get("hard_gates") if isinstance(goal_cat.get("hard_gates"), dict) else None
+    scorecard_base_url = f'/ui/projects/{quote(active_pid, safe="")}?view=scorecard'
+    sidebar_blocking_gates = 0
+    if hard_gates and hard_gates.get("items") and not hard_gates.get("all_passed"):
+        gate_chip_parts: list[str] = []
+        first_blocking_gid = ""
+        for it in hard_gates["items"]:
+            is_passed = bool(it.get("passed"))
+            if not is_passed:
+                sidebar_blocking_gates += 1
+            it_id = str(it.get("id") or "")
+            it_code = str(it.get("code") or it_id)
+            it_kind = str(it.get("kind") or "")
+            cls = "gate-pass" if is_passed else "gate-block"
+            if it_kind == "group":
+                target_gid = group_id_by_ref.get(it_id) or group_id_by_ref.get(it_code) or it_id
+            else:
+                target_gid = (
+                    node_group_by_id.get(it_id) or node_group_by_id.get(it_code)
+                    or group_id_by_ref.get(it_id) or group_id_by_ref.get(it_code) or ""
+                )
+            if not is_passed and target_gid and not first_blocking_gid:
+                first_blocking_gid = target_gid
+            chip_text = (
+                f'{_esc(it_code)} ({int(it.get("earned", 0))}/{int(it.get("weight", 0))})'
+                if scored
+                else f'{_esc(it_code)} · {"已通过" if is_passed else "待验收"}'
+            )
+            if target_gid:
+                chip_href = f'{scorecard_base_url}&amp;group={quote(target_gid, safe="")}#goal-scorecard'
+                gate_chip_parts.append(
+                    f'<a class="gate-chip {cls}" href="{chip_href}" '
+                    f'data-gate-group="{_esc(target_gid)}" data-gate-passed="{"1" if is_passed else "0"}" '
+                    f'title="查看 {_esc(it_code)} 所属分组验收明细">{chip_text}</a>'
+                )
+            else:
+                gate_chip_parts.append(f'<span class="gate-chip {cls}">{chip_text}</span>')
+        gate_chips = " ".join(gate_chip_parts)
+        detail_target_attr = f' data-target-group="{_esc(first_blocking_gid)}"' if first_blocking_gid else ""
+        hard_gate_html = (
+            f'<div class="hard-gate-strip" role="status">'
+            f'<div class="hard-gate-left">'
+            f'<span class="badge st-escalated">未达生产准入门槛</span>'
+            f"{gate_chips}"
+            f"</div>"
+            f'<button type="button" class="link-btn js-open-scorecard"{detail_target_attr}>明细 ›</button>'
+            f"</div>"
+        )
+    else:
+        hard_gate_html = '<div class="gate-footer-row"><button type="button" class="link-btn js-open-scorecard">查看能力分组 ›</button></div>'
+
+    unbound_tasks_html = _render_unbound_active_strip(
+        unbound_active_tasks, bucket_by_tid=bucket_by_tid,
+    ) + _render_non_gate_maintenance_strip(
+        maintenance_active_tasks, bucket_by_tid=bucket_by_tid,
+    )
+    goal_scorecard_html = _render_goal_scorecard(
+        goal_cat,
+        project=active_pid,
+        repo=spec.get("repository_slug") or "",
+        signoff={str(x).strip() for x in (acc_pol.get("human_signoff_items") or [])},
+        group_id=scorecard_group,
+        records=_render_acceptance_records(active_pid, alignment_drifts, tasks, section_id="acceptance-records"),
+        tasks_by_id=tasks_by_id,
+        tasks_by_issue_num=tasks_by_issue_num,
+        node_task_stats=node_task_stats,
+        stage_labels=gc_policy["stage_labels"],
+        scored=scored,
+    )
+    return {
+        "node_weights": node_weights,
+        "node_bound_states": node_bound_states,
+        "total_unfinished_linked": total_unfinished_linked,
+        "sidebar_blocking_gates": sidebar_blocking_gates,
+        "hard_gate_html": hard_gate_html,
+        "unbound_tasks_html": unbound_tasks_html,
+        "goal_scorecard_html": goal_scorecard_html,
+    }
+
+
 def render_progress_panel(
     *,
     active_pid: str,
@@ -937,7 +1047,7 @@ def render_progress_panel(
     selected_milestone: str | None = None,
     group_by: str = "status",
 ) -> ProgressPanelResult:
-    """Render the Progress Panel, Hard Gate strip, Milestone View panel, and Collapsible Capability Scorecard."""
+    """Render the Goal Progress Panel, Hard Gate strip, Milestone View panel, and Capability Scorecard."""
     goal_scorecard_html = ""
     hard_gate_html = ""
     unbound_tasks_html = ""
@@ -946,211 +1056,93 @@ def render_progress_panel(
     milestone_desc_html = ""
     progress_legend_html = ""
     awaiting_explain_html = ""
-    sidebar_progress_label = "进度"
+    sidebar_progress_label = "进度概览"
     sidebar_progress_sub = f"{done_cnt}/{total}"
     sidebar_progress_title = f"已完成 {done_cnt}/{total} 项"
     sidebar_progress_bar_html = ""
     sidebar_blocking_gates = 0
+    manage_goals_btn = (
+        f'<button type="button" class="btn btn-ghost btn-xs js-open-milestone-modal" '
+        f'data-project="{_esc(active_pid)}" title="配置里程碑目标与终局锚点">管理目标</button>'
+    )
 
+    spec_cfg = spec.get("config") if isinstance(spec.get("config"), dict) else {}
+    scored_goal_cat = (goal_cat is not None) and is_scored_goal_catalog(spec_cfg)
     active_mv, all_mvs = resolve_active_milestone_view(milestone_views, selected_milestone)
 
+    gc_extra: dict[str, Any] | None = None
     if goal_cat is not None:
-        spec_cfg = spec.get("config") if isinstance(spec.get("config"), dict) else {}
-        scored = is_scored_goal_catalog(spec_cfg)
-        gc_policy = resolve_goal_catalog_track_policy(spec_cfg)
-        cfg_gate_scopes = gc_policy["gate_scope_labels"]
-        cfg_non_gate = gc_policy["non_gate_labels"]
-        cfg_stage_labels = gc_policy["stage_labels"]
-        maintenance_active_tasks: list[tuple[str, dict[str, Any]]] = []
-        (
-            node_weights, node_bound_states, node_task_stats, total_unfinished_linked, unbound_active_tasks,
-        ) = _compute_goal_task_visibility(
-            goal_cat, tasks, tasks_by_id, tasks_by_issue_num,
-            gate_scope_labels=cfg_gate_scopes, non_gate_labels=cfg_non_gate,
-            maintenance_tasks_out=maintenance_active_tasks,
+        gc_extra = _build_goal_catalog_artifacts(
+            active_pid=active_pid, spec=spec, spec_cfg=spec_cfg, tasks=tasks,
+            tasks_by_id=tasks_by_id, tasks_by_issue_num=tasks_by_issue_num,
+            goal_cat=goal_cat, alignment_drifts=alignment_drifts, acc_pol=acc_pol,
+            scorecard_group=scorecard_group, node_group_by_id=node_group_by_id,
+            group_id_by_ref=group_id_by_ref, bucket_by_tid=bucket_by_tid, scored=scored_goal_cat,
         )
+        goal_scorecard_html = gc_extra["goal_scorecard_html"]
+        sidebar_blocking_gates = gc_extra["sidebar_blocking_gates"]
 
+    if scored_goal_cat and goal_cat is not None and gc_extra is not None:
         gate_label = str(goal_cat.get("gate_label") or "").strip()
-        if scored:
-            progress_heading = gate_label or "准入进度"
-            sidebar_progress_label = _truncate_text(re.sub(r"[（(].*?[)）]", "", progress_heading).strip() or "准入进度", 12)
-        else:
-            cleaned_gate = re.sub(r"[（(].*?[)）]", "", gate_label).strip()
-            progress_heading = "项目进度" if (not cleaned_gate or "计分" in cleaned_gate or "评分" in cleaned_gate) else cleaned_gate
-            sidebar_progress_label = "进度概览"
+        progress_heading = gate_label or "准入进度"
+        sidebar_progress_label = _truncate_text(re.sub(r"[（(].*?[)）]", "", progress_heading).strip() or "准入进度", 12)
+        bar_total = int(goal_cat.get("total_weight", 0))
+        bar_done = int(goal_cat.get("earned_weight", 0))
+        display_pct = float(goal_cat.get("completion_pct", 0.0))
+        awaiting_states = {"awaiting_acceptance", "signoff_awaiting"}
+        full_awaiting_w = partial_awaiting_w = 0
+        for nid, states_list in gc_extra["node_bound_states"].items():
+            w = gc_extra["node_weights"].get(nid, 0)
+            if w <= 0 or not states_list:
+                continue
+            if any(s in awaiting_states for s in states_list):
+                if all(s in _LANDED_TASK_STATES for s in states_list):
+                    full_awaiting_w += w
+                else:
+                    partial_awaiting_w += w
+        awaiting_weight = min(full_awaiting_w, max(0, bar_total - bar_done))
+        partial_awaiting_weight = min(partial_awaiting_w, max(0, bar_total - bar_done - awaiting_weight))
+        done_pct_w = (bar_done / bar_total) * 100.0 if bar_total > 0 else 0.0
+        awaiting_pct_w = (awaiting_weight / bar_total) * 100.0 if bar_total > 0 else 0.0
+        unstarted_weight = max(0, bar_total - bar_done - awaiting_weight)
 
-        if not scored:
-            non_cancelled_tasks = [t for t in tasks if str(t.get("state") or "") != "cancelled"]
-            task_total = len(non_cancelled_tasks) if non_cancelled_tasks else total
-            task_done = sum(1 for t in non_cancelled_tasks if str(t.get("state") or "") == "done") if non_cancelled_tasks else done_cnt
-            task_awaiting = sum(1 for t in non_cancelled_tasks if str(t.get("state") or "") == "awaiting_acceptance")
-            task_active = sum(1 for t in non_cancelled_tasks if str(t.get("state") or "") in ("claimed", "verifying")) if non_cancelled_tasks else active_cnt
-            task_ready = sum(1 for t in non_cancelled_tasks if str(t.get("state") or "") == "ready") if non_cancelled_tasks else ready_cnt
-            task_pending = sum(1 for t in non_cancelled_tasks if str(t.get("state") or "") == "pending")
-            task_blocked_esc = sum(1 for t in non_cancelled_tasks if str(t.get("state") or "") in ("blocked", "escalated")) if non_cancelled_tasks else esc_cnt
-            display_pct = round((task_done / task_total) * 100.0, 1) if task_total > 0 else 0.0
-
-            def _seg_w_t(n: int) -> str:
-                return f"{(n / task_total) * 100.0:.2f}" if task_total > 0 else "0.00"
-
-            sidebar_progress_sub = f"{task_done}/{task_total}"
-            sidebar_progress_title = f"已完成 {task_done}/{task_total} 项（{display_pct:.1f}%）"
-            progress_metric_html = f'<span class="pct-num">{display_pct:.1f}%</span><span class="pct-frac">已完成 {task_done} / {task_total} 项</span>'
-            progress_bar_html = f"""
-      <div class="progress-track" role="progressbar" aria-label="{_esc(progress_heading)}" aria-valuenow="{int(round(display_pct))}" aria-valuemin="0" aria-valuemax="100">
-        <div class="seg seg-done" data-pct="{_seg_w_t(task_done)}" title="已完成 {task_done} 项"></div>
-        <div class="seg seg-awaiting" data-pct="{_seg_w_t(task_awaiting)}" title="待验收 {task_awaiting} 项"></div>
-        <div class="seg seg-active" data-pct="{_seg_w_t(task_active)}" title="进行中 {task_active} 项"></div>
-        <div class="seg seg-ready" data-pct="{_seg_w_t(task_ready)}" title="待开发 {task_ready} 项"></div>
-        <div class="seg seg-escalated" data-pct="{_seg_w_t(task_blocked_esc)}" title="阻塞/决策 {task_blocked_esc} 项"></div>
-      </div>"""
-            sb_segs = [f'<div class="seg seg-done" data-pct="{_seg_w_t(task_done)}"></div>']
-            if task_awaiting > 0:
-                sb_segs.append(f'<div class="seg seg-awaiting" data-pct="{_seg_w_t(task_awaiting)}"></div>')
-            if task_active > 0:
-                sb_segs.append(f'<div class="seg seg-active" data-pct="{_seg_w_t(task_active)}"></div>')
-            sidebar_progress_bar_html = f'<div class="mini-progress-track">{"".join(sb_segs)}</div>'
-
-            t_legend = [f'<span class="legend-item"><span class="legend-swatch swatch-done"></span>已完成 {task_done}</span>']
-            for cnt, sw, lbl in (
-                (task_awaiting, "swatch-awaiting", "待验收"), (task_active, "swatch-active", "进行中"),
-                (task_ready, "swatch-ready", "待开发"), (task_pending, "swatch-rem", "等待依赖"),
-                (task_blocked_esc, "swatch-escalated", "阻塞/决策"),
-            ):
-                if cnt > 0:
-                    t_legend.append(f'<span class="legend-item"><span class="legend-swatch {sw}"></span>{lbl} {cnt}</span>')
-            progress_legend_html = f'<div class="progress-legend">{"".join(t_legend)}</div>'
-            if total_unfinished_linked > 0:
-                awaiting_explain_html = f'<p class="progress-note">未验收节点下尚有 {total_unfinished_linked} 项未完成关联任务</p>'
-        else:
-            bar_total = int(goal_cat.get("total_weight", 0))
-            bar_done = int(goal_cat.get("earned_weight", 0))
-            display_pct = float(goal_cat.get("completion_pct", 0.0))
-            awaiting_states = {"awaiting_acceptance", "signoff_awaiting"}
-            full_awaiting_w = 0
-            partial_awaiting_w = 0
-            for nid, states_list in node_bound_states.items():
-                w = node_weights.get(nid, 0)
-                if w <= 0 or not states_list:
-                    continue
-                if any(s in awaiting_states for s in states_list):
-                    if all(s in _LANDED_TASK_STATES for s in states_list):
-                        full_awaiting_w += w
-                    else:
-                        partial_awaiting_w += w
-            awaiting_weight = min(full_awaiting_w, max(0, bar_total - bar_done))
-            partial_awaiting_weight = min(partial_awaiting_w, max(0, bar_total - bar_done - awaiting_weight))
-            done_pct_w = (bar_done / bar_total) * 100.0 if bar_total > 0 else 0.0
-            awaiting_pct_w = (awaiting_weight / bar_total) * 100.0 if bar_total > 0 else 0.0
-            unstarted_weight = max(0, bar_total - bar_done - awaiting_weight)
-
-            sidebar_progress_sub = f"{bar_done}/{bar_total}分"
-            sidebar_progress_title = f"已验收 {bar_done}/{bar_total} 分（{display_pct:.1f}%）"
-            progress_metric_html = f'<span class="pct-num">{display_pct:.1f}%</span><span class="pct-frac">已验收 {bar_done} / {bar_total} 分</span>'
-
-            awaiting_seg_html = (
-                f'<div class="seg seg-awaiting" data-pct="{awaiting_pct_w:.2f}" '
-                f'title="已合入，待验收 {awaiting_weight} 分（未计入 {display_pct:.1f}%）"></div>'
-                if awaiting_weight > 0
-                else ""
-            )
-            progress_bar_html = f"""
+        sidebar_progress_sub = f"{bar_done}/{bar_total}分"
+        sidebar_progress_title = f"已验收 {bar_done}/{bar_total} 分（{display_pct:.1f}%）"
+        progress_metric_html = f'<span class="pct-num">{display_pct:.1f}%</span><span class="pct-frac">已验收 {bar_done} / {bar_total} 分</span>'
+        awaiting_seg_html = (
+            f'<div class="seg seg-awaiting" data-pct="{awaiting_pct_w:.2f}" '
+            f'title="已合入，待验收 {awaiting_weight} 分（未计入 {display_pct:.1f}%）"></div>'
+            if awaiting_weight > 0 else ""
+        )
+        progress_bar_html = f"""
       <div class="progress-track" role="progressbar" aria-label="{_esc(progress_heading)}" aria-valuenow="{int(round(display_pct))}" aria-valuemin="0" aria-valuemax="100">
         <div class="seg seg-done" data-pct="{done_pct_w:.2f}" title="已验收 {bar_done} 分"></div>
         {awaiting_seg_html}
       </div>"""
-            sidebar_progress_bar_html = (
-                f'<div class="mini-progress-track">'
-                f'<div class="seg seg-done" data-pct="{done_pct_w:.2f}"></div>'
-                f'{f"""<div class="seg seg-awaiting" data-pct="{awaiting_pct_w:.2f}"></div>""" if awaiting_weight > 0 else ""}'
-                f"</div>"
-            )
-            note_bits: list[str] = []
-            if awaiting_weight > 0:
-                note_bits.append(f"已合入，待验收 {awaiting_weight} 分，尚未计入 {display_pct:.1f}%")
-            if partial_awaiting_weight > 0:
-                note_bits.append(f"另有 {partial_awaiting_weight} 分部分已合入（尚有未合入关联任务）")
-            if total_unfinished_linked > 0:
-                note_bits.append(f"未验收节点下尚有 {total_unfinished_linked} 项未完成关联任务")
-            if note_bits:
-                awaiting_explain_html = f'<p class="progress-note">{"；".join(note_bits)}</p>'
-            progress_legend_html = (
-                f'<div class="progress-legend">'
-                f'<span class="legend-item"><span class="legend-swatch swatch-done"></span>已验收 {bar_done} 分</span>'
-                f'<span class="legend-item"><span class="legend-swatch swatch-awaiting"></span>已合入，待验收 {awaiting_weight} 分</span>'
-                f'<span class="legend-item"><span class="legend-swatch swatch-rem"></span>其余未验收 {unstarted_weight} 分</span>'
-                f"</div>"
-            )
-
-        hard_gates = goal_cat.get("hard_gates") if isinstance(goal_cat.get("hard_gates"), dict) else None
-        scorecard_base_url = f'/ui/projects/{quote(active_pid, safe="")}?view=scorecard'
-        if hard_gates and hard_gates.get("items") and not hard_gates.get("all_passed"):
-            gate_chip_parts: list[str] = []
-            first_blocking_gid = ""
-            for it in hard_gates["items"]:
-                is_passed = bool(it.get("passed"))
-                if not is_passed:
-                    sidebar_blocking_gates += 1
-                it_id = str(it.get("id") or "")
-                it_code = str(it.get("code") or it_id)
-                it_kind = str(it.get("kind") or "")
-                cls = "gate-pass" if is_passed else "gate-block"
-                if it_kind == "group":
-                    target_gid = group_id_by_ref.get(it_id) or group_id_by_ref.get(it_code) or it_id
-                else:
-                    target_gid = (
-                        node_group_by_id.get(it_id) or node_group_by_id.get(it_code)
-                        or group_id_by_ref.get(it_id) or group_id_by_ref.get(it_code) or ""
-                    )
-                if not is_passed and target_gid and not first_blocking_gid:
-                    first_blocking_gid = target_gid
-                chip_text = (
-                    f'{_esc(it_code)} ({int(it.get("earned", 0))}/{int(it.get("weight", 0))})'
-                    if scored
-                    else f'{_esc(it_code)} · {"已通过" if is_passed else "待验收"}'
-                )
-                if target_gid:
-                    chip_href = f'{scorecard_base_url}&amp;group={quote(target_gid, safe="")}#goal-scorecard'
-                    gate_chip_parts.append(
-                        f'<a class="gate-chip {cls}" href="{chip_href}" '
-                        f'data-gate-group="{_esc(target_gid)}" data-gate-passed="{"1" if is_passed else "0"}" '
-                        f'title="查看 {_esc(it_code)} 所属分组验收明细">{chip_text}</a>'
-                    )
-                else:
-                    gate_chip_parts.append(f'<span class="gate-chip {cls}">{chip_text}</span>')
-            gate_chips = " ".join(gate_chip_parts)
-            detail_target_attr = f' data-target-group="{_esc(first_blocking_gid)}"' if first_blocking_gid else ""
-            hard_gate_html = (
-                f'<div class="hard-gate-strip" role="status">'
-                f'<div class="hard-gate-left">'
-                f'<span class="badge st-escalated">未达生产准入门槛</span>'
-                f"{gate_chips}"
-                f"</div>"
-                f'<button type="button" class="link-btn js-open-scorecard"{detail_target_attr}>明细 ›</button>'
-                f"</div>"
-            )
-        else:
-            hard_gate_html = '<div class="gate-footer-row"><button type="button" class="link-btn js-open-scorecard">查看能力分组 ›</button></div>'
-
-        unbound_tasks_html = _render_unbound_active_strip(
-            unbound_active_tasks, bucket_by_tid=bucket_by_tid,
-        ) + _render_non_gate_maintenance_strip(
-            maintenance_active_tasks, bucket_by_tid=bucket_by_tid,
+        sidebar_progress_bar_html = (
+            f'<div class="mini-progress-track">'
+            f'<div class="seg seg-done" data-pct="{done_pct_w:.2f}"></div>'
+            f'{f"""<div class="seg seg-awaiting" data-pct="{awaiting_pct_w:.2f}"></div>""" if awaiting_weight > 0 else ""}'
+            f"</div>"
         )
-
-        goal_scorecard_html = _render_goal_scorecard(
-            goal_cat,
-            project=active_pid,
-            repo=spec.get("repository_slug") or "",
-            signoff={str(x).strip() for x in (acc_pol.get("human_signoff_items") or [])},
-            group_id=scorecard_group,
-            records=_render_acceptance_records(active_pid, alignment_drifts, tasks, section_id="acceptance-records"),
-            tasks_by_id=tasks_by_id,
-            tasks_by_issue_num=tasks_by_issue_num,
-            node_task_stats=node_task_stats,
-            stage_labels=cfg_stage_labels,
-            scored=scored,
+        note_bits: list[str] = []
+        if awaiting_weight > 0:
+            note_bits.append(f"已合入，待验收 {awaiting_weight} 分，尚未计入 {display_pct:.1f}%")
+        if partial_awaiting_weight > 0:
+            note_bits.append(f"另有 {partial_awaiting_weight} 分部分已合入（尚有未合入关联任务）")
+        if gc_extra["total_unfinished_linked"] > 0:
+            note_bits.append(f"未验收节点下尚有 {gc_extra['total_unfinished_linked']} 项未完成关联任务")
+        if note_bits:
+            awaiting_explain_html = f'<p class="progress-note">{"；".join(note_bits)}</p>'
+        progress_legend_html = (
+            f'<div class="progress-legend">'
+            f'<span class="legend-item"><span class="legend-swatch swatch-done"></span>已验收 {bar_done} 分</span>'
+            f'<span class="legend-item"><span class="legend-swatch swatch-awaiting"></span>已合入，待验收 {awaiting_weight} 分</span>'
+            f'<span class="legend-item"><span class="legend-swatch swatch-rem"></span>其余未验收 {unstarted_weight} 分</span>'
+            f"</div>"
         )
+        hard_gate_html = gc_extra["hard_gate_html"]
+        unbound_tasks_html = gc_extra["unbound_tasks_html"]
     elif active_mv is not None:
         mv_id = str(active_mv.get("id") or "").strip()
         mv_name = str(active_mv.get("name") or mv_id or "里程碑进度").strip()
@@ -1158,7 +1150,7 @@ def render_progress_panel(
         mv_total = int(active_mv.get("total", 0))
         mv_done = int(active_mv.get("done", 0))
         mv_awaiting = int(active_mv.get("awaiting_acceptance", 0))
-        mv_active = int(active_mv.get("in_progress", 0))
+        mv_active = int(active_mv.get("in_progress", 0)) + int(active_mv.get("verifying", 0))
         mv_ready = int(active_mv.get("ready", 0))
         mv_pending = int(active_mv.get("pending", 0))
         mv_blocked_esc = int(active_mv.get("blocked", 0)) + int(active_mv.get("escalated", 0))
@@ -1169,7 +1161,6 @@ def render_progress_panel(
             f'<span class="pct-num">{display_pct:.1f}%</span>'
             f'<span class="pct-frac">已完成 {mv_done} / {mv_total} 项</span>'
         )
-
         if len(all_mvs) > 1:
             pill_parts: list[str] = []
             for mv_item in all_mvs:
@@ -1209,7 +1200,7 @@ def render_progress_panel(
 
         sidebar_progress_label = _truncate_text(progress_heading, 12)
         sidebar_progress_sub = f"{mv_done}/{mv_total}"
-        sidebar_progress_title = f"已完成 {mv_done}/{mv_total} 项（{display_pct:.1f}%）"
+        sidebar_progress_title = f"{mv_name}：已完成 {mv_done}/{mv_total} 项（{display_pct:.1f}%）"
         sb_bar_segs = [f'<div class="seg seg-done" data-pct="{_seg_w_m(mv_done)}"></div>']
         if mv_awaiting > 0:
             sb_bar_segs.append(f'<div class="seg seg-awaiting" data-pct="{_seg_w_m(mv_awaiting)}"></div>')
@@ -1217,29 +1208,14 @@ def render_progress_panel(
             sb_bar_segs.append(f'<div class="seg seg-active" data-pct="{_seg_w_m(mv_active)}"></div>')
         sidebar_progress_bar_html = f'<div class="mini-progress-track">{"".join(sb_bar_segs)}</div>'
 
-        legend_items = [
-            f'<span class="legend-item"><span class="legend-swatch swatch-done"></span>已完成 {mv_done}</span>'
-        ]
-        if mv_awaiting > 0:
-            legend_items.append(
-                f'<span class="legend-item"><span class="legend-swatch swatch-awaiting"></span>待验收 {mv_awaiting}</span>'
-            )
-        if mv_active > 0:
-            legend_items.append(
-                f'<span class="legend-item"><span class="legend-swatch swatch-active"></span>进行中 {mv_active}</span>'
-            )
-        if mv_ready > 0:
-            legend_items.append(
-                f'<span class="legend-item"><span class="legend-swatch swatch-ready"></span>待开发 {mv_ready}</span>'
-            )
-        if mv_pending > 0:
-            legend_items.append(
-                f'<span class="legend-item"><span class="legend-swatch swatch-rem"></span>等待依赖 {mv_pending}</span>'
-            )
-        if mv_blocked_esc > 0:
-            legend_items.append(
-                f'<span class="legend-item"><span class="legend-swatch swatch-escalated"></span>阻塞/决策 {mv_blocked_esc}</span>'
-            )
+        legend_items = [f'<span class="legend-item"><span class="legend-swatch swatch-done"></span>已完成 {mv_done}</span>']
+        for cnt, sw, lbl in (
+            (mv_awaiting, "swatch-awaiting", "待验收"), (mv_active, "swatch-active", "进行中"),
+            (mv_ready, "swatch-ready", "待开发"), (mv_pending, "swatch-rem", "等待依赖"),
+            (mv_blocked_esc, "swatch-escalated", "阻塞/决策"),
+        ):
+            if cnt > 0:
+                legend_items.append(f'<span class="legend-item"><span class="legend-swatch {sw}"></span>{lbl} {cnt}</span>')
         progress_legend_html = f'<div class="progress-legend">{"".join(legend_items)}</div>'
 
         ready_frontier_ids = [str(x) for x in (active_mv.get("ready_frontier_ids") or []) if str(x).strip()]
@@ -1267,53 +1243,97 @@ def render_progress_panel(
                 a_disp = _local_short_id(a_task) or aid
                 a_ctx = a_task.get("context") or {}
                 a_prio, _ = _priority_badge(int(a_task.get("priority", 100)))
-                a_title = _clean_display_title(
-                    str(a_task.get("title") or aid),
-                    issue_number=a_ctx.get("issue_number"),
-                    priority_label=a_prio,
-                )
+                a_title = _clean_display_title(str(a_task.get("title") or aid), issue_number=a_ctx.get("issue_number"), priority_label=a_prio)
                 anchor_chips.append(
                     f'<button type="button" class="milestone-anchor-chip js-jump-task" '
                     f'data-jump-task-id="{_esc(aid)}" title="{_esc(a_disp)} · {_esc(a_title)}">'
                     f"{_esc(a_disp)}</button>"
                 )
             else:
-                anchor_chips.append(
-                    f'<span class="milestone-anchor-chip is-missing" title="任务板中暂未找到此锚点">{_esc(aid)}</span>'
-                )
+                anchor_chips.append(f'<span class="milestone-anchor-chip is-missing" title="任务板中暂未找到此锚点">{_esc(aid)}</span>')
 
         if anchor_chips:
-            anchors_html = (
-                f'<div class="milestone-anchors">'
-                f'<span class="milestone-anchors-label">锚点:</span>'
-                f'<span class="milestone-anchor-list">{"".join(anchor_chips)}</span>'
-                f"</div>"
-            )
+            anchors_html = f'<div class="milestone-anchors"><span class="milestone-anchors-label">锚点:</span><span class="milestone-anchor-list">{"".join(anchor_chips)}</span></div>'
         else:
             inc_lbls = [str(x).strip() for x in (active_mv.get("include_labels") or []) if str(x).strip()]
-            if inc_lbls:
-                lbl_chips = "".join(f'<span class="chip">{_esc(lbl)}</span>' for lbl in inc_lbls[:4])
-                anchors_html = (
-                    f'<div class="milestone-anchors">'
-                    f'<span class="milestone-anchors-label">标签范围:</span>'
-                    f'<span class="milestone-anchor-list">{lbl_chips}</span>'
-                    f"</div>"
-                )
-            else:
-                anchors_html = '<div class="milestone-anchors"></div>'
+            anchors_html = (
+                f'<div class="milestone-anchors"><span class="milestone-anchors-label">标签范围:</span>'
+                f'<span class="milestone-anchor-list">{"".join(f"<span class=chip>{_esc(lbl)}</span>" for lbl in inc_lbls[:4])}</span></div>'
+                if inc_lbls else '<div class="milestone-anchors"></div>'
+            )
 
         milestone_board_href = _build_board_url(
-            active_pid,
-            view="tasks",
-            group_by="milestone",
+            active_pid, view="tasks", group_by="milestone",
             milestone=mv_id if (len(all_mvs) > 1 or selected_milestone) else None,
         )
         hard_gate_html = (
             f'<div class="milestone-footer-row">'
             f"{anchors_html}"
-            f'<a class="link-btn milestone-switch-link" href="{_esc(milestone_board_href)}">按依赖视角查看 ›</a>'
+            f'<div class="milestone-footer-actions">{manage_goals_btn}'
+            f'<a class="link-btn milestone-switch-link" href="{_esc(milestone_board_href)}">按依赖视角查看 ›</a></div>'
             f"</div>"
         )
+        if gc_extra is not None:
+            hard_gate_html += gc_extra["hard_gate_html"]
+            unbound_tasks_html = gc_extra["unbound_tasks_html"]
+    elif goal_cat is not None and gc_extra is not None:
+        gate_label = str(goal_cat.get("gate_label") or "").strip()
+        cleaned_gate = re.sub(r"[（(].*?[)）]", "", gate_label).strip()
+        progress_heading = "目标准入进度" if (not cleaned_gate or "计分" in cleaned_gate or "评分" in cleaned_gate) else cleaned_gate
+        sidebar_progress_label = "进度概览"
+
+        closure = compute_goal_catalog_closure(goal_cat, tasks, tasks_by_id, tasks_by_issue_num)
+        if closure.total > 0:
+            task_total, task_done = closure.total, closure.done
+            task_awaiting, task_active = closure.awaiting, closure.active
+            task_ready, task_pending, task_blocked_esc = closure.ready, closure.pending, closure.blocked_esc
+        else:
+            task_total, task_done = closure.fallback_nodes_total, closure.fallback_nodes_accepted
+            task_awaiting = task_active = task_ready = task_pending = task_blocked_esc = 0
+        display_pct = closure.pct
+
+        def _seg_w_t(n: int) -> str:
+            return f"{(n / task_total) * 100.0:.2f}" if task_total > 0 else "0.00"
+
+        sidebar_progress_sub = f"{task_done}/{task_total}"
+        sidebar_progress_title = f"已完成 {task_done}/{task_total} 项（{display_pct:.1f}%）"
+        progress_metric_html = f'<span class="pct-num">{display_pct:.1f}%</span><span class="pct-frac">已完成 {task_done} / {task_total} 项</span>'
+        progress_bar_html = f"""
+      <div class="progress-track" role="progressbar" aria-label="{_esc(progress_heading)}" aria-valuenow="{int(round(display_pct))}" aria-valuemin="0" aria-valuemax="100">
+        <div class="seg seg-done" data-pct="{_seg_w_t(task_done)}" title="已完成 {task_done} 项"></div>
+        <div class="seg seg-awaiting" data-pct="{_seg_w_t(task_awaiting)}" title="待验收 {task_awaiting} 项"></div>
+        <div class="seg seg-active" data-pct="{_seg_w_t(task_active)}" title="进行中 {task_active} 项"></div>
+        <div class="seg seg-ready" data-pct="{_seg_w_t(task_ready)}" title="待开发 {task_ready} 项"></div>
+        <div class="seg seg-escalated" data-pct="{_seg_w_t(task_blocked_esc)}" title="阻塞/决策 {task_blocked_esc} 项"></div>
+      </div>"""
+        sb_segs = [f'<div class="seg seg-done" data-pct="{_seg_w_t(task_done)}"></div>']
+        if task_awaiting > 0:
+            sb_segs.append(f'<div class="seg seg-awaiting" data-pct="{_seg_w_t(task_awaiting)}"></div>')
+        if task_active > 0:
+            sb_segs.append(f'<div class="seg seg-active" data-pct="{_seg_w_t(task_active)}"></div>')
+        sidebar_progress_bar_html = f'<div class="mini-progress-track">{"".join(sb_segs)}</div>'
+
+        t_legend = [f'<span class="legend-item"><span class="legend-swatch swatch-done"></span>已完成 {task_done}</span>']
+        for cnt, sw, lbl in (
+            (task_awaiting, "swatch-awaiting", "待验收"), (task_active, "swatch-active", "进行中"),
+            (task_ready, "swatch-ready", "待开发"), (task_pending, "swatch-rem", "等待依赖"),
+            (task_blocked_esc, "swatch-escalated", "阻塞/决策"),
+        ):
+            if cnt > 0:
+                t_legend.append(f'<span class="legend-item"><span class="legend-swatch {sw}"></span>{lbl} {cnt}</span>')
+        progress_legend_html = f'<div class="progress-legend">{"".join(t_legend)}</div>'
+        note_parts: list[str] = []
+        if closure.total > 0:
+            note_parts.append(f"按目标门禁及 DAG 前置闭环统计（含 {closure.seed_count} 项门禁关联任务）")
+        if closure.outside_open > 0:
+            note_parts.append(f"闭环外另有 {closure.outside_open} 项在途任务")
+        if gc_extra["total_unfinished_linked"] > 0:
+            note_parts.append(f"未验收节点下尚有 {gc_extra['total_unfinished_linked']} 项未完成关联任务")
+        if note_parts:
+            awaiting_explain_html = f'<p class="progress-note">{" · ".join(note_parts)}</p>'
+        hard_gate_html = gc_extra["hard_gate_html"]
+        unbound_tasks_html = gc_extra["unbound_tasks_html"]
+        milestone_switcher_html = manage_goals_btn
     elif overall is not None:
         bar_total = int(overall.get("total", total))
         bar_done = int(overall.get("done", done_cnt))
@@ -1337,40 +1357,27 @@ def render_progress_panel(
         sidebar_progress_title = f"已完成 {bar_done}/{bar_total} 项（{display_pct:.1f}%）"
         sidebar_progress_bar_html = f'<div class="mini-progress-track"><div class="seg seg-done" data-pct="{_seg_w_o(bar_done)}"></div></div>'
         if overall.get("scopes"):
-            sp_parts = []
-            for sc in overall["scopes"]:
-                if not isinstance(sc, dict):
-                    continue
-                sp_parts.append(
-                    f'<span class="meta-pill">'
-                    f'{_esc(sc.get("name") or sc.get("label"))}: '
-                    f'<strong>{float(sc.get("completion_pct", 0.0)):.1f}%</strong> '
-                    f'({int(sc.get("closed", 0))}/{int(sc.get("total", 0))})'
-                    f"</span>"
-                )
+            sp_parts = [
+                f'<span class="meta-pill">{_esc(sc.get("name") or sc.get("label"))}: '
+                f'<strong>{float(sc.get("completion_pct", 0.0)):.1f}%</strong> ({int(sc.get("closed", 0))}/{int(sc.get("total", 0))})</span>'
+                for sc in overall["scopes"] if isinstance(sc, dict)
+            ]
             if sp_parts:
                 scope_pills_html = f'<div class="chip-row scope-pills">{"".join(sp_parts)}</div>'
+        milestone_switcher_html = manage_goals_btn
     else:
-        bar_total = total
-        display_pct = pct
-        progress_heading = "任务进度"
-        progress_metric_html = f'<span class="pct-num">{display_pct:.1f}%</span><span class="pct-frac">任务已完成 {done_cnt} / {total} 个任务</span>'
-
-        def _seg_w_l(n: int) -> str:
-            return f"{(n / bar_total) * 100.0:.2f}" if bar_total > 0 else "0"
-
-        progress_bar_html = f"""
-      <div class="progress-track" role="progressbar" aria-label="任务进度" aria-valuenow="{int(round(display_pct))}" aria-valuemin="0" aria-valuemax="100">
-        <div class="seg seg-done" data-pct="{_seg_w_l(done_cnt)}" title="任务已完成 {done_cnt}"></div>
-        <div class="seg seg-active" data-pct="{_seg_w_l(active_cnt)}" title="执行中 {active_cnt}"></div>
-        <div class="seg seg-ready" data-pct="{_seg_w_l(ready_cnt)}" title="待开发 {ready_cnt}"></div>
-        <div class="seg seg-escalated" data-pct="{_seg_w_l(esc_cnt)}" title="需你决策 {esc_cnt}"></div>
-      </div>"""
-        sidebar_progress_label = "任务进度"
-        sidebar_progress_sub = f"{done_cnt}/{total}"
-        sidebar_progress_title = f"已完成 {done_cnt}/{total} 项（{display_pct:.1f}%）"
-        sidebar_progress_bar_html = f'<div class="mini-progress-track"><div class="seg seg-done" data-pct="{_seg_w_l(done_cnt)}"></div></div>'
-        progress_legend_html = render_task_progress_legend(tasks)
+        no_goal_html, sb_sub, sb_title = render_no_goal_inventory_panel(active_pid=active_pid, tasks=tasks)
+        return ProgressPanelResult(
+            progress_panel_html=no_goal_html,
+            goal_scorecard_html="",
+            display_pct=0.0,
+            sidebar_progress_label="进度概览",
+            sidebar_progress_sub=sb_sub,
+            sidebar_progress_bar_html="",
+            sidebar_blocking_gates=0,
+            sidebar_progress_title=sb_title,
+            has_goal=False,
+        )
 
     progress_meta_html = ""
     if progress_legend_html or awaiting_explain_html:
@@ -1381,7 +1388,7 @@ def render_progress_panel(
         if milestone_switcher_html
         else f'<h1 class="panel-title">{_esc(progress_heading)}</h1>'
     )
-    panel_cls = "card progress-panel progress-panel-milestone" if (goal_cat is None and active_mv is not None) else "card progress-panel"
+    panel_cls = "card progress-panel progress-panel-milestone" if (not scored_goal_cat and active_mv is not None) else "card progress-panel"
 
     progress_panel_html = f"""
     <section class="{panel_cls}" aria-label="{_esc(progress_heading)}">
@@ -1406,4 +1413,5 @@ def render_progress_panel(
         sidebar_progress_bar_html=sidebar_progress_bar_html,
         sidebar_blocking_gates=sidebar_blocking_gates,
         sidebar_progress_title=sidebar_progress_title,
+        has_goal=True,
     )

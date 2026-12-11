@@ -498,6 +498,7 @@ def render_sidebar_and_cross_project(
     compound_badge_accent: bool = False,
     scored_catalog: bool = True,
     sidebar_progress_title: str = "",
+    sidebar_has_goal: bool = True,
 ) -> tuple[str, str, str, int]:
     """Render sidebar, cross-project inbox panel, and desktop inbox nudge bar."""
     st_health = health.get("storage") or {}
@@ -762,7 +763,7 @@ def render_sidebar_and_cross_project(
       <button type="button" class="sb-nav-item js-nav-view" data-nav-view="scorecard" data-view-label="{_esc(scorecard_nav_label)}" title="{_esc(sidebar_progress_title or sidebar_progress_sub)}">
         <span class="sb-nav-icon" aria-hidden="true">{_NAV_ICONS["scorecard"]}</span>
         <span class="sb-nav-text">{_esc(scorecard_nav_label)}</span>
-        <span class="sb-badge sb-badge-done" title="{_esc(sidebar_progress_title or sidebar_progress_sub)}">{_esc(sidebar_progress_sub)}</span>
+        <span class="sb-badge{" sb-badge-done" if sidebar_has_goal else ""}" title="{_esc(sidebar_progress_title or sidebar_progress_sub)}">{_esc(sidebar_progress_sub)}</span>
       </button>
       <button type="button" class="sb-nav-item js-nav-view" data-nav-view="infra" title="查看实时验证与合入流水线（在途 {len(active_ops)} 项）">
         <span class="sb-nav-icon" aria-hidden="true">{_NAV_ICONS["infra"]}</span>

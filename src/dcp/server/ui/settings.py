@@ -8,6 +8,7 @@ from urllib.parse import quote
 from ...core.projects import COMPOUND_SUBFEATURES
 from .chrome import DCP_MARK_SVG, render_theme_toggle_button
 from .common import _esc, _fmt_bytes, _fmt_duration_compact
+from .goal_views import render_milestone_editor_modal
 from .static import asset_url
 
 SECTIONS = {
@@ -64,6 +65,9 @@ LABELS = {
     "project_id": "项目编号", "provider": "提供方", "host": "主机", "repository_slug": "仓库",
     "default_branch": "默认分支", "adapter": "适配器", "delivery_mode": "交付模式", "state": "项目状态",
     "updated_at": "配置更新时间", "manifest_linked": "目标分支根目录含 project.toml", "task_display_prefixes": "分类前缀",
+    "milestone_views": "里程碑目标", "anchor_tasks": "终局锚点任务", "include_labels": "补充包含标签",
+    "exclude_labels": "排除标签", "include_cancelled": "计入已取消任务", "default": "设为默认目标",
+    "description": "目标说明", "id": "目标标识",
     "required_labels": "必需标签", "tasks": "修改路径与新文件", "goal_catalog": "目标目录",
     "verify": "验证策略", "protected_paths": "受保护路径", "merge": "合入策略", "review.mode": "复审模式",
     "review.pre_land": "合入前复审", "review.post_land": "合入后复审", "review.signoff": "签收规则",
@@ -215,6 +219,22 @@ def _tools(section, data, permissions):
         html += '<p><a href="?view=compound">查看知识沉淀</a></p>'
         if permissions["patrol"] and values["patrol"]["value"]["enabled"]:
             html += '<button class="btn" data-operation="run">运行一次巡检</button>'
+    if section == "tasks" and permissions["preview"]:
+        pid = data["project_id"]
+        mv_list = values.get("milestone_views", {}).get("value") or []
+        modal_html = render_milestone_editor_modal(
+            active_pid=pid,
+            milestone_views_cfg=mv_list,
+            candidates=data.get("milestone_anchor_candidates") or [],
+        )
+        html += (
+            '<div class="settings-tool ms-settings-bar">'
+            '<h3>里程碑目标（按 DAG 前置依赖计算进度）</h3>'
+            '<p class="muted">进度条伴随明确目标（如版本发布、上线门禁）。勾选终局锚点任务后，系统将自动向上追踪全部前置依赖并排除已取消任务。</p>'
+            f'<button type="button" class="btn btn-primary btn-sm js-open-milestone-modal" data-project="{_esc(pid)}">管理里程碑目标…</button>'
+            '</div>'
+            f'{modal_html}'
+        )
     if permissions["preview"] and section in ("tasks", "integrations", "patrol"):
         inputs = []
         if section == "tasks":

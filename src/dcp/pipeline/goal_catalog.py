@@ -1220,7 +1220,7 @@ def compute_goal_alignment(
 
     goal_task_counts = {"total": 0, "ready": 0, "active": 0, "awaiting_acceptance": 0, "blocked": 0, "pending": 0, "done": 0}
     other_task_counts = {"total": 0, "ready": 0, "active": 0, "awaiting_acceptance": 0, "blocked": 0, "pending": 0, "done": 0}
-    for t in tasks_list:
+    for t in (item for item in tasks_list if item.state != "cancelled"):
         bucket = goal_task_counts if task_alignment[t.task_id]["track"] == "goal" else other_task_counts
         bucket["total"] += 1
         if t.state in ("claimed", "verifying"):

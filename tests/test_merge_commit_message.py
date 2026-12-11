@@ -364,7 +364,11 @@ def test_end_to_end_land_uses_semantic_commit_subject_in_git_and_taskboard(tmp_p
     assert recent[0]["subject"] == "feat(merge): synthesize semantic squash commit messages (PIPE-1)"
 
 
-def test_cli_land_and_deliver_commit_message_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_land_and_deliver_commit_message_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     parser = build_parser()
     ns_land = parser.parse_args(
         ["land", "--project", "demo", "--commit", "a" * 40, "-m", "feat: custom land title"]
@@ -387,6 +391,7 @@ def test_cli_land_and_deliver_commit_message_flag(tmp_path: Path, capsys: pytest
     _git(work, "checkout", "-b", "feat/cli", base_sha)
     src_sha = _commit_file(work, "src/cli_flag.py", "OK = True\n", "wip")
     _git(work, "push", "origin", "HEAD:refs/staging/cli")
+    monkeypatch.chdir(work)
 
     rc = cli_main(
         [

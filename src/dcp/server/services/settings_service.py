@@ -24,6 +24,7 @@ from ...core.verify_policy import parse_commands
 from ...pipeline.git_backup import load_git_backup_status
 from ...pipeline.github_policy import resolve_github_sync_policy
 from ...pipeline.goal_catalog import resolve_goal_catalog_track_policy
+from ...pipeline.milestone_views import build_dependency_graph, parse_milestone_views, validate_milestone_views_config
 
 TOGGLES = {"patrol.enabled", "operator_notify.enabled", "compound.enabled",
            *("compound." + feature for feature in COMPOUND_SUBFEATURES)}
@@ -77,6 +78,21 @@ def prefix_rows(rows):
     return rows
 
 
+def _toml_inline_table(row):
+    parts = []
+    for k, v in row.items():
+        if v in (None, "", []):
+            continue
+        if isinstance(v, bool):
+            if v:
+                parts.append(f"{k} = true")
+        elif isinstance(v, list):
+            parts.append(f"{k} = [{', '.join(json.dumps(x, ensure_ascii=False) for x in v)}]")
+        else:
+            parts.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
+    return "{ " + ", ".join(parts) + " }"
+
+
 def _toml_fields(values):
     # Dotted keys belong before the first table header in a project manifest.
     lines = []
@@ -85,6 +101,8 @@ def _toml_fields(values):
             items = ["{ label = " + json.dumps(r["label"], ensure_ascii=False) +
                      ", prefix = " + json.dumps(r["prefix"]) + " }" for r in val]
             encoded = "[" + ", ".join(items) + "]"
+        elif key == "milestone_views":
+            encoded = "[" + ", ".join(_toml_inline_table(r) for r in val) + "]"
         else:
             encoded = json.dumps(val)
         lines.append(f"{key} = {encoded}\n")
@@ -95,11 +113,24 @@ def prepare_draft(project, changes):
     require(isinstance(changes, dict) and changes, "changes must be a non-empty object")
     config = dict(project.spec.config)
     old = {}
+    rendered_changes = {}
     for key, value in changes.items():
         if key == "task_display_prefixes":
             if key in config:
                 old[key] = [pick(row, "label prefix") for row in config[key]]
-            config[key] = prefix_rows(value)
+            rows = prefix_rows(value)
+            config[key] = rows
+            rendered_changes[key] = rows
+            continue
+        if key == "milestone_views":
+            if key in config:
+                old[key] = [v.to_dict() for v in parse_milestone_views(config)]
+            normalized = validate_milestone_views_config(value)
+            if normalized:
+                config[key] = normalized
+            else:
+                config.pop(key, None)
+            rendered_changes[key] = normalized
             continue
         require(key in TOGGLES and type(value) is bool, "only supported settings toggles may be changed")
         section, field = key.split(".")
@@ -107,10 +138,50 @@ def prepare_draft(project, changes):
         if field in base:
             old[key] = base[field]
         config[section] = {**base, field: value}
+        rendered_changes[key] = value
     spec = ProjectSpec.from_dict({**project.spec.to_dict(), "config": config})
-    before, after = _toml_fields(old), _toml_fields(changes)
+    before, after = _toml_fields(old), _toml_fields(rendered_changes)
     return spec, {"toml": "".join(after), "diff": "".join(difflib.unified_diff(
         before, after, fromfile="a/project.toml", tofile="b/project.toml")), "expected_updated_at": project.updated_at}
+
+
+def _milestone_anchor_candidates(tasks):
+    non_cancelled = [t for t in tasks if str(t.get("state") or "") != "cancelled"]
+    valid_ids = {str(t.get("task_id") or "").strip() for t in non_cancelled if str(t.get("task_id") or "").strip()}
+    graph = build_dependency_graph(non_cancelled)
+    deps_map, blocks_map = graph.get("depends_on") or {}, graph.get("blocks") or {}
+    items = []
+    for t in non_cancelled:
+        tid = str(t.get("task_id") or "").strip()
+        if not tid:
+            continue
+        ctx = t.get("context") if isinstance(t.get("context"), dict) else {}
+        title = str(t.get("title") or tid).strip()
+        if len(title) > 84:
+            title = title[:83].rstrip() + "…"
+        hl = ""
+        for raw_lbl in list(t.get("labels") or ()) + list(ctx.get("labels") or ()):
+            if not isinstance(raw_lbl, str):
+                continue
+            s = raw_lbl.strip()
+            if s.casefold() == "dag:highlight":
+                hl = "关键节点"
+                break
+            if s.casefold().startswith("dag:highlight:"):
+                hl = s[len("dag:highlight:"):].strip() or "关键节点"
+                break
+        deps = [d for d in (deps_map.get(tid) or ()) if d in valid_ids]
+        blocks = [b for b in (blocks_map.get(tid) or ()) if b in valid_ids]
+        items.append({
+            "id": tid, "disp": tid, "title": title, "state": str(t.get("state") or ""),
+            "deps": deps, "hl": hl, "sink": bool(deps) and not blocks,
+        })
+    items.sort(key=lambda x: (
+        0 if x["hl"] else 1,
+        0 if (x["sink"] and x["state"] != "done") else (1 if x["state"] != "done" else (2 if x["sink"] else 3)),
+        x["id"],
+    ))
+    return items
 
 
 def backup_summary(db, spec):
@@ -153,6 +224,7 @@ def project_settings(app, project):
     add("overview", "manifest_linked", linked, "Git")
     rows = [pick(r, "label prefix") for r in cfg.get("task_display_prefixes", []) if isinstance(r, dict)]
     policy("tasks", "task_display_prefixes", rows)
+    policy("tasks", "milestone_views", [v.to_dict() for v in parse_milestone_views(cfg)])
     policy("tasks", "required_labels", [x for x in cfg.get("required_labels", []) if isinstance(x, str)])
     scope = asdict(resolve_path_scope_policy(cfg))
     scope.pop("protected_paths")
@@ -195,8 +267,10 @@ def project_settings(app, project):
                                 "debounce_seconds": 180, **pick(cfg.get("patrol", {}), "enabled interval_seconds stale_acceptance_seconds debounce_seconds")})
     compound = resolve_compound_config(cfg)
     policy("patrol", "compound", {k: v for k, v in compound.items() if type(v) in (bool, float, int)})
+    task_dicts = [t.to_dict() for t in app.tasks.list_tasks(spec.project_id)]
+    anchor_candidates = _milestone_anchor_candidates(task_dicts)
     return {"project_id": spec.project_id, "sections": sections, "expected_updated_at": project.updated_at,
-            "can_apply_directly": linked is False}
+            "can_apply_directly": linked is False, "milestone_anchor_candidates": anchor_candidates}
 
 
 def system_overview(app, storage, capacity):

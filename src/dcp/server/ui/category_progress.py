@@ -176,7 +176,7 @@ def _render_segmented_bar(bucket: CategoryBucket, *, large: bool = False) -> str
 
 def _render_state_pills(bucket: CategoryBucket) -> str:
     if bucket.open_cnt == 0:
-        return '<span class="cat-pill cat-pill-done">全部完成</span>'
+        return '<span class="cat-pill cat-pill-done">均已交付</span>'
     pills: list[str] = []
     for cnt, cls, lbl in (
         (bucket.blocked, "cat-pill-esc", "阻塞"),
@@ -270,21 +270,20 @@ def _render_category_detail(
         )
 
     sub_html = f'<span class="cat-detail-sub">{_esc(bucket.subtitle)}</span>' if bucket.subtitle else ""
-    cancel_note = f" · 另含 {bucket.cancelled} 项已取消" if bucket.cancelled else ""
+    cancel_note = f" · 另有 {bucket.cancelled} 项已取消（不计入统计）" if bucket.cancelled else ""
     return (
         f'<section class="card category-progress-card score-detail" id="category-progress" tabindex="-1">'
         f'<a class="score-back" href="{base_url}#category-progress">← 全部任务类别</a>'
         f'<header class="score-detail-head cat-detail-head">'
         f'<div class="cat-detail-title-wrap">'
         f'<div class="cat-detail-code-row"><span class="cat-card-code">{_esc(bucket.key)}</span>{sub_html}</div>'
-        f'<h2>{_esc(bucket.key)} 类别进度</h2>'
+        f'<h2>{_esc(bucket.key)} 类别任务</h2>'
         f"</div>"
         f'<div class="cat-detail-actions">'
-        f'<span class="score-meta">已完成 {bucket.done} / {bucket.total} 项（{bucket.pct:.1f}%{_esc(cancel_note)}）</span>'
+        f'<span class="score-meta">在途 {bucket.open_cnt} 项 · 累计已完成 {bucket.done} 项{_esc(cancel_note)}</span>'
         f'<a class="btn btn-ghost btn-xs" href="{domain_url}">在任务看板查看 →</a>'
         f"</div>"
         f"</header>"
-        f"{_render_segmented_bar(bucket, large=True)}"
         f'<div class="cat-detail-pills">{_render_state_pills(bucket)}</div>'
         f'<div class="score-sections">{"".join(sections) or "<p class=muted>此类别暂无任务。</p>"}</div>'
         f"</section>"
@@ -330,52 +329,58 @@ def render_category_progress_panel(
     base_url = f'/ui/projects/{quote(active_pid, safe="")}?view=scorecard'
     domain_board_url = f'/ui/projects/{quote(active_pid, safe="")}?view=tasks&amp;group_by=domain'
     sum_done = sum(b.done for b in buckets)
-    sum_total = sum(b.total for b in buckets)
+    sum_open = sum(b.open_cnt for b in buckets)
+    sum_cancelled = sum(b.cancelled for b in buckets)
+    cancel_meta = f" · {sum_cancelled} 项已取消不计入" if sum_cancelled else ""
     cards: list[str] = []
     for b in buckets:
         href = f'{base_url}&amp;category={quote(b.key, safe="")}#category-progress'
         sub_html = f'<span class="cat-card-label">{_esc(b.subtitle)}</span>' if b.subtitle else ""
-        cancel_tip = f"（另含 {b.cancelled} 项已取消）" if b.cancelled else ""
-        title_attr = f"{b.key}：已完成 {b.done}/{b.total} 项（{b.pct:.1f}%）{cancel_tip}"
+        cancel_tip = f"（另有 {b.cancelled} 项已取消不计入）" if b.cancelled else ""
+        title_attr = f"{b.key}：在途 {b.open_cnt} 项 · 累计已完成 {b.done} 项{cancel_tip}"
         card_cls = "cat-card is-complete" if b.open_cnt == 0 else "cat-card"
+        open_tag = (
+            f'<span class="cat-card-open-tag is-open">{b.open_cnt} 在途</span>'
+            if b.open_cnt > 0
+            else '<span class="cat-card-open-tag">无在途</span>'
+        )
         cards.append(
             f'<a class="{card_cls}" href="{href}" data-category="{_esc(b.key)}" '
             f'data-has-open="{"1" if b.open_cnt else "0"}" title="{_esc(title_attr)}">'
             f'<div class="cat-card-top">'
             f'<span class="cat-card-code">{_esc(b.key)}</span>'
-            f'<span class="cat-card-right"><span class="cat-card-pct">{b.pct:.0f}%</span>'
+            f'<span class="cat-card-right">{open_tag}'
             f'<span class="score-arrow" aria-hidden="true">→</span></span>'
             f"</div>"
             f"{sub_html}"
-            f"{_render_segmented_bar(b)}"
             f'<div class="cat-card-foot">'
-            f'<span class="cat-card-frac">已完成 <b>{b.done}</b> / {b.total} 项</span>'
+            f'<span class="cat-card-frac">累计已完成 <b>{b.done}</b> 项</span>'
             f'<span class="cat-card-pills">{_render_state_pills(b)}</span>'
             f"</div>"
             f"</a>"
         )
 
     html = (
-        f'<section class="card category-progress-card" id="category-progress" aria-label="按类别进度">'
+        f'<section class="card category-progress-card" id="category-progress" aria-label="按类别分布">'
         f'<div class="cat-prog-head">'
         f"<div>"
-        f'<h2 class="cat-prog-title">按类别进度 '
-        f'<span class="score-meta">{len(buckets)} 类 · 已完成 {sum_done} / {sum_total} 项</span></h2>'
-        f'<p class="cat-prog-sub">按任务类别汇总完成度与在途状态，点击卡片可查看该类别全部任务。</p>'
+        f'<h2 class="cat-prog-title">按类别分布 '
+        f'<span class="score-meta">{len(buckets)} 类 · 在途 {sum_open} · 累计已完成 {sum_done} 项{_esc(cancel_meta)}</span></h2>'
+        f'<p class="cat-prog-sub">按任务类别汇总在途与累计交付分布（不含已取消任务），点击卡片查看该类别全部任务。</p>'
         f"</div>"
         f'<a class="btn btn-ghost btn-xs" href="{domain_board_url}">按类别查看看板 →</a>'
         f"</div>"
-        f'<nav class="cat-card-grid" aria-label="各任务类别进度卡片">{"".join(cards)}</nav>'
+        f'<nav class="cat-card-grid" aria-label="各任务类别分布卡片">{"".join(cards)}</nav>'
         f"</section>"
     )
     return html, False
 
 
 def render_task_progress_legend(tasks: list[dict[str, Any]]) -> str:
-    """Render a compact status legend for projects without a goal_catalog/milestone panel."""
+    """Render a compact status legend for progress bars (strictly excluding cancelled tasks)."""
     if not tasks:
         return ""
-    done = awaiting = active = ready = pending = blocked = cancelled = 0
+    done = awaiting = active = ready = pending = blocked = 0
     for t in tasks:
         st = str(t.get("state") or "")
         if st == "done":
@@ -390,8 +395,8 @@ def render_task_progress_legend(tasks: list[dict[str, Any]]) -> str:
             pending += 1
         elif st in ("blocked", "escalated"):
             blocked += 1
-        elif st == "cancelled":
-            cancelled += 1
+    if not (done or awaiting or active or ready or pending or blocked):
+        return ""
     items = [f'<span class="legend-item"><span class="legend-swatch swatch-done"></span>已完成 {done}</span>']
     for cnt, sw, lbl in (
         (awaiting, "swatch-awaiting", "待验收"),
@@ -399,7 +404,6 @@ def render_task_progress_legend(tasks: list[dict[str, Any]]) -> str:
         (ready, "swatch-ready", "待开发"),
         (pending, "swatch-rem", "等待依赖"),
         (blocked, "swatch-escalated", "阻塞/决策"),
-        (cancelled, "swatch-rem", "已取消"),
     ):
         if cnt > 0:
             items.append(f'<span class="legend-item"><span class="legend-swatch {sw}"></span>{lbl} {cnt}</span>')

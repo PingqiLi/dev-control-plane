@@ -43,6 +43,387 @@
     });
   }
 
+  // ── Visual Milestone / Goal Editor Modal (`#dlg-milestones`) ───────────────
+  (function initMilestoneEditor() {
+    const dlg = document.getElementById("dlg-milestones");
+    const seedEl = document.getElementById("milestone-editor-seed");
+    if (!dlg || !seedEl) return;
+    const listEl = document.getElementById("ms-list");
+    const formEl = document.getElementById("form-milestone-edit");
+    const nameIn = document.getElementById("ms-name");
+    const idIn = document.getElementById("ms-id");
+    const descIn = document.getElementById("ms-desc");
+    const incIn = document.getElementById("ms-inc-labels");
+    const excIn = document.getElementById("ms-exc-labels");
+    const defIn = document.getElementById("ms-is-default");
+    const searchIn = document.getElementById("ms-anchor-search");
+    const selectedEl = document.getElementById("ms-anchor-selected");
+    const countEl = document.getElementById("ms-anchor-count");
+    const candEl = document.getElementById("ms-anchor-candidates");
+    const previewEl = document.getElementById("ms-closure-preview");
+    const statusEl = document.getElementById("ms-status");
+    const tomlBox = document.getElementById("ms-toml-box");
+    const tomlText = document.getElementById("ms-toml-text");
+    const saveAllBtn = document.getElementById("ms-save-all");
+    const addNewBtn = document.getElementById("ms-add-new");
+    const resetBtn = document.getElementById("ms-reset-item");
+    const copyTomlBtn = document.getElementById("ms-copy-toml");
+
+    const STATE_NAMES = {
+      done: "已完成", awaiting_acceptance: "待验收", claimed: "进行中",
+      verifying: "验证中", ready: "待开发", pending: "等待依赖",
+      blocked: "阻塞", escalated: "需决策",
+    };
+
+    let seed = { project_id: "", views: [], tasks: [] };
+    try { seed = JSON.parse(seedEl.value || seedEl.textContent || "{}") || seed; } catch (_) {}
+    let activePid = String(seed.project_id || document.body.dataset.activeProject || document.body.dataset.settingsProject || "");
+    let views = Array.isArray(seed.views) ? seed.views.map(v => ({ ...v })) : [];
+    let tasks = Array.isArray(seed.tasks) ? seed.tasks.slice() : [];
+    let tasksById = new Map(tasks.map(t => [t.id, t]));
+    let editIdx = -1;
+    let draftAnchors = new Set();
+    let expectedUpdatedAt = null;
+    let canApplyDirectly = true;
+
+    const setStatus = (msg, isErr) => {
+      if (!statusEl) return;
+      statusEl.textContent = msg || "";
+      statusEl.classList.toggle("is-error", !!isErr);
+    };
+    const parseCsv = (raw) => String(raw || "").split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+    const slugify = (raw, idx) => {
+      const s = String(raw || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "");
+      return s || ("goal-" + (idx + 1));
+    };
+
+    function computeClosurePreview() {
+      if (!previewEl) return;
+      const anchors = Array.from(draftAnchors);
+      const inc = parseCsv(incIn?.value);
+      if (!anchors.length) {
+        previewEl.textContent = inc.length
+          ? "按标签范围匹配（" + inc.join(", ") + "），保存后由服务端实时统计。"
+          : "勾选至少一个锚点任务（或配置标签范围）后，将在此实时预览覆盖的前置任务数与完成率。";
+        return;
+      }
+      const visited = new Set();
+      const q = [];
+      for (const a of anchors) {
+        if (tasksById.has(a) && !visited.has(a)) { visited.add(a); q.push(a); }
+      }
+      while (q.length) {
+        const cur = q.shift();
+        const node = tasksById.get(cur);
+        for (const dep of (node?.deps || [])) {
+          if (tasksById.has(dep) && !visited.has(dep)) { visited.add(dep); q.push(dep); }
+        }
+      }
+      const total = visited.size;
+      let done = 0;
+      for (const tid of visited) if (tasksById.get(tid)?.state === "done") done++;
+      const prereqCnt = Math.max(0, total - anchors.filter(a => tasksById.has(a)).length);
+      const pct = total > 0 ? ((done / total) * 100).toFixed(1) : "0.0";
+      const open = total - done;
+      previewEl.textContent =
+        "实时闭环预览：共 " + total + " 项任务（锚点 " + anchors.length + " + 前置 " + prereqCnt +
+        "）· 已完成 " + done + " 项（" + pct + "%）· 尚余 " + open + " 项";
+    }
+
+    function renderSelectedAnchors() {
+      if (!selectedEl || !countEl) return;
+      const list = Array.from(draftAnchors);
+      countEl.textContent = "已选 " + list.length + " 项";
+      selectedEl.textContent = "";
+      for (const tid of list) {
+        const t = tasksById.get(tid);
+        const chip = document.createElement("span");
+        chip.className = "ms-anchor-chip";
+        const lbl = document.createElement("span");
+        lbl.textContent = t ? t.disp : tid;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "ms-anchor-rm";
+        rm.setAttribute("aria-label", "移除锚点 " + tid);
+        rm.textContent = "×";
+        rm.addEventListener("click", () => {
+          draftAnchors.delete(tid);
+          renderSelectedAnchors();
+          renderCandidates();
+          computeClosurePreview();
+        });
+        chip.append(lbl, rm);
+        selectedEl.append(chip);
+      }
+    }
+
+    function renderCandidates() {
+      if (!candEl) return;
+      const q = String(searchIn?.value || "").trim().toLowerCase();
+      const matched = [];
+      for (const t of tasks) {
+        if (q) {
+          const hay = (t.id + " " + t.disp + " " + t.title + " " + (t.hl || "")).toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        matched.push(t);
+      }
+      matched.sort((a, b) => {
+        const sa = draftAnchors.has(a.id) ? 0 : 1;
+        const sb = draftAnchors.has(b.id) ? 0 : 1;
+        return sa - sb;
+      });
+      candEl.textContent = "";
+      if (!matched.length) {
+        const empty = document.createElement("div");
+        empty.className = "muted ms-cand-empty";
+        empty.textContent = tasks.length ? "未找到匹配任务" : "当前项目暂无可选任务";
+        candEl.append(empty);
+        return;
+      }
+      const limit = matched.slice(0, 60);
+      for (const t of limit) {
+        const checked = draftAnchors.has(t.id);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ms-cand-row" + (checked ? " is-selected" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", checked ? "true" : "false");
+        const box = document.createElement("span");
+        box.className = "ms-cand-check";
+        box.textContent = checked ? "✓" : "";
+        const code = document.createElement("code");
+        code.className = "ms-cand-id";
+        code.textContent = t.disp || t.id;
+        const ttl = document.createElement("span");
+        ttl.className = "ms-cand-title";
+        ttl.textContent = t.title || t.id;
+        const tags = document.createElement("span");
+        tags.className = "ms-cand-tags";
+        if (t.hl) {
+          const hl = document.createElement("span");
+          hl.className = "ms-tag ms-tag-hl";
+          hl.textContent = "★ " + t.hl;
+          tags.append(hl);
+        } else if (t.sink) {
+          const sk = document.createElement("span");
+          sk.className = "ms-tag ms-tag-sink";
+          sk.textContent = "终局汇点";
+          tags.append(sk);
+        }
+        const st = document.createElement("span");
+        st.className = "ms-tag";
+        st.textContent = STATE_NAMES[t.state] || t.state;
+        tags.append(st);
+        btn.append(box, code, ttl, tags);
+        btn.addEventListener("click", () => {
+          if (draftAnchors.has(t.id)) draftAnchors.delete(t.id);
+          else draftAnchors.add(t.id);
+          renderSelectedAnchors();
+          renderCandidates();
+          computeClosurePreview();
+        });
+        candEl.append(btn);
+      }
+      if (matched.length > limit.length) {
+        const more = document.createElement("div");
+        more.className = "muted ms-cand-empty";
+        more.textContent = "仅展示前 60 项，请输入关键字缩小搜索范围（共 " + matched.length + " 项）";
+        candEl.append(more);
+      }
+    }
+
+    function loadForm(idx) {
+      editIdx = idx;
+      const v = idx >= 0 && idx < views.length ? views[idx] : null;
+      if (nameIn) nameIn.value = v?.name || "";
+      if (idIn) idIn.value = v?.id || "";
+      if (descIn) descIn.value = v?.description || "";
+      if (incIn) incIn.value = (v?.include_labels || []).join(", ");
+      if (excIn) excIn.value = (v?.exclude_labels || []).join(", ");
+      if (defIn) defIn.checked = v ? !!v.default : views.length === 0;
+      draftAnchors = new Set(v?.anchor_tasks || []);
+      renderSelectedAnchors();
+      renderCandidates();
+      computeClosurePreview();
+      renderList();
+    }
+
+    function renderList() {
+      if (!listEl) return;
+      listEl.textContent = "";
+      if (!views.length) {
+        const empty = document.createElement("p");
+        empty.className = "muted ms-list-empty";
+        empty.textContent = "尚未定义目标。请在右侧填写名称并勾选锚点任务。";
+        listEl.append(empty);
+        return;
+      }
+      views.forEach((v, idx) => {
+        const row = document.createElement("div");
+        row.className = "ms-list-item" + (idx === editIdx ? " is-active" : "");
+        const main = document.createElement("button");
+        main.type = "button";
+        main.className = "ms-list-select";
+        const top = document.createElement("span");
+        top.className = "ms-list-name";
+        top.textContent = v.name || v.id;
+        if (v.default) {
+          const badge = document.createElement("span");
+          badge.className = "ms-tag ms-tag-hl";
+          badge.textContent = "默认";
+          top.append(badge);
+        }
+        const meta = document.createElement("span");
+        meta.className = "muted ms-list-meta";
+        const aCnt = (v.anchor_tasks || []).length;
+        const lCnt = (v.include_labels || []).length;
+        meta.textContent = (aCnt ? aCnt + " 个锚点" : "") + (aCnt && lCnt ? " · " : "") + (lCnt ? lCnt + " 个标签" : "");
+        main.append(top, meta);
+        main.addEventListener("click", () => loadForm(idx));
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "icon-btn ms-list-del";
+        del.setAttribute("aria-label", "删除目标 " + (v.name || v.id));
+        del.title = "删除此目标";
+        del.textContent = "✕";
+        del.addEventListener("click", () => {
+          views.splice(idx, 1);
+          if (views.length && !views.some(x => x.default)) views[0].default = true;
+          loadForm(views.length ? Math.min(idx, views.length - 1) : -1);
+          setStatus("已从待保存列表移除，点击「保存并应用目标」生效。", false);
+        });
+        row.append(main, del);
+        listEl.append(row);
+      });
+    }
+
+    function commitDraftToList(silentIfEmpty) {
+      const name = String(nameIn?.value || "").trim();
+      const anchors = Array.from(draftAnchors);
+      const inc = parseCsv(incIn?.value);
+      const exc = parseCsv(excIn?.value);
+      if (!name && !anchors.length && !inc.length) {
+        if (silentIfEmpty) return true;
+        setStatus("请先填写目标名称并至少勾选 1 个锚点任务或标签。", true);
+        return false;
+      }
+      if (!name) { setStatus("请填写目标名称。", true); return false; }
+      if (!anchors.length && !inc.length) { setStatus("请至少勾选 1 个终局锚点任务（或在高级选项填标签范围）。", true); return false; }
+      const rawId = String(idIn?.value || "").trim();
+      const nextIdx = editIdx >= 0 ? editIdx : views.length;
+      const vid = slugify(rawId || name, nextIdx);
+      const dup = views.findIndex((v, i) => i !== editIdx && v.id === vid);
+      if (dup >= 0) { setStatus("目标标识「" + vid + "」重复，请调整目标标识。", true); return false; }
+      const isDef = !!defIn?.checked || views.length === 0;
+      if (isDef) views.forEach(v => { v.default = false; });
+      const entry = {
+        id: vid, name, description: String(descIn?.value || "").trim(),
+        anchor_tasks: anchors, include_labels: inc, exclude_labels: exc,
+        include_cancelled: false, default: isDef,
+      };
+      if (editIdx >= 0 && editIdx < views.length) views[editIdx] = entry;
+      else { views.push(entry); editIdx = views.length - 1; }
+      if (views.length && !views.some(v => v.default)) views[0].default = true;
+      renderList();
+      if (!silentIfEmpty) setStatus("已暂存「" + name + "」，点击「保存并应用目标」立即生效。", false);
+      return true;
+    }
+
+    formEl?.addEventListener("submit", (e) => { e.preventDefault(); commitDraftToList(false); });
+    addNewBtn?.addEventListener("click", () => { loadForm(-1); nameIn?.focus?.(); setStatus("", false); });
+    resetBtn?.addEventListener("click", () => { loadForm(-1); setStatus("", false); });
+    searchIn?.addEventListener("input", renderCandidates);
+    incIn?.addEventListener("input", computeClosurePreview);
+    copyTomlBtn?.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(tomlText?.value || ""); setStatus("已复制 project.toml 配置片段。", false); }
+      catch (_) { setStatus("复制失败，请手动全选复制。", true); }
+    });
+    for (const btn of dlg.querySelectorAll(".js-close-dialog")) {
+      btn.addEventListener("click", () => { if (dlg.open) dlg.close(); });
+    }
+
+    async function hydrateLiveSettings() {
+      if (!activePid) return;
+      try {
+        const res = await fetch("/v1/projects/" + encodeURIComponent(activePid) + "/settings");
+        if (!res.ok) return;
+        const data = await res.json();
+        expectedUpdatedAt = data.expected_updated_at;
+        canApplyDirectly = data.can_apply_directly !== false;
+        const liveMvs = data?.sections?.tasks?.milestone_views?.value;
+        if (Array.isArray(liveMvs)) views = liveMvs.map(v => ({ ...v }));
+        if (Array.isArray(data.milestone_anchor_candidates)) {
+          tasks = data.milestone_anchor_candidates;
+          tasksById = new Map(tasks.map(t => [t.id, t]));
+        }
+        loadForm(views.length ? 0 : -1);
+      } catch (_) {}
+    }
+
+    saveAllBtn?.addEventListener("click", async () => {
+      if (!commitDraftToList(true)) return;
+      if (!activePid) return;
+      saveAllBtn.disabled = true;
+      tomlBox?.classList.add("hidden");
+      setStatus("正在校验并保存目标配置…", false);
+      try {
+        const baseUrl = "/v1/projects/" + encodeURIComponent(activePid);
+        if (expectedUpdatedAt === null) {
+          const sRes = await fetch(baseUrl + "/settings");
+          if (sRes.ok) {
+            const sData = await sRes.json();
+            expectedUpdatedAt = sData.expected_updated_at;
+            canApplyDirectly = sData.can_apply_directly !== false;
+          }
+        }
+        const payload = views.map(v => ({
+          id: v.id, name: v.name, description: v.description || "",
+          anchor_tasks: v.anchor_tasks || [], include_labels: v.include_labels || [],
+          exclude_labels: v.exclude_labels || [], include_cancelled: false, default: !!v.default,
+        }));
+        if (canApplyDirectly) {
+          const res = await fetch(baseUrl, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ changes: { milestone_views: payload }, expected_updated_at: expectedUpdatedAt }),
+          });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(body.message || "保存失败 (" + res.status + ")");
+          setStatus("目标已保存并生效，正在刷新…", false);
+          window.location.reload();
+        } else {
+          const res = await fetch(baseUrl + "/settings/patch-preview", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ changes: { milestone_views: payload } }),
+          });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(body.message || "校验失败 (" + res.status + ")");
+          if (tomlText) tomlText.value = body.toml || "";
+          tomlBox?.classList.remove("hidden");
+          setStatus("校验通过：请将下方配置合并到仓库 project.toml。", false);
+        }
+      } catch (err) {
+        setStatus(err?.message || "保存失败", true);
+      } finally {
+        saveAllBtn.disabled = false;
+      }
+    });
+
+    document.addEventListener("click", (event) => {
+      const trigger = event.target?.closest?.(".js-open-milestone-modal");
+      if (!trigger) return;
+      if (trigger.dataset.project) activePid = trigger.dataset.project;
+      tomlBox?.classList.add("hidden");
+      setStatus("", false);
+      loadForm(views.length ? 0 : -1);
+      if (typeof dlg.showModal === "function") dlg.showModal();
+      else dlg.setAttribute("open", "");
+      hydrateLiveSettings();
+    });
+  })();
+
   const pid = document.body.dataset.settingsProject;
   if (!pid) return;
   const base = "/v1/projects/" + encodeURIComponent(pid);
