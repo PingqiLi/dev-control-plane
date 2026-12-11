@@ -1,0 +1,96 @@
+# Example: Onboard any standard project to DCP in ~25 lines (zero Python code)
+#
+# `generic.v1` is a first-class composable adapter. Beyond simple command lists,
+# you can declaratively opt into Python monorepo smart test selection, isolated
+# sidecar services, strict single-generation review, Alembic migration guards,
+# and custom serialized path locks — all without writing a custom Python plugin.
+
+[project]
+id = "my-service"
+provider = "github"
+host = "github.com"
+# Optional GitHub numeric repository databaseId (from `gh api repos/owner/my-service --jq .id`)
+# to pin repository identity across renames; omit if not needed.
+repository_id = "123456789"
+repo = "owner/my-service"
+default_branch = "main"
+adapter = "generic.v1"
+
+[verify]
+executor = "local_sandbox"        # local_sandbox | docker_host | github_actions
+# repo_path = "/absolute/path/to/my-service.git"  # Local canonical bare repository
+shared_cache_key = "python-312"
+# runtime_profile = "auto"        # auto | python | generic
+# tmpfs_size = "4g"               # Generic tmpfs size for scratch/SQLite workloads
+[[verify.commands]]
+name = "unit"
+cmd = ["uv", "run", "--no-sync", "pytest", "-q"]
+timeout_seconds = 300
+
+[[verify.commands]]
+name = "lint"
+cmd = ["uv", "run", "--no-sync", "ruff", "check", "."]
+timeout_seconds = 60
+
+# Sidecar example for docker_host. Uncomment the following block to add a lane.
+# [[verify.commands]]
+# name = "integration"
+# cmd = ["uv", "run", "--no-sync", "pytest", "tests/integration", "-q"]
+# paths = ["src/", "tests/integration/", "alembic/"]
+# stage = 1
+# timeout_seconds = 600
+# tmpfs_size = "4g"
+# runtime_profile = "python"
+# services = [{ kind = "postgres", image = "postgres:16-alpine", url_env = "DATABASE_URL", url_scheme = "postgresql+asyncpg", memory = "1g" }]
+
+# Alternative smart test-selection strategy for Python monorepos (replaces `commands`):
+# [verify]
+# strategy = "python_monorepo"
+# executor = "docker_host"
+# docker_image = "my-org-verify:py312"
+# workspace_roots = ["packages", "domains", "apps"]
+# full_triggers = ["pyproject.toml", "uv.lock", "tests/conftest.py"]
+
+[review]
+mode = "optional"                 # none | optional | github_approval | strict_single_gen
+# For strict single-generation review with settlement grace window:
+# mode = "strict_single_gen"
+# settlement_window_seconds = 60
+
+[review.pre_land]
+mode = "off"
+
+[review.post_land]
+enabled = false
+# To enable independent post-land acceptance review, declare reviewer profiles below
+# (and bind host executables or API endpoints in ~/.config/dcp/harnesses.toml):
+# enabled = true
+# default_reviewers = ["reviewer_primary"]
+# [review.post_land.reviewers.reviewer_primary]
+# family = "custom"
+# model = "your-reviewer-model"
+# cli = "http_llm"
+
+[review.signoff]
+human_signoff_paths = []
+
+[merge]
+auto_merge = true
+strategy = "squash"
+# Optional Alembic revision-chain integrity guard & multi-chain FIFO locks:
+# validator = "alembic"
+# migration_prefixes = ["alembic/versions/"]
+# frozen_migration_prefixes = []
+# Optional generic serialized path locks (outside Alembic migrations):
+# serialized_path_prefixes = ["infra/terraform/", "db/schema/"]
+
+# Optional one-way canonical->remote Git backup sync (strictly non-force fast-forward):
+# [git_backup]
+# enabled = true
+# token_env = "GITHUB_TOKEN"       # Referenced from Core env; never embed plaintext tokens
+# push_on_land = true              # Async push immediately after each canonical merge
+# interval_seconds = 900           # Periodic verification/catch-up interval (seconds; 0 disables)
+# retry_backoff_seconds = 120      # Retry cooldown on transient remote failures
+
+[wake]
+inbox_path = "~/.local/state/dcp/wake-my-service.jsonl"

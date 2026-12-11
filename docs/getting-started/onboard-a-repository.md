@@ -1,0 +1,70 @@
+# Onboard a Git repository
+
+Prerequisites: **Git 2.38+** (for `git merge-tree --write-tree`) and **Python 3.12+**.
+
+## Level 1 · Register the current checkout
+
+Check out the branch you want to deliver to, with at least one commit. In that checkout run:
+
+```sh
+dcp up
+dcp init
+dcp doctor
+dcp status
+```
+
+`dcp init` creates or reuses a local canonical bare repository (`~/.local/state/dcp/canonical/<PROJECT_ID>.git`), registers the project, adds the `dcp-local` remote and anchors the checkout with `.dcp.toml`. Inspect the receipt for the repository path and selected verification commands. When auto-detection finds no test runner it falls back to a Git connectivity check; supply a real test explicitly when needed, for example `dcp init --verify-cmd "python3 -m unittest discover -v"`.
+
+### Complete your first delivery loop
+
+1. Create and claim a task in an isolated worktree:
+   ```sh
+   dcp guide
+   dcp task add --title "Document how to run tests" --paths README.md --ac "README includes the test command"
+   dcp task claim --id T-1 --harness human --worktree
+   ```
+2. Change into the returned `worktree_path`, edit `README.md`, commit your change, and land it:
+   ```sh
+   dcp land --wait
+   ```
+3. Return to your primary checkout to fast-forward it from the canonical `dcp-local` remote and prune finished worktrees:
+   ```sh
+   git pull --ff-only dcp-local main
+   dcp worktree gc --apply
+   ```
+
+To connect Codex, Claude Code, Antigravity, Cursor, Gemini CLI or custom coding agents to this repository, follow [Connect coding agents](agent-setup.md) and the [worker workflow](../guides/worker-workflow.md).
+
+## Level 2 · Version project policy
+
+Keep one complete `project.toml` as the source for registered policy. Start from the [local example](../../examples/local-demo/project.toml) or [generic multi-lane template](../../examples/generic-project.toml). Preserve the project identity and the actual `verify.repo_path` from registration. The checkout anchor (`.dcp.toml`) locates the project; tests, review, merge and label policy belong in the manifest.
+
+```toml
+[[task_display_prefixes]]
+label = "Documentation"
+prefix = "DOC"
+```
+
+Lint offline, compare against the registered policy, apply the reviewed manifest, then inspect what would run for a real changed path:
+
+```sh
+dcp project lint project.toml
+dcp project diff project.toml
+dcp project update project.toml
+dcp project explain --files README.md --text
+dcp guide
+```
+
+For a new project already backed by a canonical repository, use `dcp project register project.toml` and then `dcp project init --project <PROJECT_ID>` in its checkout. [Configuration reference](../reference/configuration.md)
+
+## Troubleshooting & FAQ
+
+| Symptom | Cause & Fix |
+| --- | --- |
+| **`dcp doctor` fails `git_merge_tree_write_tree`** | Atomic worktree-free landing requires **Git 2.38+**. Upgrade Git (e.g. `brew install git` on macOS or the Git PPA on Ubuntu 22.04). |
+| **How do I stop the background Core started by `dcp up`?** | `dcp up` prints the server PID and logs to `~/.local/state/dcp/up.log`. Send `kill <PID>` (SIGTERM) for a graceful shutdown. |
+| **Port 8780 is already in use (or bound to another database)** | Start on a different loopback port with `dcp up --port 8781` (or point to the matching `--db <DB_PATH>`). |
+| **`dcp up` / `dcp init` exits with code 2 when a remote `client.toml` exists** | Local-database commands refuse to run against a remote `DCP_CONFIG` profile. Temporarily run `unset DCP_CONFIG` or pass `--db ~/.local/state/dcp/state.sqlite3`. |
+| **`dcp task claim --id T-1 --harness human` asks for `--owner`** | `human` auto-falls back to your OS user / `git user.name` only when `--worktree` is passed. Either add `--worktree` or pass `--owner alice`. |
+| **Primary checkout does not show newly landed commits** | Local `dcp init` delivers to the canonical bare repository (`dcp-local`). Run `git pull --ff-only dcp-local main` in your primary checkout (or configure `dcp mirror sync`). |
+| **Docker verification fails or produces root-owned artifacts** | Confirm `docker info` succeeds and required images are pulled; pass `--verify-container-user` (or set `docker_user` in `[verify]`) if your host needs UID:GID mapping. See [Docker & PostgreSQL example](../../examples/docker-postgres/README.md). |

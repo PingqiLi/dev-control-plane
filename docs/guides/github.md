@@ -1,0 +1,43 @@
+# Connect GitHub
+
+Choose each integration according to who owns the task, the tests and the target branch.
+
+| Integration | Behavior |
+| --- | --- |
+| Issues mirror | With DCP task authority, create or update a task with `--sync-github` to request a mirror write. Import with `dcp task sync-github`. The default `auto_close_on_complete = false` keeps the linked issue open after local completion. |
+| Actions observation | The `github_actions` executor reads GitHub checks for the exact commit. Configure the workflow in GitHub to produce those checks. |
+| Pull request delivery | For a GitHub provider the normal delivery mode is `github_pr`. Stage the candidate on the PR, then submit its number and exact commit. DCP checks readiness and merge policy against that head. |
+| Git backup | Under `local_main`, a successful local delivery can enqueue an asynchronous fast-forward push. Divergence prevents a non-force backup and needs operator reconciliation. |
+
+## Credentials and token scopes
+
+Core resolves GitHub credentials from the host environment in order: `GITHUB_TOKEN`, then `GH_TOKEN`, then falling back to an authenticated `gh` CLI when available. Keep tokens out of `project.toml` (reference only the environment variable name such as `token_env = "GITHUB_TOKEN"` under `[git_backup]`).
+
+Required permissions for a Fine-grained Personal Access Token (or equivalent Classic PAT `repo` scope):
+
+- **Issues: Read & write** — required for issue mirroring (`--sync-github` / `dcp task sync-github`).
+- **Pull requests: Read & write** — required for `github_pr` delivery and PR merge readiness checks.
+- **Contents: Read & write** — required for `github_pr` merges and `[git_backup]` fast-forward pushes.
+- **Commit statuses & Actions / Checks: Read** — required for `github_actions` verification observation.
+
+## Webhooks (optional)
+
+To receive real-time GitHub issue, PR and check events without waiting for polling, point a GitHub repository webhook to:
+
+```text
+POST https://<your-dcp-host>/v1/projects/<PROJECT_ID>/webhooks/github
+```
+
+Configure the same shared secret on GitHub and Core's webhook secret environment variable; DCP verifies `X-Hub-Signature-256` (HMAC-SHA256) before enqueueing any event.
+
+## Delivery and backup commands
+
+`delivery_mode` selects the target. A local provider or `merge.local_only = true` requires `local_main`. A GitHub project can also explicitly select local-main delivery. Git backup has its own opt-in `[git_backup]` section with the remote URL and credential variable name.
+
+```sh
+dcp pr --aggregate pr:<PR_NUMBER> --commit <SHA>
+dcp land --wait --pr <PR_NUMBER> --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
+dcp project backup --project <PROJECT_ID> --status
+```
+
+For backups of the board database and verification evidence, use the [state backup procedure](../operations/backup-and-restore.md).

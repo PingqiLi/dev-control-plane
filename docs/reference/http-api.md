@@ -1,0 +1,49 @@
+# HTTP API
+
+Authenticated clients send `Authorization: Bearer <token>` and JSON request bodies. Principals have both a set of allowed projects and named scopes. Examples below use `{p}` for a project, `{t}` for a task and `{op}` for a URL-encoded operation ID.
+
+| Method and route | Required scope | Result |
+| --- | --- | --- |
+| GET /health | unauthenticated (loopback / reverse-proxy healthcheck) | Core liveness, plugin list, writer epoch and storage summary |
+| GET /v1/projects | projects:read | Projects visible to the principal |
+| POST /v1/projects/{p}/webhooks/github | HMAC-SHA256 (`X-Hub-Signature-256`) | Signed GitHub issue, PR and check webhook ingestion |
+| GET /v1/projects/{p}/guide | tasks:read | Current project workflow (with a files query, projects:read for policy explanation) |
+| GET /v1/projects/{p}/tasks/next | tasks:read | Ready candidates |
+| POST /v1/projects/{p}/tasks/{t}/claim | tasks:write | Owner generation, token and claim receipt |
+| POST /v1/projects/{p}/verify | verify:run | Verification for a specific commit |
+| POST /v1/projects/{p}/land | deliver:submit | Delivery operation receipt |
+| GET /v1/projects/{p}/operations/{op} | operations:read | State, version and result |
+| POST /v1/projects/{p}/operations/{op}/resolve | operations:resolve | Versioned settlement with evidence |
+| POST /v1/runners/claim, /v1/runners/heartbeat, /v1/runners/report | runner:execute | Pull-runner claim, renewal and result |
+
+Submit land with `commit_sha`, and for claimed work include `task_id` and `claim_token`. Source repository paths come from protected project configuration. HTTP 202 acknowledges asynchronous submission. Retain the operation ID and read its status until it settles. For `uncertain`, reconcile external state before posting `expected_version`, `outcome` and an `evidence` object. [Settlement procedure](../concepts/delivery-and-settlement.md)
+
+Read or settled mutation responses generally return 200, and creation may return 201. A malformed request, missing credential, insufficient permission or absent entity can produce 400, 401, 403 or 404 respectively. On a 409 conflict or 412 precondition failure, refresh the relevant claim, spec or operation version. A busy database can return 503 with `Retry-After: 2`. Preserve operation identity when checking an ambiguous write. [Route definitions](../../src/dcp/server/app.py) · [Scope definitions](../../src/dcp/core/auth.py)
+
+## Project settings and system runtime
+
+| Method and route | Required scope | Request or result |
+| --- | --- | --- |
+| GET /ui/projects/{pid}?view=settings | tasks:read or projects:read | Project Settings page with effective values and their sources |
+| GET or HEAD /ui/system | global projects:read | System Runtime page or its headers |
+| GET /v1/system/overview | global projects:read | Service, security, storage and capacity summaries |
+| GET /v1/projects/{pid}/settings | tasks:read or projects:read | Public effective settings grouped by section |
+| POST /v1/projects/{pid}/settings/explain | tasks:read or projects:read | Preview verification, review, signoff and protected paths for `changed_files` and optional `labels` |
+| POST /v1/projects/{pid}/settings/patch-preview | tasks:read or projects:write | Validate allowlisted `changes` and return TOML, a diff and `expected_updated_at` |
+| PATCH /v1/projects/{pid} | projects:write | Apply previewed `changes` with `expected_updated_at` for a directly managed project |
+| POST /v1/projects/{pid}/pause or /v1/projects/{pid}/resume | projects:write | Change project state. Settings clients send `{"settings_action":true}` |
+| POST /v1/operator-notifications/test | projects:write on the supplied project | Send `project_id` and `settings_action: true`. Add `dry_run: true` for a preview, or inspect the queue receipt |
+
+## Agent messages and endpoints
+
+| Method and route | Required scope | Request or result |
+| --- | --- | --- |
+| GET /v1/projects/{pid}/harnesses | tasks:read, tasks:write or notify:relay | Declared harness names and public addressing metadata |
+| GET /v1/coordination/endpoints | tasks:read, tasks:write or notify:relay | Live endpoints in authorized projects, optionally filtered by `project_id` and `host_id` |
+| POST /v1/coordination/endpoints/register | tasks:write or notify:relay | Register or renew a project, harness and session on a host with a TTL |
+| POST /v1/projects/{pid}/messages/consume-claim | tasks:read and tasks:write | Claim a matching headless request by harness, kinds and optional host, model and maximum reply depth |
+| POST /v1/projects/{pid}/messages/{mid}/reconcile | tasks:write | Record `outcome` and required `detail` for an uncertain wake. Outcomes are `delivered`, `failed` and `retry` |
+| GET /ui/api/projects/{pid}/tasks/{tid}/detail | tasks:read | Display fields, task detail HTML and up to eight inbound or outbound `a2a_messages`, newest first |
+| POST /ui/api/projects/{pid}/messages/{mid}/reconcile | tasks:write | Record a checked outcome of `delivered` or `failed`. Optional text fields are `note`, `error`, `external_ref` and `detail` (each up to 512 characters) |
+
+Browser mutations use the UI's origin, JSON content type and trusted-proxy or Bearer authorization checks. Browser task responses omit the worker's `claim_token` and internal `context`. Timeline and settlement responses expose addressing metadata, mailbox and wake status, and short public summaries. Raw message bodies, relay diagnostics, evidence references and lease tokens stay out of those responses. Mailbox acknowledgment and wake delivery are independent. An enqueued wake, a hook-only wake and an unconfirmed session start each have their own display status. The two settlement actions are available only for an uncertain wake. Concurrent settlements of the same wake return a conflict once one succeeds.

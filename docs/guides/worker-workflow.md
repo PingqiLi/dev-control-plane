@@ -1,0 +1,57 @@
+# From a ready task to a delivery receipt
+
+> **Configuring coding agents (Codex, Claude Code, Antigravity, Cursor, Gemini CLI)?** Grab the copy-paste `AGENTS.md` / `CLAUDE.md` template and harness matrix in [Connect coding agents](../getting-started/agent-setup.md).
+
+## Select and claim
+
+Run the live project guide first. It lists the allowed category labels, task authority, acceptance rules and project-specific commands. A human can use the first recipe; an agent substitutes its harness (see the [harness identity matrix](../getting-started/agent-setup.md#2-harness-identity-and-owner-matrix)).
+
+```sh
+dcp guide
+dcp task next --limit 1
+dcp task claim --id <TASK_ID> --harness human --worktree
+```
+
+Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, `owned_paths`, dependencies, any injected `compound_lessons` and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
+
+For parallel workers, each claims its own task in a separate worktree. On a path conflict, negotiate with the holder or pick other ready work. Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID> --claim-token <TOKEN>`. [Coordination](coordination.md)
+
+## Stage and land
+
+Commit and test the scoped change inside the task worktree. In a bound worktree created from a local `dcp init` checkout, `dcp land --wait` reads the claim and stages `HEAD` at the local canonical authority (`dcp-local`). For a remote canonical Git repository, push the candidate to a task-specific staging ref first (for example, if its configured remote is `canonical` and the task is `T-1`):
+
+```sh
+git push canonical HEAD:refs/staging/T-1
+git ls-remote canonical refs/staging/T-1
+```
+
+Confirm that SHA matches the candidate. Use the live guide's delivery command, including `--pr <PR_NUMBER>` for `github_pr` delivery. A `local_main` submission with explicit identifiers is:
+
+```sh
+dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
+```
+
+HTTP 202 means queued. Wait for `operation.state` to reach `succeeded` and check `task_completion.state`. For `awaiting_acceptance`, the independent reviewer takes over. After a wait timeout, run the receipt's `follow_up_command`. For an `uncertain` write, check the authoritative ref or provider and [settle the original operation](../concepts/delivery-and-settlement.md#resolve-an-uncertain-write).
+
+After a local `dcp init` delivery lands on `dcp-local/main`, sync your primary checkout and clean up finished worktrees:
+
+```sh
+git pull --ff-only dcp-local main
+dcp worktree gc --apply
+```
+
+## Handle a scope change or external blocker
+
+If a requirement needs an operator decision, escalate with the actual question and concrete options. The operator reads the current context and submits the selected answer using its decision and question IDs. After a spec change, read the revised scope and criteria, then acknowledge the current revision:
+
+```sh
+dcp task escalate --id <TASK_ID> --claim-token <TOKEN> --reason "Export format is unspecified" --question "Which format should the exporter write?" --option "CSV::apply_guidance_and_requeue" --option "JSON::apply_guidance_and_requeue"
+dcp task decision --id <TASK_ID> --decision-id <DECISION_ID> --answer '{"question_id":"<QUESTION_ID>","option_id":"<OPTION_ID>"}'
+dcp task ack --id <TASK_ID> --rev <REV> --claim-token <TOKEN>
+```
+
+If an external dependency is not ready, park or block the task so its path leases are released cleanly:
+
+```sh
+dcp task block --id <TASK_ID> --claim-token <TOKEN> --reason "Waiting for upstream schema migration"
+```

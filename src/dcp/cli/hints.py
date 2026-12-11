@@ -1,0 +1,45 @@
+"""Shell-safe follow-up commands for the target of the current invocation."""
+import os
+from pathlib import Path
+import shlex
+
+
+def connection_flags(db=None, config=None, core_url=None, token_env=None):
+    if db is None and config is None and core_url is None:
+        config = os.environ.get("DCP_CONFIG") or None
+    argv = []
+    if db is not None:
+        argv.extend(["--db", str(Path(db).expanduser().absolute())])
+    if config is not None:
+        argv.extend(["--config", str(Path(config).expanduser().absolute())])
+    if core_url is not None:
+        argv.extend(["--core-url", core_url])
+    if token_env is not None:
+        argv.extend(["--token-env", token_env])
+    return argv
+
+
+def command(args, *words):
+    flags = connection_flags(*(getattr(args, name, None) for name in ("db", "config", "core_url", "token_env")))
+    return shlex.join(["dcp", *flags, *map(str, words)])
+
+
+def task_command(args, pid, tid, action, *words):
+    return command(args, "task", action, "--project", pid, "--id", tid, *words)
+
+
+def ack_command(args, pid, tid, revision, token):
+    return task_command(args, pid, tid, "ack", "--rev", revision, "--claim-token", token)
+
+
+def author_hints(args, pid, packet):
+    tid = packet["task_id"]
+    if packet.get("spec_changed") and packet.get("claim_token"):
+        packet["next_action"] = ack_command(args, pid, tid, packet["spec_rev"], packet["claim_token"])
+    elif packet.get("escalation_kind") == "rework_arbitration" and packet.get("decision_id"):
+        packet["next_action"] = task_command(args, pid, tid, "decision", "--decision-id",
+                                             packet["decision_id"], "--action", "<chosen-action>")
+    elif packet.get("open_findings"):
+        finding = packet["open_findings"][0]
+        packet["next_action"] = task_command(args, pid, tid, "rebuttal", "--finding-id", finding["finding_id"],
+                                             "--commit", "<candidate-sha>", "--evidence", "<verified-evidence>")

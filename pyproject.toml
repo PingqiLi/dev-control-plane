@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dev-control-plane"
+version = "1.0.0"
+description = "Pluggable, high-efficiency, low-storage development control plane"
+requires-python = ">=3.12"
+dependencies = []
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Dev Control Plane Contributors" }]
+keywords = ["taskboard", "development-workflow", "verification", "coding-agents"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://github.com/PingqiLi/dev-control-plane"
+Repository = "https://github.com/PingqiLi/dev-control-plane.git"
+Issues = "https://github.com/PingqiLi/dev-control-plane/issues"
+Changelog = "https://github.com/PingqiLi/dev-control-plane/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+dcp = "dcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"dcp.server.ui.assets" = ["*", "**/*"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.py[cod]", "**/*.py[cod]", ".DS_Store", "**/.DS_Store"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100

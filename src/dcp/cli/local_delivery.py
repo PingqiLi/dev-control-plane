@@ -1,0 +1,103 @@
+"""Repository bindings and the worker for a single explicitly awaited local delivery."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+
+from ..core import ValidationError
+from ..core.tasks.author_packet import read_author_packet
+from ..core.service_presence import has_standalone_worker, live_service
+from ..pipeline.merge import is_bare_git_repo
+from ..server import WorkerPool
+from .client import _project_id_from_anchor
+from .errors import BOUNDARY_ERRORS, emit_error
+from .hints import author_hints, task_command
+from .quickstart import child_env
+from .workspace_guard import (bind_task_claim, create_worktree, _git_text, read_local_claim_state,
+                              read_local_dcp_file, resolve_primary_repo_root)
+
+
+def registry_path(args):
+    if getattr(args, "mirrors_file", None):
+        return args.mirrors_file
+    if getattr(args, "db", None) and not os.environ.get("DCP_CONFIG") and not os.environ.get("DCP_MIRRORS_FILE"):
+        return args.db.expanduser().resolve().parent / "local_mirrors.json"
+    return None
+
+
+def claim_worktree(args, pid, resp, client, emit):
+    task = resp["task"]
+    try:
+        tree = create_worktree(args.task_id, project_id=pid, root_dir=args.worktree_dir,
+                               fetch=not args.no_fetch, registry_path=registry_path(args))
+        path = Path(tree["worktree_path"])
+        if not bind_task_claim(pid, task, cwd=path, explicit=True):
+            raise ValidationError(f"could not bind claim to {path}")
+        context = read_author_packet(client.request, pid, args.task_id)
+        author_hints(args, pid, context)
+    except (*BOUNDARY_ERRORS, RuntimeError, subprocess.SubprocessError) as exc:
+        release = task_command(args, pid, args.task_id, "requeue", "--claim-token", task["claim_token"])
+        return emit_error("worktree_setup_failed", f"Claim lease is still active: {exc}", next_action=release,
+                          details={**resp, "claim_active": True, "claim_token": task["claim_token"]})
+    return emit({**resp, **tree, "claim_bound": True, "context": context,
+                 "cd_command": shlex.join(["cd", str(path)])})
+
+
+def bind_land(args, pid):
+    if args.catalog_governance_reason:
+        return False
+    binding = read_local_claim_state()
+    if binding and binding["project_id"] == pid and args.task_id in (None, binding["task_id"]):
+        args.task_id = binding["task_id"]
+        args.claim_token = args.claim_token or binding["claim_token"]
+        return True
+    return False
+
+
+def stage_local(root, pid, task_id, sha):
+    primary, _ = resolve_primary_repo_root(root)
+    anchor = read_local_dcp_file(primary)
+    if _project_id_from_anchor(anchor) != pid or anchor.get("land_remote") != "dcp-local":
+        return False
+    # Pin the filesystem destination. A user-defined pushurl must never redirect local staging.
+    url = _git_text(root, "remote", "get-url", "--push", "--all", "dcp-local").stdout.rstrip("\n")
+    bare = Path(url)
+    if not bare.is_absolute() or not is_bare_git_repo(bare):
+        raise ValidationError("dcp-local must point to the managed local bare repository")
+    source = _git_text(bare, "config", "--local", "--get", "dcp.source")
+    if source.stdout.strip() != str(primary):
+        raise ValidationError("dcp-local does not belong to this checkout; inspect the remote before staging")
+    ref = "refs/staging/" + (task_id or sha)
+    if _git_text(root, "check-ref-format", ref).returncode:
+        raise ValidationError(f"invalid staging ref {ref}")
+    result = _git_text(root, "push", "--quiet", "--", str(bare), f"+{sha}:{ref}", timeout=60)
+    if result.returncode:
+        raise ValidationError(f"could not stage {sha} at {ref}: {result.stderr.strip()}")
+    return True
+
+
+def start_local_worker(db, pid, oid):
+    if live_service(db).get("workers") or has_standalone_worker(db):
+        return
+    subprocess.Popen([sys.executable, "-m", __name__, str(db), pid, oid], env=child_env(),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+if __name__ == "__main__":
+    from argparse import Namespace
+    from .main import _build_local_app
+
+    db, pid, oid = sys.argv[1:]
+    app = _build_local_app(Namespace(command="worker", db=Path(db)))
+    pool = WorkerPool(app, concurrency=1)
+    try:
+        while app.ops.get(pid, oid).state == "queued":
+            if pool.run_once(worker_id=f"local-{os.getpid()}", run_maintenance=False,
+                             project_id=pid, operation_id=oid):
+                break
+            time.sleep(0.5)
+    finally:
+        app.workspaces.drain_warm_pool()

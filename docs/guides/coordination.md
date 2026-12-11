@@ -1,0 +1,52 @@
+# Coordinate concurrent workers
+
+The claim receipt identifies the holder of overlapping paths. Send a request with a return task ID. The holder can reply, finish work on the path and surrender the reservation. Wait on the message ID, then retry the claim once the board shows the path is available.
+
+```sh
+dcp msg request-release --to-task T-2 --from-task T-1 --paths src/export.py --harness codex
+dcp msg wait --reply-to <MESSAGE_ID> --kind paths_released --timeout 60
+dcp msg inbox --task T-2
+dcp task release-paths --id T-2 --paths src/export.py --claim-token <TOKEN>
+```
+
+For a shared database, build host or maintenance window, declare a resource under `[resources.<key>]`. Acquire shared or exclusive access and retain the returned grant token. With a fenced resource the managed entry point must check the epoch before acting. Advisory resources rely on the holder checking live conditions.
+
+```sh
+dcp res list
+dcp res acquire --task T-1 --resource integration --mode exclusive --ttl 600
+dcp res verify-fence --task T-1 --resource integration --epoch 1
+dcp res release --task T-1 --resource integration --grant-token <TOKEN>
+```
+
+Substitute the epoch returned by acquire. A session hook can surface messages when a worker resumes. A relay can deliver wake signals to supported sessions. Check the local hook/relay setup with `dcp coord doctor` and process one pass with `dcp coord relay --harness codex --once`. [Harness capabilities](../extending/harnesses.md)
+
+Use the same host ID when sending a host-addressed message and installing its relay. The relay defaults to the local hostname and accepts `DCP_HOST_ID` or `--host-id`. Preview the service definition with the following command.
+
+```sh
+dcp coord install-service --host-id build-host --dry-run
+```
+
+A failed wake leaves the message in the inbox. Acknowledging it records the reader and time. For an uncertain wake, check the recipient session before recording the outcome and evidence.
+
+```sh
+dcp msg reconcile --id <MESSAGE_ID> --outcome delivered --detail "Recipient confirmed receipt"
+```
+
+To answer review requests using a configured read-only harness, start a consumer explicitly. The consumer checks the message kind, model and reply depth. It writes the structured reply and acknowledges the request in one transaction.
+
+```sh
+dcp coord consume --project <PROJECT_ID> --harness http_llm --model <MODEL> --kinds review_request --once
+```
+
+## Address a worker across hosts
+
+The durable mailbox works across Harness × Model combinations. A Codex author can send a request to a Claude Code reviewer, or to a declared CLI harness running another model. An Antigravity sidecar is one way to host the relay. On macOS and Linux, `coord install-service` can install a per-user launchd or systemd service. Select the backend with `--backend` and remove it with `--uninstall`.
+
+Send to a task to address its current owner generation, or use `--to-thread` and `--to-harness` for a session address. Live registrations in `coord_endpoints` associate project, harness and session with a host until their TTL expires. An explicit `--to-host` routes to the named host. Use `--to-model` for a headless model subscription and `--from-model` to identify the author. A sender can attest its identity with the active `--from-task` claim token. With `--strict-sender`, Core rejects messages without a matching token or active owner session.
+
+```sh
+dcp msg send --from-task T-1 --claim-token <TOKEN> --strict-sender --harness codex --to-task T-2 --kind review_request --body "Please review the acceptance evidence"
+dcp msg wait --reply-to <MESSAGE_ID> --kind reply --timeout 60
+```
+
+The opt-in consumer uses an `AgentIdentity` with a stable session ID for its project, host, harness and model. Each matching request starts a fresh read-only model invocation. Its original `message_id` determines the reply ID, so a repeated settlement cannot publish a duplicate answer. The default `--max-hops 3` bounds the reply chain. [Harness configuration](../extending/harnesses.md)

@@ -1,0 +1,30 @@
+[project]
+id = "polyglot-checks"
+provider = "local"
+adapter = "generic.v1"
+
+[verify]
+executor = "docker_host"
+runtime_profile = "generic"
+docker_image = "postgres:16-alpine"
+
+[[verify.commands]]
+name = "database"
+cmd = ["sh", "-ec", """test "$(psql "$DATABASE_URL" -Atc 'select 2 + 2')" = 4"""]
+services = [{ kind = "postgres", image = "postgres:16-alpine", url_env = "DATABASE_URL", url_scheme = "postgresql" }]
+timeout_seconds = 90
+
+[[verify.commands]]
+name = "node"
+docker_image = "node:22-alpine"
+cmd = ["node", "--test", "sum.test.cjs"]
+
+[[verify.commands]]
+name = "go"
+docker_image = "golang:1.23-alpine"
+cmd = ["go", "test", "sum_test.go"]
+
+[[verify.commands]]
+name = "rust"
+docker_image = "rust:1-bookworm"
+cmd = ["sh", "-ec", "rustc --test sum.rs -o /tmp/sum-test && /tmp/sum-test"]

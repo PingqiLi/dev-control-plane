@@ -1,0 +1,195 @@
+"""Day-zero commands and summaries using the ordinary CLI transports."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+from ..core import ValidationError
+from ..core.engine import OPERATION_STATES
+from ..core.service_presence import live_service
+from .client import (_LocalAppError, _check_origin, _default_db_path, _find_git_toplevel, _q,
+                     _read_project_from_local_config)
+from .errors import UsageError
+
+
+def register(sub):
+    up = sub.add_parser("up", help="start or reuse a local API, worker pool and TaskBoard")
+    up.add_argument("--db", type=Path, default=argparse.SUPPRESS)
+    up.add_argument("--host", default="127.0.0.1")
+    up.add_argument("--port", type=int, default=8780)
+    up.add_argument("--workers", type=int, default=4)
+    modes = up.add_mutually_exclusive_group()
+    modes.add_argument("--foreground", action="store_true")
+    modes.add_argument("--detach", "--background", action="store_true", help="run in the background (default)")
+    up.add_argument("--json", action="store_true")
+    demo = sub.add_parser("demo", help="walk through a failed and successful local delivery")
+    demo.add_argument("--dir", type=Path)
+    demo.add_argument("--json", action="store_true")
+    demo.add_argument("--serve", action="store_true", help="start a local board for the demo")
+    modes = demo.add_mutually_exclusive_group()
+    modes.add_argument("--run", action="store_true")
+    modes.add_argument("--setup-only", action="store_true")
+    init = sub.add_parser("init", help="register this Git repository and verify its current commit")
+    init.add_argument("--project")
+    init.add_argument("--no-verify", action="store_true")
+    init.add_argument("--verify-cmd", "--cmd", action="append", help="verification argv (shell quoting supported)")
+    init.add_argument("--json", action="store_true", help="output a JSON receipt (default)")
+    ops = sub.add_parser("operations", help="inspect the project operation queue")
+    listing = ops.add_subparsers(dest="action", required=True).add_parser("list")
+    listing.add_argument("--project")
+    listing.add_argument("--state", choices=OPERATION_STATES)
+    listing.add_argument("--kind")
+    listing.add_argument("--limit", type=int, default=50)
+    listing.add_argument("--text", action="store_true")
+
+
+def checkout_env():
+    # A caller can run DCP from a Git hook. Its index, objects and worktree belong
+    # to the caller's repository, never to the demo or the service it starts.
+    env = os.environ.copy()
+    for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG"):
+        env.pop(name, None)
+    return env
+
+
+def child_env():
+    # The caller may use a source checkout with a relative PYTHONPATH.
+    return {**checkout_env(), "PYTHONPATH": os.pathsep.join(
+        [str(Path(__file__).resolve().parents[2]), *filter(None, sys.path)])}
+
+
+def probe(url):
+    try:
+        with urlopen(url + "/health", timeout=0.7) as response:
+            health = json.load(response)
+    except (OSError, ValueError):
+        return None
+    if isinstance(health, dict) and health.get("status") == "ok" and "writer_epoch" in health:
+        return health
+    return None
+
+
+def service_url(info):
+    url = info.get("url")
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        _check_origin(url, "service URL")
+    except ValidationError:
+        return None
+    return url.rstrip("/")
+
+
+def up(args, emit, *, foreground=None):
+    # An isolated demo leaves the port unspecified so the server can bind a free port.
+    if (args.port is not None and not 1 <= args.port <= 65535) or not 0 <= args.workers <= 16:
+        raise UsageError("port must be 1..65535 and workers must be 0..16")
+    from ..server.http import is_loopback_host
+    if not is_loopback_host(args.host):
+        raise ValidationError("up requires a loopback host; use serve --auth-config for external access")
+    raw_host = args.host[1:-1] if args.host.startswith("[") and args.host.endswith("]") else args.host
+    host = f"[{raw_host}]" if ":" in raw_host else raw_host
+    url = f"http://{host}:{args.port}" if args.port is not None else None
+    db = (args.db or _default_db_path()).expanduser().resolve()
+    health = probe(url) if url else None
+    if url and not health:
+        existing_url = service_url(live_service(db))
+        if existing_url and existing_url != url:
+            existing = probe(existing_url)
+            if existing:
+                health, url = existing, existing_url
+    options = ["--db", str(db), "serve", "--host", raw_host, "--port", str(args.port or 0),
+               "--workers", str(args.workers)]
+
+    def summary(info, state):
+        receipt = {"status": state, "db": info.get("db"), "listen_url": url,
+                   "ui_url": url + "/", "workers": info.get("workers"), "pid": info.get("pid"),
+                   "standalone_worker": info.get("standalone_worker", False)}
+        if args.json:
+            emit(receipt)
+            sys.stdout.flush()
+        else:
+            print(f"DCP {state} at {url}\nDatabase: {receipt['db']}\n"
+                  f"Embedded workers: {receipt['workers']}\nTaskBoard: {url}/", flush=True)
+
+    child = None
+    if health is None:
+        if args.foreground:
+            return foreground(options, lambda info: summary(info, "started"))
+        db.parent.mkdir(parents=True, exist_ok=True)
+        log = db.parent / "up.log"
+        argv = [sys.executable, "-m", "dcp", *options]
+        with log.open("ab") as stream:
+            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream,
+                                     env=child_env(), start_new_session=True)
+        deadline = time.monotonic() + 20
+        try:
+            while time.monotonic() < deadline:
+                if url is None:
+                    url = service_url(live_service(db))
+                health = probe(url) if url else None
+                if health:
+                    break
+                if child.poll() is not None:
+                    raise ValidationError(f"serve exited with {child.returncode}; see {log}")
+                time.sleep(0.1)
+            if not health:
+                raise ValidationError(f"serve did not become healthy at {url}; see {log}")
+        finally:
+            if not health and child.poll() is None:
+                child.terminate()
+                child.wait()
+    info = health.get("service", {})
+    if info.get("db") != str(db):
+        raise ValidationError(f"{url} serves {info.get('db') or 'an unknown database'}; expected {db}")
+    reused = child is None or info.get("pid", child.pid) != child.pid
+    summary(info, "reused" if reused else "started")
+    return 0
+
+
+def status(args, client):
+    health = client.request("GET", "/health")
+    cwd = Path.cwd()
+    pid = args.project_id or _read_project_from_local_config(cwd, _find_git_toplevel(cwd))
+    if not pid:
+        return health
+    try:
+        project = client.request("GET", f"/v1/projects/{_q(pid)}/status")
+    except (HTTPError, _LocalAppError) as exc:
+        status_code = exc.code if isinstance(exc, HTTPError) else getattr(exc, "http_status", None)
+        if args.project_id or status_code != 404:
+            raise
+        return {**health, "project_overview": {"project_id": pid, "registered": False}}
+    counts = project["tasks"]["counts"]
+    operations = project["operations"]
+    url = getattr(client, "base_url", None) or service_url(live_service(client.app.db.path))
+    return {**health, **project, "project_overview": {
+        "project_id": pid, "registered": True, "tasks": {**dict.fromkeys(
+            ("ready", "claimed", "blocked", "awaiting_acceptance", "done"), 0), **counts},
+        "queued_operations": operations["queued"], "active_operations": operations["running"],
+        "ui_url": f"{url}/ui/projects/{_q(pid)}" if url else None}}
+
+
+def operations(args, client, pid, emit):
+    if not 1 <= args.limit <= 500:
+        raise UsageError("--limit must be between 1 and 500")
+    query = urlencode({k: v for k, v in vars(args).items() if k in ("state", "kind", "limit") and v is not None})
+    result = client.request("GET", f"/v1/projects/{_q(pid)}/operations?{query}")
+    if args.text:
+        print("STATE\tKIND\tOPERATION")
+        for op in result["operations"]:
+            print(op["state"], op["kind"], op["operation_id"], sep="\t")
+        return 0
+    return emit(result)
+
+
+def demo(args, remote, emit):
+    from .demo import walkthrough
+    return walkthrough(args, remote, emit)

@@ -1,0 +1,88 @@
+# CLI reference
+
+Run `dcp --help` for global options. Add `--help` at any command or subcommand to inspect its accepted arguments. Commands and subcommands are listed below in parser order.
+
+## Connection targets
+
+Put one target before the command. Use `--db` for local SQLite, `--core-url` (optionally with `--token-env`) for an explicit server, or `--config` for a client profile. Remote-capable commands consult `DCP_CONFIG` and then the default client profile when no target is provided. With no remote configuration they can use the local application. The checkout anchor or `--project` selects the project within that target.
+
+| Mode | Examples |
+| --- | --- |
+| Remote capable | `dcp status`, `dcp task next` |
+| Remote only | Pull runner and mirror sync, for example `dcp --config client.toml runner --once` |
+| Local database only | `dcp up`, `dcp init`, `dcp serve`, `dcp worker`, `dcp --db <DB_PATH> backup snapshots/today`, `dcp --db <DB_PATH> recover prune` |
+| Local tool | `dcp project lint project.toml`, `dcp restore snapshots/today recovery/state` |
+
+## Exit codes and receipts
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Command succeeded. An asynchronous submit can return success once queued. |
+| 1 | Other error, failed operation or unsuccessful verification. |
+| 2 | Invalid command usage or incompatible target. |
+| 3 | Authentication or authorization failed (401/403). |
+| 4 | Conflict or failed precondition (409/412). |
+| 5 | Connection failure, request timeout or wait timeout. |
+| 6 | Uncertain outcome requiring reconciliation. |
+
+Machine-readable errors on stderr include `{code, http_status, message, retryable, next_action}`. The status and next action can be null. Successful JSON receipts go to stdout. Keep an operation's ID and poll its receipt if the wait times out.
+
+## Commands
+
+| Command | Purpose | Subcommands |
+| --- | --- | --- |
+| `backup` | Snapshot one SQLite database and its reachable CAS objects | — |
+| `restore` | Restore a verified snapshot to an offline state directory | — |
+| `up` | Start or reuse a local api, worker pool and taskboard | — |
+| `demo` | Walk through a failed and successful local delivery | — |
+| `init` | Register this git repository and verify its current commit | — |
+| `operations` | Inspect the project operation queue | `list` |
+| `project` | Manage registered projects | `lint`, `diff`, `explain`, `register`, `update`, `list`, `show`, `pause`, `resume`, `backup`, `init` |
+| `status` | Show control plane health, queues, tasks & storage | — |
+| `guide` | Show dynamic project collaboration guide and standard commands | — |
+| `pr` | Read authoritative readiness gate | — |
+| `verify` | Queue exact-commit verification | — |
+| `schedule` | Manage recurring project schedules (e.g. daily/idle full test runs) | `list`, `upsert`, `delete` |
+| `patrol` | Inspect current board health | `status`, `run` |
+| `compound` | Manage solution cards and distill project evidence | `status`, `cards`, `collect`, `toggle`, `distill`, `curate`, `adopt`, `dismiss` |
+| `deliver` | Queue fenced delivery (verify + gate + atomic cas merge) | — |
+| `land` | Submit a candidate for verified delivery | — |
+| `task` | Multi-agent task dag & path-lease blackboard | `decision`, `add`, `show`, `update`, `list`, `consolidate`, `note`, `next`, `wait`, `context`, `claim`, `heartbeat`, `ack`, `release-paths`, `complete`, `cancel`, `requeue`, `block`, `unblock`, `escalate`, `evidence-wait`, `rebuttal`, `sync-github`, `progress` |
+| `recover` | Lease expiry, uncertain cas resolution & storage prune | `expire-leases`, `resolve`, `prune` |
+| `serve` | Run the authenticated http api & taskboard web ui | — |
+| `worker` | Run local background worker pool | — |
+| `runner` | Run cross-host pull runner against a remote core | — |
+| `acceptance` | Independent multi-model batch acceptance review | `reconcile`, `status`, `pre-land-status`, `pre-land-purge`, `pre-land-worker`, `review-batch`, `award` |
+| `mirror` | Manage local clean main mirrors and background fast-forward sync | `sync`, `list`, `register`, `unregister`, `install-daemon`, `uninstall-daemon` |
+| `hook` | Manage cross-host sessionstart workspace freshness guard hooks | `session-start`, `task-watch`, `coord-watch`, `install`, `uninstall`, `status`, `inspect` |
+| `worktree` | Standard short-lived worktree creation and garbage collection | `create`, `gc` |
+| `doctor` | Check whether this checkout can deliver | — |
+| `notify` | Operator notification outbox | `status`, `list`, `test`, `claim`, `settle`, `reconcile` |
+| `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
+| `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
+| `coord` | Supervise host relays and run opt-in headless consumers | `relay`, `consume`, `install-service`, `doctor`, `setup-sidecar`, `install-hooks`, `uninstall-hooks` |
+
+## Verification, schedules and snapshots
+
+`dcp verify --aggregate nightly --commit <SHA> --no-reuse` requests a fresh run and generates a new operation ID. To retry the same submission after a lost response, supply the same explicit `--operation-id` and arguments. With reuse enabled, workers can wait for an identical in-flight plan for the same project and commit and reuse passing evidence.
+
+`dcp schedule upsert --id nightly --kind verify --window-start 23 --window-end 5 --tz-offset 0` schedules verification on the project's default branch (note: `--tz-offset` defaults to `8.0` if omitted; pass `--tz-offset 0` for UTC). Use `--branch` to select another branch. Supported kinds are `verify`, `patrol`, `observe_pr`, `flush_wakes` and `git_backup`. Omit both window boundaries for unrestricted hours. Supplying just one is a validation error.
+
+`dcp serve --host ::1` binds IPv6 loopback. A bracketed literal is also accepted, for example `dcp serve --host '[::1]'`. Open the UI using brackets around the address in the URL.
+
+Backup snapshots contain the selected SQLite database and its reachable CAS objects. Restore installs them together into an offline directory as `state.sqlite3` and `state.cas/`. [Backup and restore](../operations/backup-and-restore.md)
+
+## Messages and relay operation
+
+```sh
+dcp msg send --to-task T-2 --from-task T-1 --harness codex --from-model writer --to-model reviewer --to-host build-host --claim-token <TOKEN> --strict-sender --kind review_request --body "Review the acceptance evidence"
+dcp msg wait --reply-to <MESSAGE_ID> --kind reply --timeout 60
+dcp msg reconcile --id <MESSAGE_ID> --outcome failed --detail "Recipient checked the session"
+dcp coord relay --host-id build-host --max-iterations 2
+dcp coord install-service --backend systemd --host-id build-host --dry-run
+dcp coord consume --harness http_llm --model reviewer --kinds review_request --max-hops 3 --once
+```
+
+The send flags `--to-model` and `--to-host` set the API fields `target_model` and `target_host_id`. Strict sender verification requires an active claim token for the sender task or the matching harness and owner session. Wait filters replies by the original message ID and optionally by kind. After checking an uncertain wake, reconcile with `delivered`, `failed` or, for a still-eligible pending message, `retry`.
+
+A bounded relay exits with code 6 when its result is uncertain. A user service can supervise it through `launchd`, `systemd` or `antigravity-sidecar`. The opt-in consumer starts a stateless read-only harness invocation for each matching request. A stable reply ID derived from the original `message_id` prevents duplicate replies, and the hop limit bounds reply chains. [Worker coordination](../guides/coordination.md)

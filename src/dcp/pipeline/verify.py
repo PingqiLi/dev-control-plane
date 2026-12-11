@@ -1,0 +1,1038 @@
+"""Unified verification orchestrator with Git tree-SHA lane caching & complete CAS pinning.
+
+Fixes all v2 adversarial findings:
+- Stores full skeleton in `verification_runs` at start AND reads core columns directly in
+  `_row_to_result()`, eliminating `KeyError: 'run_id'` HTTP 500 on running/crashed runs.
+- Registers ALL CAS digests (evidence + every step stdout/stderr) in `cas_pins` so GC can
+  never dangle step logs.
+- Supports lane-level incremental reuse via `lane_cache` keyed by
+  `(project_id, lane_name, git_tree_sha(input_paths), env_key, cmd_digest)`.
+- Supports `cancel_event` propagation to executors.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import ExitStack, contextmanager
+from .verify_dispatch import dispatch_run_spec
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from ..core.cache import ImmutableCache
+from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
+from ..core.db import LANE_CACHE_TTL_SECONDS, StateDB
+from ..core.errors import ConflictError, ValidationError
+from ..core.projects import ProjectSpec
+from .verification_summary import pack_summary, unpack_summary
+from ..core.schema import canonical_text, loads_strict_json, sha256_json
+from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
+from ..plugins.protocol import ProjectPlugin
+
+
+# Existing rows predate modes and remain eligible. Filter before ORDER BY/LIMIT
+# so repeated prechecks cannot displace the last authoritative CI observation.
+_CI_ROWS = "coalesce(json_extract(summary_json, '$.mode'), '') != 'precheck'"
+
+
+def _precheck_commands(commands: tuple[CheckCommand, ...]) -> tuple[CheckCommand, ...]:
+    def heavy(cmd: CheckCommand) -> bool:
+        invocation = " ".join((cmd.name, *cmd.argv)).lower()
+        if cmd.effective_services() or re.search(r"(?<![a-z])(integration|e2e|full|benchmark)(?![a-z])", invocation):
+            return True
+        # Bare pytest and broad directory targets run a suite. A file, node id
+        # or explicit test selector lets the provider bound the work.
+        for index, arg in enumerate(cmd.argv):
+            if Path(arg).name in ("pytest", "py.test"):
+                return not any(
+                    target.endswith(".py") or "::" in target or target.startswith("-k") or target == "-m"
+                    for target in cmd.argv[index + 1:]
+                )
+        return False
+
+    light = tuple(cmd for cmd in commands if not heavy(cmd))
+    stage_zero = tuple(cmd for cmd in light if cmd.stage == 0)
+    if stage_zero or not commands:
+        return stage_zero
+    return (min(light or commands, key=lambda cmd: (cmd.timeout_seconds, cmd.stage)),)
+
+
+@dataclass(frozen=True)
+class PreparedExternalResult:
+    result: VerificationResult
+    outcome: str
+    owner_id: str
+    timestamp: float
+    summary_json: str
+    publication_digests: tuple[str, ...] = ()
+
+
+class _InflightRun:
+    """In-process singleflight latch deduplicating concurrent identical verification requests."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: VerificationResult | None = None
+
+
+class VerificationService:
+    def __init__(
+        self,
+        db: StateDB,
+        workspaces: WorkspaceManager,
+        *,
+        cache: ImmutableCache | None = None,
+        local_executor: LocalSandboxExecutor | None = None,
+        docker_executor: DockerHostExecutor | None = None,
+        github_executor: GitHubActionsExecutor | None = None,
+        capacity_gate=None,
+        stale_running_seconds: float = 3600.0,
+    ) -> None:
+        self.capacity_gate = capacity_gate
+        self.db = db
+        self.workspaces = workspaces
+        self.cache = cache or ImmutableCache(db.cas)
+        self.local_executor = local_executor or LocalSandboxExecutor(workspaces, db.cas)
+        self.docker_executor = docker_executor or DockerHostExecutor(workspaces, db.cas)
+        self.github_executor = github_executor or GitHubActionsExecutor(db.cas, self.cache)
+        self._stale_running_seconds = max(0.0, float(stale_running_seconds))
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[tuple[str, str, str], _InflightRun] = {}
+
+    @staticmethod
+    def _repository_identity(spec: ProjectSpec) -> str:
+        return f"{spec.provider}:{spec.host}:{spec.repository_id}:{spec.repository_slug}"
+
+    def resolve_run_spec(self, spec: ProjectSpec, run_spec: RunSpec) -> RunSpec:
+        """Resolve full execution plan (repo identity, required workflows, effective image/cache) BEFORE hashing."""
+        vcfg = spec.config.get("verify", {}) if isinstance(spec.config, dict) else {}
+        repo_identity = run_spec.repository_identity or self._repository_identity(spec)
+        if run_spec.executor == "github_actions":
+            raw_wfs = run_spec.required_workflows or tuple(vcfg.get("required_workflows", ()))
+            required_workflows = tuple(str(w).strip() for w in raw_wfs if str(w).strip())
+        else:
+            required_workflows = tuple(str(w).strip() for w in run_spec.required_workflows if str(w).strip())
+
+        docker_image = run_spec.docker_image
+        if docker_image is None and run_spec.executor == "docker_host":
+            cfg_img = vcfg.get("docker_image")
+            docker_image = str(cfg_img) if cfg_img else getattr(self.docker_executor, "default_image", None)
+
+        shared_cache_key = run_spec.shared_cache_key
+        if shared_cache_key is None:
+            cfg_cache = vcfg.get("shared_cache_key", vcfg.get("env_template"))
+            shared_cache_key = str(cfg_cache) if cfg_cache is not None else None
+
+        return replace(
+            run_spec,
+            repository_identity=repo_identity,
+            required_workflows=required_workflows,
+            docker_image=docker_image,
+            shared_cache_key=shared_cache_key,
+        )
+
+    def build_run_spec(
+        self,
+        spec: ProjectSpec,
+        plugin: ProjectPlugin,
+        *,
+        aggregate_key: str,
+        commit_sha: str,
+        changed_files: tuple[str, ...] = (),
+        source_repo_path: str | None = None,
+        mode: str = "targeted",
+    ) -> RunSpec:
+        """Build and fully resolve the canonical `RunSpec` for a project (shared by worker & Pull Runner)."""
+        raw_spec = plugin.verify.build_run_spec(
+            spec,
+            aggregate_key=aggregate_key,
+            commit_sha=commit_sha,
+            changed_files=changed_files,
+            source_repo_path=source_repo_path,
+            mode="targeted" if mode == "precheck" else mode,
+        )
+        if mode == "precheck":
+            commands = _precheck_commands(raw_spec.commands)
+            raw_spec = replace(
+                raw_spec, commands=commands,
+                reasons=("mode:precheck", *(f"selected:{cmd.name}" for cmd in commands)),
+            )
+        return self.resolve_run_spec(spec, raw_spec)
+
+    def run_for_project(
+        self,
+        spec: ProjectSpec,
+        plugin: ProjectPlugin,
+        *,
+        aggregate_key: str,
+        commit_sha: str,
+        changed_files: tuple[str, ...] = (),
+        source_repo_path: str | None = None,
+        mode: str = "targeted",
+        allow_reuse: bool = True,
+        shared_venv_dir: Path | None = None,
+        cancel_event: threading.Event | None = None,
+        now: float | None = None,
+    ) -> VerificationResult:
+        run_spec = self.build_run_spec(
+            spec,
+            plugin,
+            aggregate_key=aggregate_key,
+            commit_sha=commit_sha,
+            changed_files=changed_files,
+            source_repo_path=source_repo_path,
+            mode=mode,
+        )
+        return self.execute_spec(
+            spec,
+            run_spec,
+            allow_reuse=allow_reuse,
+            shared_venv_dir=shared_venv_dir,
+            cancel_event=cancel_event,
+            mode=mode,
+            now=now,
+        )
+
+    @classmethod
+    def _lane_env_key(cls, spec: ProjectSpec, run_spec: RunSpec, cmd: CheckCommand) -> str:
+        """Versioned per-lane environment key combining repo identity, executor, effective image & cache key."""
+        effective_image = cmd.docker_image or run_spec.docker_image
+        return "v2:" + sha256_json(
+            {
+                "lane_env_version": 2,
+                "repository_identity": run_spec.repository_identity or cls._repository_identity(spec),
+                "executor": run_spec.executor,
+                "docker_image": effective_image,
+                "shared_cache_key": run_spec.shared_cache_key,
+            }
+        )
+
+    def _lane_tree_shas(self, spec: ProjectSpec, run_spec: RunSpec) -> dict[str, str]:
+        tree_shas: dict[str, str] = {}
+        if not run_spec.source_repo_path or run_spec.executor == "github_actions":
+            return tree_shas
+        repo = Path(run_spec.source_repo_path)
+        for cmd in run_spec.commands:
+            if not cmd.input_paths:
+                continue
+            try:
+                tsha = self.workspaces.subtree_hash(
+                    spec.project_id, repo, run_spec.commit_sha, cmd.input_paths
+                )
+            except Exception:
+                continue
+            tree_shas[cmd.name] = tsha
+        return tree_shas
+
+    def _lookup_lane_cache(self, conn, spec, run_spec, tree_shas, run_id, now):
+        hits = {}
+        for cmd in run_spec.commands:
+            tsha = tree_shas.get(cmd.name)
+            if not tsha:
+                continue
+            env_key = self._lane_env_key(spec, run_spec, cmd)
+            row = conn.execute(
+                "SELECT result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
+                "AND tree_sha = ? AND env_key = ? AND cmd_digest = ? AND created_at >= ?",
+                (spec.project_id, cmd.name, tsha, env_key, cmd.cmd_digest, now - LANE_CACHE_TTL_SECONDS),
+            ).fetchone()
+            if row is not None:
+                raw = loads_strict_json(row["result_json"])
+                logs = [raw.get("stdout_cas_sha256"), raw.get("stderr_cas_sha256")]
+                if any(digest and not self.db.cas.exists(digest) for digest in logs):
+                    continue
+                hits[cmd.name] = StepResult(
+                    name=cmd.name,
+                    argv=tuple(raw["argv"]),
+                    exit_code=0,
+                    duration_seconds=0.0,
+                    cached=True,
+                    tree_sha=tsha,
+                    stdout_cas_sha256=raw.get("stdout_cas_sha256"),
+                    stderr_cas_sha256=raw.get("stderr_cas_sha256"),
+                    tail_excerpt=f"[cached lane hit tree={tsha[:12]}]",
+                )
+                self.db.pin_cas(conn, "verification_attempt", f"{spec.project_id}:{run_id}", logs, now=now)
+        return hits
+
+    def _record_lane_cache(
+        self,
+        spec: ProjectSpec,
+        run_spec: RunSpec,
+        result: VerificationResult,
+        tree_shas: dict[str, str],
+        *,
+        now: float,
+    ) -> None:
+        if not tree_shas:
+            return
+        cmd_by_name = {c.name: c for c in run_spec.commands}
+        with self.db.write() as conn:
+            for step in result.steps:
+                if not step.passed or step.cached:
+                    continue
+                tsha = tree_shas.get(step.name)
+                cmd = cmd_by_name.get(step.name)
+                if not tsha or cmd is None:
+                    continue
+                env_key = self._lane_env_key(spec, run_spec, cmd)
+                conn.execute(
+                    "INSERT OR REPLACE INTO lane_cache("
+                    "project_id, lane_name, tree_sha, env_key, cmd_digest, run_id, "
+                    "commit_sha, result_json, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        spec.project_id,
+                        step.name,
+                        tsha,
+                        env_key,
+                        cmd.cmd_digest,
+                        result.run_id,
+                        result.commit_sha,
+                        canonical_text(step.to_dict()),
+                        now,
+                    ),
+                )
+
+    def _pin_attempt(self, pid: str, rid: str, digests: list[str]) -> None:
+        with self.db.write() as conn:
+            # A timed-out drain can outlive its executor. Never recreate a settled owner.
+            if not conn.execute(
+                "SELECT 1 FROM verification_runs WHERE project_id=? AND run_id=? AND status='running'",
+                (pid, rid),
+            ).fetchone():
+                raise ConflictError(f"verification attempt {rid} is no longer running")
+            self.db.pin_cas(conn, "verification_attempt", f"{pid}:{rid}", digests)
+
+    @staticmethod
+    def _release_attempt(conn, pid: str, rid: str) -> None:
+        conn.execute("DELETE FROM cas_pins WHERE owner_type='verification_attempt' AND owner_id=?",
+                     (f"{pid}:{rid}",))
+
+    def _dispatch_executor(
+        self,
+        spec: ProjectSpec,
+        run_id: str,
+        run_spec: RunSpec,
+        *,
+        shared_venv_dir: Path | None,
+        cancel_event: threading.Event | None,
+        cached_steps: dict[str, StepResult],
+    ) -> VerificationResult:
+        return dispatch_run_spec(
+            run_id, run_spec, repo_slug=spec.repository_slug,
+            executors={"local_sandbox": self.local_executor, "docker_host": self.docker_executor,
+                       "github_actions": self.github_executor},
+            cached_steps=cached_steps, shared_venv_dir=shared_venv_dir, cancel_event=cancel_event,
+            capacity_gate=self.capacity_gate, pin_digests=lambda refs: self._pin_attempt(spec.project_id, run_id, refs),
+        )
+
+    def _reserve_run(self, spec, plan, summary, tree_shas, lookup, now):
+        """Check again in the INSERT transaction after computing lane hashes outside the writer."""
+        rid = summary["run_id"]
+        with self.db.publication_scope(rid) as writer:
+            initial_json, parts = pack_summary(summary, writer)
+            with self.db.write() as conn:
+                if parts:
+                    self.db.transfer_publication(conn, rid, parts)
+                if lookup and (existing := lookup()) is not None:
+                    return existing, {}
+                ts = time.time() if now is None else now
+                conn.execute(
+                    "INSERT INTO verification_runs(project_id,run_id,aggregate_key,commit_sha,executor,status,"
+                    "summary_json,evidence_cas_sha256,owner_id,boot_epoch,created_at,updated_at)"
+                    " VALUES (?,?,?,?,?,'running',?,NULL,?,?,?,?)",
+                    (spec.project_id, rid, plan.aggregate_key, plan.commit_sha, plan.executor, initial_json,
+                     summary["owner_id"], summary["boot_epoch"], ts, ts),
+                )
+                return None, self._lookup_lane_cache(conn, spec, plan, tree_shas, rid, ts)
+
+    def execute_spec(
+        self,
+        spec: ProjectSpec,
+        run_spec: RunSpec,
+        *,
+        allow_reuse: bool = True,
+        shared_venv_dir: Path | None = None,
+        cancel_event: threading.Event | None = None,
+        mode: str | None = None,
+        now: float | None = None,
+    ) -> VerificationResult:
+        resolved_spec = self.resolve_run_spec(spec, run_spec)
+        if "mode:precheck" in resolved_spec.reasons:
+            mode = "precheck"
+        if mode == "precheck":
+            # A single-command fallback can have exactly the same plan_digest as CI.
+            # Isolate both inflight work and lane cache writes in this case as well.
+            allow_reuse = False
+        plan_digest = resolved_spec.plan_digest
+        # Compat for direct `execute_spec` callers that recorded an in-flight `running` row
+        # with an unresolved `repository_identity=None` digest (never used for `find_passing`!).
+        compat_running_digest: str | None = None
+        if (
+            run_spec.repository_identity is None
+            and replace(resolved_spec, repository_identity=None).plan_digest == run_spec.plan_digest
+        ):
+            compat_running_digest = run_spec.plan_digest
+        inflight_key = (spec.project_id, resolved_spec.commit_sha, plan_digest)
+        inflight_owner: _InflightRun | None = None
+
+        if allow_reuse:
+            while True:
+                wait_on: _InflightRun | None = None
+                with self._inflight_lock:
+                    existing_inflight = self._inflight.get(inflight_key)
+                    if existing_inflight is not None:
+                        wait_on = existing_inflight
+                    else:
+                        inflight_owner = _InflightRun()
+                        self._inflight[inflight_key] = inflight_owner
+                        break
+
+                # Wait for in-process concurrent run of the identical plan instead of duplicating sandboxes
+                while not wait_on.done.wait(timeout=0.05):
+                    if cancel_event is not None and cancel_event.is_set():
+                        running = self.find_running(
+                            spec.project_id,
+                            commit_sha=resolved_spec.commit_sha,
+                            plan_digest=plan_digest,
+                            max_age_seconds=self._stale_running_seconds,
+                            now=now,
+                        )
+                        if running is not None:
+                            return running
+                        return VerificationResult(
+                            run_id=f"vr-{uuid.uuid4().hex[:16]}",
+                            project_id=spec.project_id,
+                            aggregate_key=resolved_spec.aggregate_key,
+                            commit_sha=resolved_spec.commit_sha,
+                            executor=resolved_spec.executor,
+                            status="failed",
+                            steps=(),
+                            duration_seconds=0.0,
+                            error="cancelled_while_waiting_for_inflight_verification",
+                        )
+                if wait_on.result is not None:
+                    return wait_on.result
+
+        committed_result: VerificationResult | None = None
+        try:
+            run_id = f"vr-{uuid.uuid4().hex[:16]}"
+            owner_id = self.workspaces.owner_id
+            boot_epoch = getattr(self.docker_executor, "boot_epoch", None)
+            initial_summary = {
+                "run_id": run_id,
+                "project_id": spec.project_id,
+                "aggregate_key": resolved_spec.aggregate_key,
+                "commit_sha": resolved_spec.commit_sha,
+                "executor": resolved_spec.executor,
+                "status": "running",
+                "steps": [],
+                "plan_digest": plan_digest,
+                "fail_fast": resolved_spec.fail_fast,
+                "mode": mode,
+                "reasons": list(resolved_spec.reasons),
+                "owner_id": owner_id,
+                "boot_epoch": boot_epoch,
+            }
+            def lookup():
+                fields = {"commit_sha": resolved_spec.commit_sha, "plan_digest": plan_digest}
+                existing = self.find_passing(spec.project_id, **fields) or self.find_running(spec.project_id, now=now, **fields)
+                if existing is None and compat_running_digest is not None:
+                    existing = self.find_running(spec.project_id, commit_sha=resolved_spec.commit_sha,
+                                                 plan_digest=compat_running_digest, now=now)
+                return existing
+
+            tree_shas = None
+            while True:
+                existing = lookup() if allow_reuse else None
+                if existing is None:
+                    if tree_shas is None:
+                        tree_shas = self._lane_tree_shas(spec, resolved_spec) if allow_reuse else {}
+                    existing, cached_steps = self._reserve_run(
+                        spec, resolved_spec, initial_summary, tree_shas, lookup if allow_reuse else None, now,
+                    )
+                    if existing is None:
+                        break
+                if existing.status != "running":
+                    committed_result = existing
+                    return existing
+                # Direct observers can inspect the active run. Workers poll until it settles,
+                # becomes stale, or their operation heartbeat signals cancellation.
+                if cancel_event is None or cancel_event.wait(0.25):
+                    return existing
+
+            result = self._dispatch_executor(
+                spec,
+                run_id,
+                resolved_spec,
+                shared_venv_dir=shared_venv_dir,
+                cancel_event=cancel_event,
+                cached_steps=cached_steps,
+            )
+
+            done_ts = time.time() if now is None else now + result.duration_seconds
+            executed_names = {s.name for s in result.steps}
+            skipped_lanes = [c.name for c in resolved_spec.commands if c.name not in executed_names]
+            summary = {
+                **result.to_dict(),
+                "plan_digest": plan_digest,
+                "fail_fast": resolved_spec.fail_fast,
+                "mode": mode,
+                "skipped_lanes": skipped_lanes,
+                "reasons": list(resolved_spec.reasons),
+                "owner_id": owner_id,
+                "boot_epoch": boot_epoch,
+            }
+            writer = self.db.cas.with_publication_pin(lambda d: self._pin_attempt(spec.project_id, run_id, [d]))
+            final_json, _ = pack_summary(summary, writer)
+            with self.db.write() as conn:
+                settled = conn.execute(
+                    "UPDATE verification_runs SET status = ?, summary_json = ?, "
+                    "evidence_cas_sha256 = ?, updated_at = ? "
+                    "WHERE project_id = ? AND run_id = ? AND status = 'running'",
+                    (
+                        result.status,
+                        final_json,
+                        result.evidence_cas_sha256,
+                        done_ts,
+                        spec.project_id,
+                        run_id,
+                    ),
+                )
+                if not settled.rowcount:
+                    raise ConflictError(f"verification attempt {run_id} is no longer running")
+                # Pin evidence AND all step stdout/stderr logs in `cas_pins` so GC never dangles them!
+                self.db.pin_cas(
+                    conn,
+                    "verification_run",
+                    f"{spec.project_id}:{run_id}",
+                    result.all_cas_digests(),
+                    now=done_ts,
+                )
+                self._release_attempt(conn, spec.project_id, run_id)
+
+            committed_result = result
+            self._record_lane_cache(spec, resolved_spec, result, tree_shas, now=done_ts)
+            return result
+        finally:
+            if inflight_owner is not None:
+                inflight_owner.result = committed_result
+                inflight_owner.done.set()
+                with self._inflight_lock:
+                    if self._inflight.get(inflight_key) is inflight_owner:
+                        del self._inflight[inflight_key]
+
+    def _existing_central_cas_digest(self, raw: Any) -> str | None:
+        if not isinstance(raw, str) or len(raw) != 64:
+            return None
+        try:
+            return raw if self.db.cas.exists(raw) else None
+        except Exception:
+            return None
+
+    def normalize_external_outcome(
+        self,
+        run_spec: RunSpec,
+        *,
+        outcome: str,
+        reported_result: Any = None,
+        error: str | None = None,
+    ) -> tuple[str, str, tuple[StepResult, ...], str | None]:
+        """Validate & normalize a Pull Runner report against the authoritative `RunSpec` (pure, no DB writes)."""
+        raw_res = reported_result if isinstance(reported_result, dict) else {}
+
+        for field, expected in (("commit_sha", run_spec.commit_sha), ("plan_digest", run_spec.plan_digest)):
+            if raw_res.get(field) != expected:
+                raise ConflictError(f"runner report {field} does not match the claimed RunSpec")
+
+        sanitized_steps_list: list[StepResult] = []
+        raw_steps = raw_res.get("steps")
+        if isinstance(raw_steps, list):
+            for item in raw_steps:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    parsed = StepResult.from_dict(item)
+                except Exception:
+                    continue
+                sanitized_steps_list.append(
+                    replace(
+                        parsed,
+                        tail_excerpt=parsed.tail_excerpt[-1200:],
+                        stdout_cas_sha256=self._existing_central_cas_digest(parsed.stdout_cas_sha256),
+                        stderr_cas_sha256=self._existing_central_cas_digest(parsed.stderr_cas_sha256),
+                    )
+                )
+        sanitized_steps = tuple(sanitized_steps_list)
+
+        reported_status = str(raw_res.get("status") or "").strip()
+        reported_err = raw_res.get("error")
+        eff_err = error or (str(reported_err) if reported_err is not None and str(reported_err).strip() else None)
+
+        if outcome == "cancelled":
+            return "cancelled", "failed", sanitized_steps, eff_err or "cancelled_by_request"
+
+        if outcome == "uncertain" or reported_status == "uncertain":
+            return "uncertain", "uncertain", sanitized_steps, eff_err or "verification_uncertain"
+
+        if outcome == "succeeded":
+            expected_names = [c.name for c in run_spec.commands]
+            steps_by_name = {s.name: s for s in sanitized_steps}
+            all_expected_passed = (
+                (not expected_names or all(name in steps_by_name and steps_by_name[name].passed for name in expected_names))
+                and all(s.passed for s in sanitized_steps)
+            )
+            if reported_status == "passed" and all_expected_passed:
+                return "succeeded", "passed", sanitized_steps, None
+            fail_reason = eff_err or (
+                f"runner_reported_inconsistent_status:{reported_status or 'missing'}"
+                if reported_status != "passed"
+                else "runner_missing_or_failed_expected_steps"
+            )
+            return "failed", "failed", sanitized_steps, fail_reason
+
+        return "failed", "failed", sanitized_steps, eff_err or "verification_failed"
+
+    def prepare_external_result(
+        self,
+        run_spec: RunSpec,
+        *,
+        outcome: str,
+        reported_result: Any = None,
+        error: str | None = None,
+        runner_id: str | None = None,
+        operation_id: str | None = None,
+        mode: str | None = None,
+        now: float | None = None,
+    ) -> PreparedExternalResult:
+        """Validate a frozen plan and stage its evidence before the settlement transaction."""
+        effective_outcome, status, sanitized_steps, eff_err = self.normalize_external_outcome(
+            run_spec,
+            outcome=outcome,
+            reported_result=reported_result,
+            error=error,
+        )
+        if "mode:precheck" in run_spec.reasons:
+            mode = "precheck"
+        raw_res = reported_result if isinstance(reported_result, dict) else {}
+        ts = time.time() if now is None else float(now)
+        plan_digest = run_spec.plan_digest
+        run_id = f"vr-{uuid.uuid4().hex[:16]}"
+        remote_run_id = str(raw_res.get("run_id") or "").strip() or None
+        raw_ev = raw_res.get("evidence_cas_sha256")
+        remote_evidence_sha = raw_ev.strip() if isinstance(raw_ev, str) and raw_ev.strip() else None
+
+        with self.db.publication_scope(run_id) as writer:
+            central_existing_ev = self._existing_central_cas_digest(remote_evidence_sha)
+            if central_existing_ev is not None:
+                evidence_sha = central_existing_ev
+                workspace_bytes_written = int(raw_res.get("workspace_bytes_written", 0))
+            else:
+                ev_ref = writer.put_json(
+                    {
+                        "run_id": run_id,
+                        "remote_run_id": remote_run_id,
+                        "operation_id": operation_id,
+                        "runner_id": runner_id,
+                        "source": "pull_runner",
+                        "project_id": run_spec.project_id,
+                        "aggregate_key": run_spec.aggregate_key,
+                        "commit_sha": run_spec.commit_sha,
+                        "executor": run_spec.executor,
+                        "plan_digest": plan_digest,
+                        "plan": run_spec.to_dict(),
+                        "status": status,
+                        "steps": [s.to_dict() for s in sanitized_steps],
+                        "error": eff_err,
+                        "remote_evidence_cas_sha256": remote_evidence_sha,
+                    }
+                )
+                evidence_sha = ev_ref.sha256
+                workspace_bytes_written = max(int(raw_res.get("workspace_bytes_written", 0)), ev_ref.stored_bytes)
+
+            result = VerificationResult(
+                run_id=run_id,
+                project_id=run_spec.project_id,
+                aggregate_key=run_spec.aggregate_key,
+                commit_sha=run_spec.commit_sha,
+                executor=run_spec.executor,
+                status=status,
+                steps=sanitized_steps,
+                duration_seconds=float(raw_res.get("duration_seconds", 0.0)),
+                workspace_prep_seconds=float(raw_res.get("workspace_prep_seconds", 0.0)),
+                workspace_bytes_written=workspace_bytes_written,
+                evidence_cas_sha256=evidence_sha,
+                error=eff_err,
+            )
+            executed_names = {s.name for s in sanitized_steps}
+            skipped_lanes = [c.name for c in run_spec.commands if c.name not in executed_names]
+            owner_id = str(runner_id).strip() if runner_id and str(runner_id).strip() else "pull-runner"
+            summary: dict[str, Any] = {
+                **result.to_dict(),
+                "plan_digest": plan_digest,
+                "fail_fast": run_spec.fail_fast,
+                "mode": mode,
+                "skipped_lanes": skipped_lanes,
+                "reasons": list(run_spec.reasons),
+                "owner_id": owner_id,
+                "source": "pull_runner",
+                "operation_id": operation_id,
+                "remote_run_id": remote_run_id,
+            }
+            if remote_evidence_sha and remote_evidence_sha != evidence_sha:
+                summary["remote_evidence_cas_sha256"] = remote_evidence_sha
+
+            summary_json, parts = pack_summary(summary, writer)
+            staged = parts if central_existing_ev else (*parts, evidence_sha)
+            return PreparedExternalResult(result, effective_outcome, owner_id, ts, summary_json, staged)
+
+    @contextmanager
+    def staged_external_result(self, run_spec, **kwargs):
+        """Keep the prepared result covered until the caller commits its settlement."""
+        prepared = self.prepare_external_result(run_spec, **kwargs)
+        with self.db.publication_scope(prepared.result.run_id):
+            yield prepared
+
+    def insert_external_result(self, conn: sqlite3.Connection, prepared: PreparedExternalResult) -> None:
+        """Publish prewritten central CAS evidence in the caller's settlement transaction."""
+        result = prepared.result
+        if prepared.publication_digests:
+            self.db.transfer_publication(conn, result.run_id, prepared.publication_digests)
+        conn.execute(
+            "INSERT INTO verification_runs("
+            "project_id, run_id, aggregate_key, commit_sha, executor, status, "
+            "summary_json, evidence_cas_sha256, owner_id, boot_epoch, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+            (result.project_id, result.run_id, result.aggregate_key, result.commit_sha,
+             result.executor, result.status, prepared.summary_json, result.evidence_cas_sha256,
+             prepared.owner_id, prepared.timestamp, prepared.timestamp),
+        )
+        self.db.pin_cas(
+            conn, "verification_run", f"{result.project_id}:{result.run_id}",
+            result.all_cas_digests(), now=prepared.timestamp,
+        )
+
+    def record_external_result(
+        self,
+        spec: ProjectSpec,
+        run_spec: RunSpec,
+        *,
+        outcome: str,
+        reported_result: Any = None,
+        error: str | None = None,
+        runner_id: str | None = None,
+        operation_id: str | None = None,
+        mode: str | None = None,
+        now: float | None = None,
+    ) -> VerificationResult:
+        if spec.project_id != run_spec.project_id:
+            raise ValidationError("external RunSpec project mismatch")
+        # Older in-process prechecks supplied only the commit. Their mode
+        # excludes them from every authoritative CI lookup.
+        if "mode:precheck" in run_spec.reasons and isinstance(reported_result, dict):
+            reported_result = {"plan_digest": run_spec.plan_digest, **reported_result}
+        with self.staged_external_result(
+            run_spec, outcome=outcome, reported_result=reported_result, error=error,
+            runner_id=runner_id, operation_id=operation_id, mode=mode, now=now,
+        ) as prepared:
+            with self.db.write() as conn:
+                self.insert_external_result(conn, prepared)
+        return prepared.result
+
+    def find_passing(
+        self,
+        project_id: str,
+        *,
+        commit_sha: str,
+        plan_digest: str | None = None,
+    ) -> VerificationResult | None:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM verification_runs "
+                "WHERE project_id = ? AND commit_sha = ? AND status = 'passed' "
+                "AND (? IS NULL OR json_extract(summary_json, '$.plan_digest') = ?) "
+                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
+                (project_id, commit_sha, plan_digest, plan_digest),
+            ).fetchone()
+        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas)) if row else None
+
+    def find_running(
+        self,
+        project_id: str,
+        *,
+        commit_sha: str,
+        plan_digest: str | None = None,
+        aggregate_key: str | None = None,
+        max_age_seconds: float | None = None,
+        now: float | None = None,
+    ) -> VerificationResult | None:
+        """Return an active in-flight `running` verification matching `(project_id, commit_sha, plan_digest)`."""
+        ts = time.time() if now is None else now
+        age_limit = self._stale_running_seconds if max_age_seconds is None else float(max_age_seconds)
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM verification_runs WHERE project_id=? AND commit_sha=? AND status='running' "
+                "AND (? IS NULL OR aggregate_key=?) AND (? <= 0 OR updated_at>=?) "
+                "AND (? IS NULL OR json_extract(summary_json, '$.plan_digest')=?) "
+                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
+                (project_id, commit_sha, aggregate_key, aggregate_key, age_limit, ts - age_limit, plan_digest, plan_digest),
+            ).fetchone()
+        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas)) if row else None
+
+    def _classify_running_runs(
+        self,
+        *,
+        owner_id: str | None = None,
+        current_boot_epoch: str | None = None,
+        managed_containers: list[dict[str, str]] | None = None,
+        now: float | None = None,
+    ) -> tuple[set[str], list[tuple[str, str, dict[str, Any], str]]]:
+        """Classify `status='running'` rows into truly live run IDs vs dead/orphaned runs.
+
+        Cross-checks:
+        - Run `owner_id` & `boot_epoch` against the current process (`self.workspaces.owner_id`
+          and `self.docker_executor.boot_epoch`).
+        - Live managed Docker containers owned by this `owner_id` (distinguishing current boot
+          from prior crashed boots).
+        - Active unexpired worker leases in `operations` (protecting live external/multi-worker runs).
+        """
+        eff_owner = owner_id if owner_id is not None else self.workspaces.owner_id
+        eff_boot = (
+            current_boot_epoch
+            if current_boot_epoch is not None
+            else getattr(self.docker_executor, "boot_epoch", None)
+        )
+        ts = time.time() if now is None else float(now)
+
+        current_boot_container_runs: set[str] = set()
+        prior_boot_container_runs: set[str] = set()
+        for entry in managed_containers or ():
+            rid = str(entry.get("run_id") or "").strip()
+            epoch = str(entry.get("boot_epoch") or "").strip()
+            if not rid:
+                continue
+            if eff_boot and epoch == eff_boot:
+                current_boot_container_runs.add(rid)
+            else:
+                prior_boot_container_runs.add(rid)
+
+        with self.db.read() as conn:
+            running_rows = conn.execute(
+                "SELECT * FROM verification_runs WHERE status = 'running'"
+            ).fetchall()
+            if not running_rows:
+                return set(), []
+            op_rows = conn.execute(
+                "SELECT project_id, aggregate_key, worker_id, lease_until "
+                "FROM operations WHERE state IN ('running', 'cancel_requested')"
+            ).fetchall()
+
+        active_op_keys: set[tuple[str, str]] = set()
+        expired_op_keys: set[tuple[str, str]] = set()
+        for op in op_rows:
+            key = (str(op["project_id"]), str(op["aggregate_key"]))
+            lease_until = op["lease_until"]
+            if lease_until is not None and float(lease_until) > ts:
+                active_op_keys.add(key)
+            else:
+                expired_op_keys.add(key)
+
+        active_run_ids: set[str] = set()
+        dead_runs: list[tuple[str, str, dict[str, Any], str]] = []
+        for row in running_rows:
+            pid = str(row["project_id"])
+            rid = str(row["run_id"])
+            agg = str(row["aggregate_key"])
+            executor = str(row["executor"])
+            updated_at = float(row["updated_at"] or 0.0)
+            try:
+                raw_summary = unpack_summary(row["summary_json"], self.db.cas)
+                summary: dict[str, Any] = dict(raw_summary) if isinstance(raw_summary, dict) else {}
+            except Exception:
+                summary = {}
+            row_cols = row.keys()
+            row_owner = (row["owner_id"] if "owner_id" in row_cols else None) or summary.get("owner_id")
+            row_boot = (row["boot_epoch"] if "boot_epoch" in row_cols else None) or summary.get("boot_epoch")
+            row_owner_str = str(row_owner).strip() if row_owner else None
+            row_boot_str = str(row_boot).strip() if row_boot else None
+            has_active_op = (pid, agg) in active_op_keys
+
+            # 1. Current live boot of this owner (or backed by a current-boot container)
+            if (row_owner_str == eff_owner and eff_boot and row_boot_str == eff_boot) or (
+                rid in current_boot_container_runs
+            ):
+                active_run_ids.add(rid)
+                continue
+
+            # 2. Crashed prior boot of THIS owner (or tied to a prior-boot container of this owner)
+            if (row_owner_str == eff_owner) or (rid in prior_boot_container_runs):
+                dead_runs.append((pid, rid, summary, "interrupted_by_restart"))
+                continue
+
+            # 3. Different owner (multi-worker / external host sharing SQLite)
+            if row_owner_str is not None:
+                if has_active_op:
+                    active_run_ids.add(rid)
+                    continue
+                if executor == "github_actions" and (
+                    self._stale_running_seconds <= 0 or (ts - updated_at) <= self._stale_running_seconds
+                ):
+                    active_run_ids.add(rid)
+                    continue
+                if (pid, agg) in expired_op_keys or (
+                    self._stale_running_seconds > 0 and (ts - updated_at) > self._stale_running_seconds
+                ):
+                    dead_runs.append((pid, rid, summary, "interrupted_stale_run"))
+                continue
+
+            # 4. Legacy unowned row (no owner_id recorded)
+            if has_active_op:
+                active_run_ids.add(rid)
+                continue
+            if executor == "github_actions" and (
+                self._stale_running_seconds <= 0 or (ts - updated_at) <= self._stale_running_seconds
+            ):
+                active_run_ids.add(rid)
+                continue
+            dead_runs.append((pid, rid, summary, "interrupted_by_restart"))
+
+        return active_run_ids, dead_runs
+
+    def active_running_run_ids(
+        self,
+        *,
+        owner_id: str | None = None,
+        current_boot_epoch: str | None = None,
+        managed_containers: list[dict[str, str]] | None = None,
+        now: float | None = None,
+    ) -> set[str]:
+        """Return only truly live `running` verification run IDs (excluding dead prior boots/orphans)."""
+        active_run_ids, _ = self._classify_running_runs(
+            owner_id=owner_id,
+            current_boot_epoch=current_boot_epoch,
+            managed_containers=managed_containers,
+            now=now,
+        )
+        return active_run_ids
+
+    def reconcile_running_runs(
+        self,
+        *,
+        owner_id: str | None = None,
+        current_boot_epoch: str | None = None,
+        managed_containers: list[dict[str, str]] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Mark dead/orphaned `running` verification runs as `failed` and return truly live run IDs."""
+        ts = time.time() if now is None else float(now)
+        active_run_ids, dead_runs = self._classify_running_runs(
+            owner_id=owner_id,
+            current_boot_epoch=current_boot_epoch,
+            managed_containers=managed_containers,
+            now=ts,
+        )
+        interrupted: list[str] = []
+        orphan_attempt = (
+            "owner_type = 'verification_attempt' AND owner_id NOT IN ("
+            "SELECT project_id || ':' || run_id FROM verification_runs WHERE status = 'running')"
+        )
+        with self.db.read() as conn:
+            has_orphans = conn.execute(f"SELECT 1 FROM cas_pins WHERE {orphan_attempt} LIMIT 1").fetchone()
+        if dead_runs or has_orphans:
+            with ExitStack() as publications:
+                reconciled = []
+                for pid, rid, summary, error_code in dead_runs:
+                    updated = {**summary, "status": "failed", "error": error_code, "finished_at": ts, "reconciled_at": ts}
+                    owner = uuid.uuid4().hex
+                    writer = publications.enter_context(self.db.publication_scope(owner))
+                    text, parts = pack_summary(updated, writer)
+                    reconciled.append((pid, rid, text, owner, parts))
+                with self.db.write() as conn:
+                    for pid, rid, summary_json, owner, parts in reconciled:
+                        if parts:
+                            self.db.transfer_publication(conn, owner, parts)
+                        res = conn.execute(
+                            "UPDATE verification_runs SET status = 'failed', summary_json = ?, updated_at = ? "
+                            "WHERE project_id = ? AND run_id = ? AND status = 'running'",
+                            (summary_json, ts, pid, rid),
+                        )
+                        if res.rowcount > 0:
+                            interrupted.append(rid)
+                    conn.execute(f"DELETE FROM cas_pins WHERE {orphan_attempt}")
+        return {
+            "active_run_ids": sorted(active_run_ids),
+            "interrupted_run_ids": sorted(interrupted),
+        }
+
+    def latest_for_head(
+        self, project_id: str, aggregate_key: str, commit_sha: str
+    ) -> VerificationResult | None:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM verification_runs "
+                "WHERE project_id = ? AND aggregate_key = ? AND commit_sha = ? "
+                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
+                (project_id, aggregate_key, commit_sha),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas))
+
+    def latest_for_commit(
+        self, project_id: str, commit_sha: str
+    ) -> VerificationResult | None:
+        """Return most recent verification run for `commit_sha` across any aggregate_key."""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM verification_runs "
+                "WHERE project_id = ? AND commit_sha = ? "
+                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
+                (project_id, commit_sha),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas))
+
+    @staticmethod
+    def _row_to_result(row: Any, summary: dict[str, Any]) -> VerificationResult:
+        steps = tuple(
+            StepResult(
+                name=s["name"],
+                argv=tuple(s["argv"]),
+                exit_code=int(s["exit_code"]),
+                duration_seconds=float(s["duration_seconds"]),
+                timed_out=bool(s.get("timed_out", False)),
+                cancelled=bool(s.get("cancelled", False)),
+                stop_reason=s.get("stop_reason"),
+                oom_killed=s.get("oom_killed"),
+                oom_target=s.get("oom_target"),
+                queue_wait_seconds=float(s.get("queue_wait_seconds", 0.0)),
+                timeout_seconds=float(s["timeout_seconds"]) if s.get("timeout_seconds") is not None else None,
+                truncated=bool(s.get("truncated", False)),
+                cached=bool(s.get("cached", False)),
+                tree_sha=s.get("tree_sha"),
+                stdout_cas_sha256=s.get("stdout_cas_sha256"),
+                stderr_cas_sha256=s.get("stderr_cas_sha256"),
+                tail_excerpt=str(s.get("tail_excerpt", "")),
+            )
+            for s in summary.get("steps", [])
+        )
+        return VerificationResult(
+            run_id=row["run_id"],
+            project_id=row["project_id"],
+            aggregate_key=row["aggregate_key"],
+            commit_sha=row["commit_sha"],
+            executor=row["executor"],
+            status=row["status"],
+            steps=steps,
+            duration_seconds=float(summary.get("duration_seconds", 0.0)),
+            workspace_prep_seconds=float(summary.get("workspace_prep_seconds", 0.0)),
+            workspace_bytes_written=int(summary.get("workspace_bytes_written", 0)),
+            evidence_cas_sha256=row["evidence_cas_sha256"],
+            error=summary.get("error"),
+        )

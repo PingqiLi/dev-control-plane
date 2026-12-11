@@ -1,0 +1,178 @@
+"""The harness catalog for a local installation and an optional project."""
+from copy import copy
+from importlib.metadata import entry_points
+
+from ..core.errors import ValidationError
+from ..core.harness_policy import BUILTINS, NAME, validate_harnesses
+from .builtins import compose
+from .declarative import declarations
+from .headless import HeadlessRunner, ReviewerHarness
+from .protocol import AgentHarness, Harness
+
+
+class HarnessRegistry:
+    def __init__(self, config=None, *, load_builtins=True):
+        self._names: dict[str, AgentHarness] = {}
+        self._aliases: dict[str, str] = {}
+        self.local_reviewers = {}
+        if load_builtins:
+            specs, self.local_reviewers = declarations(config)
+            for name in BUILTINS:
+                self.register(compose(name, specs.pop(name, {})))
+            for entry in entry_points(group="dcp.harnesses"):
+                factory = entry.load()
+                installed = factory() if callable(factory) else factory
+                self.register(installed, replace=False)
+                if installed.name in specs:
+                    metadata = specs.pop(installed.name)
+                    validate_harnesses({installed.name: metadata})
+                    self.register(_configure_installed(self.resolve(installed.name), metadata))
+            for name, spec in specs.items():
+                self.register(compose(name, spec), replace=False)
+
+    def register(self, harness, *, replace=True):
+        # Command frontends also register isolated read-only invocations.
+        if isinstance(harness, ReviewerHarness) and not hasattr(harness, "headless_run"):
+            base = compose(harness.name, {})
+            harness = Harness(base.name, base.identity, base.hooks, base.wake, HeadlessRunner(harness))
+        if not isinstance(harness, AgentHarness):
+            raise ValueError("a registered agent harness must implement all four capability slots")
+        name = harness.name
+        if not isinstance(name, str) or not NAME.fullmatch(name):
+            raise ValueError(f"invalid registered harness name: {name!r}")
+        aliases = set(getattr(harness, "aliases", ()))
+        if name in self._aliases or (name in self._names and not replace):
+            raise ValueError(f"harness already registered: {name}")
+        if name in aliases or any(not NAME.fullmatch(a) for a in aliases):
+            raise ValueError(f"invalid alias for {name}")
+        if any(a in self._names or self._aliases.get(a, name) != name for a in aliases):
+            raise ValueError(f"harness alias collision: {name}")
+        self._aliases = {a: n for a, n in self._aliases.items() if n != name}
+        self._aliases.update(dict.fromkeys(aliases, name))
+        self._names[name] = harness
+
+    def resolve(self, name: str) -> AgentHarness:
+        key = str(name).strip().casefold()
+        try:
+            return self._names[self._aliases.get(key, key)]
+        except KeyError:
+            raise ValueError(f"unsupported reviewer cli or harness: {name}") from None
+
+    def for_identity(self, name):
+        # Existing claim records also allow arbitrary manually named owners.
+        return self.resolve(name) if self.has(name) else compose(name, {"session_env": "DCP_THREAD_ID"})
+
+    def list_harnesses(self):
+        return sorted(self._names)
+
+    def hook_harnesses(self):
+        return [host for host in self._names.values() if getattr(host.hooks, "managed", True)]
+
+    def has(self, name):
+        key = str(name).strip().casefold()
+        return key in self._aliases or key in self._names
+
+    def family_for(self, name):
+        return getattr(self.resolve(name), "family", "") if self.has(name) else ""
+
+    def get_reviewer_harness(self, name):
+        return self.resolve(name).headless_run
+
+    def get(self, name):
+        """Return the invocation builder for frontends that decorate the command environment."""
+        cap = self.get_reviewer_harness(name)
+        if not getattr(cap, "reviewer", None):
+            raise ValueError(f"unsupported reviewer cli: {name}")
+        return cap.reviewer
+
+    def list_names(self):
+        return sorted(n for n, h in self._names.items() if getattr(h.headless_run, "reviewer", True) is not None)
+
+    def detect_identity(self, env, *, harness=None, session=None, label=None, claim=False, hook=None):
+        if hook is not None:
+            name = harness or infer_hook_host(hook)
+            host = self.resolve(name)
+            return host.name, host.identity.resolve_session_from_hook(hook), label or hook.get("session_label")
+
+        name = harness or env.get("DCP_HARNESS")
+        label = label or env.get("DCP_SESSION_LABEL")
+        if name:
+            host = self.for_identity(name)
+            ident = host.identity
+            detected = ident.resolve_session_from_env(env)
+            if session and detected and session != detected:
+                raise ValidationError(f"--{'owner' if claim else 'session'} conflicts with the current {host.name} session")
+            if claim and ident.require_session and not detected and self.has(name):
+                raise ValidationError(f"Cannot identify the current {host.name} session: {ident.session_env} is missing or invalid")
+            if claim and not (detected or session):
+                raise ValidationError(f"--owner is required for {name}")
+            return host.name, session or detected, label
+        matches = []
+        for host in self._names.values():
+            detected = host.identity.resolve_session_from_env(env)
+            if detected and (not session or detected == session):
+                matches.append((host.name, detected))
+        if len(matches) > 1:
+            raise ValidationError("Multiple harness identities present. Specify --harness.")
+        name, session = matches[0] if matches else (None, session)
+        return name, session, label
+
+
+def _configure_installed(host, metadata):
+    """Keep plugin implementations and overlay only operator/project metadata."""
+    settings = compose(host.name, metadata)
+    runner = host.headless_run
+    defaults = {k: metadata[k] for k in ("model", "json_schema", "timeout_sec") if k in metadata}
+    if defaults and isinstance(runner, HeadlessRunner):
+        runner = copy(runner)
+        for key, value in defaults.items():
+            setattr(runner, "schema" if key == "json_schema" else key, value)
+    elif defaults:
+        runner = _RunDefaults(runner, defaults)
+    return Harness(host.name, settings.identity if "session_env" in metadata else host.identity,
+                   settings.hooks if "hook_format" in metadata else host.hooks, host.wake, runner,
+                   metadata.get("family", getattr(host, "family", "")),
+                   tuple(metadata.get("aliases", getattr(host, "aliases", ()))))
+
+
+class _RunDefaults:
+    def __init__(self, runner, defaults):
+        self.runner = runner
+        self.defaults = defaults
+
+    def run(self, **options):
+        return self.runner.run(**{**self.defaults, **options})
+
+    def __getattr__(self, name):
+        return getattr(self.runner, name)
+
+
+def default_harness_registry(config=None):
+    return HarnessRegistry(config)
+
+
+get_reviewer_harness_registry = default_harness_registry
+
+
+def resolve_sender_identity(harness, env, registry=None):
+    return (registry or default_harness_registry()).detect_identity(env, harness=harness)[:2]
+
+
+def resolve_target_harness(target_thread, explicit_harness, registry=None):
+    registry = registry or default_harness_registry()
+    if explicit_harness:
+        return registry.for_identity(explicit_harness).name
+    matches = [n for n in registry.list_harnesses() if registry.resolve(n).wake.owns_local_session(target_thread)]
+    if len(matches) > 1:
+        raise ValidationError("Target thread belongs to multiple harnesses. Specify --to-harness.")
+    return matches[0] if matches else None
+
+
+def infer_hook_host(payload):
+    if any(k in payload for k in ("conversationId", "workspacePaths", "hookEventName")):
+        return "antigravity"
+    return "claude-code" if "transcript_path" in payload and "permission_mode" in payload else "codex"
+
+
+def hook_host(name, payload):
+    return default_harness_registry().resolve(name or infer_hook_host(payload))

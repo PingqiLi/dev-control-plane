@@ -1,0 +1,18 @@
+{
+  "groups": [
+    {
+      "id": "release",
+      "name": "Release readiness",
+      "nodes": [
+        {
+          "id": "REL-1",
+          "kind": "result",
+          "outcome": "Billing and inventory migrations use separate locks",
+          "weight": 1,
+          "earned": 0,
+          "tasks": ["PLAT-1"]
+        }
+      ]
+    }
+  ]
+}

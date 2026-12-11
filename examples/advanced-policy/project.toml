@@ -1,0 +1,59 @@
+# A fictional team's repository policy. Supply host paths during registration.
+protected_paths = ["ops/release/"]
+
+[project]
+id = "orchard"
+provider = "local"
+adapter = "generic.v1"
+
+[[task_display_prefixes]]
+label = "Platform"
+prefix = "PLAT"
+
+[verify]
+strategy = "python_monorepo"
+executor = "local_sandbox"
+workspace_roots = ["packages", "apps"]
+full_triggers = ["pyproject.toml"]
+legacy_fast_roots = ["tests/unit"]
+legacy_integration_roots = []
+pytest_argv = ["python3", "-m", "pytest", "-q"]
+
+[merge]
+auto_merge = true
+validator = "alembic"
+migration_prefixes = ["billing/migrations/versions/", "inventory/migrations/versions/"]
+
+[review]
+mode = "optional"
+
+[review.pre_land]
+mode = "shadow"
+
+[review.post_land]
+enabled = true
+review_scope = "all"
+auto_route_by_author = true
+default_reviewers = ["orchard_review"]
+
+[review.post_land.reviewers.orchard_review]
+harness = "orchard_reader"
+model = "orchard-review"
+family = "orchard"
+
+[review.signoff]
+human_signoff_paths = ["ops/release/"]
+
+[goal_catalog]
+repo_relpath = "docs/goals.json"
+
+[operator_notify]
+enabled = true
+transport = "pull_relay"
+events = ["task_escalated", "uncertain_operation"]
+
+[harnesses.orchard_reader]
+session_env = "ORCHARD_SESSION_ID"
+family = "orchard"
+aliases = ["orchard-reviewer"]
+model = "orchard-review"

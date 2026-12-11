@@ -1,0 +1,90 @@
+# Connect coding agents to your repository
+
+After registering a repository with `dcp init`, give your coding agents a short, explicit contract so they always claim work in an isolated worktree, stay inside `owned_paths`, and land commits through verified compare-and-swap instead of pushing directly to `main`.
+
+## 1. Drop-in template for your repository (`AGENTS.md` / `CLAUDE.md`)
+
+Copy the block below into your repository's `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` and replace `<PROJECT_ID>` if you want an explicit project flag (inside a repo anchored with `.dcp.toml`, DCP infers the project automatically):
+
+````markdown
+## Delivery workflow (Dev Control Plane)
+
+This repository is coordinated through Dev Control Plane (DCP). Do not edit code directly in the primary checkout and do not push directly to the target branch.
+
+1. **Load the live project contract first:**
+   ```sh
+   dcp guide
+   ```
+   Read the returned task authority, allowed category labels, verification rules and delivery command.
+
+2. **Pick or claim one task in an isolated worktree:**
+   ```sh
+   dcp task next --limit 1
+   dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree
+   ```
+   Change into the returned `worktree_path`, then read the full task packet before editing:
+   ```sh
+   dcp task context --id <TASK_ID>
+   ```
+   If `compound_lessons` are returned, read every lesson's `mechanism` and `check` before writing code and re-verify them before landing.
+
+3. **Implement inside `owned_paths` and test locally:**
+   - Keep changes strictly within `owned_paths` (and declared `delivery_scope`).
+   - Run targeted tests inside the worktree and commit your changes.
+
+4. **Land and wait for the verified receipt:**
+   ```sh
+   dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
+   ```
+   Wait until `operation.state` is `succeeded` and inspect `task_completion.state` (`done` or `awaiting_acceptance`). If a wait times out, run the receipt's `follow_up_command`.
+
+5. **Escalate or block instead of guessing:**
+   - Ambiguous requirement or design choice:
+     ```sh
+     dcp task escalate --id <TASK_ID> --claim-token <TOKEN> --reason "Requirement needs operator decision" --question "Which option should be implemented?" --option "Option A::apply_guidance_and_requeue" --option "Option B::apply_guidance_and_requeue"
+     ```
+   - External dependency not ready:
+     ```sh
+     dcp task block --id <TASK_ID> --claim-token <TOKEN> --reason "Waiting for upstream schema release"
+     ```
+````
+
+You can also open the **Worker 指令** button in the TaskBoard sidebar footer to copy a ready-to-paste single-task prompt tailored to the active project (with an optional Task ID field to dispatch a specific task).
+
+## 2. Harness identity and owner matrix
+
+Every task claim records the claiming harness (`--harness` or `DCP_HARNESS`) and session owner (`--owner` or session environment variable):
+
+| Tool / Actor | `--harness` value | Session identity env var | `--owner` needed? |
+| --- | --- | --- | --- |
+| Codex CLI | `codex` | `CODEX_THREAD_ID` (UUID, required) | No — auto-read from `CODEX_THREAD_ID`; cannot be bypassed with `--owner` |
+| Antigravity | `antigravity` | `ANTIGRAVITY_CONVERSATION_ID` (UUID, required) | No — auto-read from `ANTIGRAVITY_CONVERSATION_ID`; cannot be bypassed with `--owner` |
+| Claude Code | `claude-code` (alias `claude`) | `CLAUDE_CODE_SESSION_ID` | Optional — auto-read when `CLAUDE_CODE_SESSION_ID` is set; otherwise pass `--owner <SESSION_ID>` |
+| Human terminal | `human` | — | Optional with `--worktree` (falls back to OS user / `git user.name`); required without `--worktree` |
+| Cursor / Gemini CLI / Aider / custom CLI | `generic` (or custom `[harnesses.<name>]`) | `DCP_THREAD_ID` (or custom `session_env`) | Optional when `DCP_THREAD_ID` is set; otherwise pass `--owner <SESSION_ID>` |
+
+For Cursor, Gemini CLI, or custom terminal tools, set defaults once in your shell profile or agent wrapper:
+
+```sh
+export DCP_HARNESS=generic
+export DCP_THREAD_ID="cursor-session-01"
+```
+
+## 3. Optional session hooks & cross-agent wakeups
+
+DCP can guard agent sessions against stale checkouts and wake idle sessions when peer messages or operator decisions arrive:
+
+```sh
+dcp hook install --hosts antigravity,codex
+dcp hook status
+dcp coord doctor
+dcp coord install-hooks
+```
+
+To run a background host relay so agents across different harnesses (`codex`, `claude-code`, `antigravity`, custom CLIs) can wake each other, preview the service setup first:
+
+```sh
+dcp coord install-service --backend systemd --host-id build-host --dry-run
+```
+
+For custom harness declarations, headless read-only reviewers, and A2A message routing, see [Connect an agent harness](../extending/harnesses.md) and [Coordinate workers](../guides/coordination.md).

@@ -1,0 +1,140 @@
+"""Explain the plan on the same host and plugin registry that execute it."""
+
+import subprocess
+
+from ...core.land_checklist import land_checklist
+from ...core.errors import ValidationError
+from ...core.policy import effective_config
+from ...core.review_policy import candidate_reviewer_config, gated_review_route, public_review_settings, review_post_land_cfg, review_route
+from ...core.schema import check_safe_relpath, loads_strict_json
+from ...core.tasks.models import paths_overlap
+from ...core.verify_policy import VerificationSkipped, matching_commands, require_selected_commands, string_list, validate_verify, verify_executor
+from ...executors.acceptance_reviewer import (
+    acceptance_batch_policy, configured_reviewers, is_manual_acceptance_task, resolve_reviewer_profiles,
+    reviewer_policy_with_cooldowns,
+)
+from ...harnesses import HarnessRegistry
+from ...pipeline.milestone_views import evaluate_task_acceptance_rule
+from ...plugins.protocol import resolve_merge_lock_key
+from ...plugins.strict_review import effective_review_mode
+from ...pipeline.review_policy import pre_land_config
+
+
+def _verification(spec, plugin, files, target):
+    cfg = spec.config.get("verify", {})
+    if spec.adapter == "generic.v1" and cfg.get("strategy", "commands") == "commands":
+        validate_verify(cfg, generic=True)
+        rules = list(matching_commands(cfg, files, "targeted"))
+        commands = [command for command, _, _ in rules]
+        executor = verify_executor(cfg)
+        require_selected_commands(commands, cfg, executor=executor, changed_files=files, mode="targeted")
+        reasons = [{"command": command.name, "paths": patterns, "matched": hits, "unconditional": not patterns}
+                   for command, patterns, hits in rules]
+        basis = {"required_workflows": cfg.get("required_workflows", [])} if executor == "github_actions" else {}
+    else:
+        repo = cfg.get("repo_path")
+        if not repo:
+            raise ValidationError("verify.repo_path required to inspect the workspace for this strategy")
+        ref = f"refs/heads/{target}"
+        rev = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", ref],
+                             timeout=10, capture_output=True, text=True)
+        if rev.returncode:
+            raise ValidationError(f"cannot resolve verify.repo_path {repo!r} at {ref!r}")
+        commit = rev.stdout.strip()
+        run = plugin.verify.build_run_spec(spec, aggregate_key="explain", commit_sha=commit,
+                                           source_repo_path=repo, changed_files=files)
+        commands, reasons, executor = run.commands, list(run.reasons), run.executor
+        basis = {"commit_sha": commit, "ref": ref}
+    return {**basis, "executor": executor, "commands": [{"name": c.name, "cmd": list(c.argv), "stage": c.stage} for c in commands],
+            "reasons": reasons}
+
+
+def explain_policy(spec, plugin, query):
+    files = loads_strict_json(query["files"])
+    labels = string_list(loads_strict_json(query.get("labels", "[]")), "labels")
+    if not isinstance(files, list) or not files:
+        raise ValidationError("files must be a non-empty list")
+    files = tuple(check_safe_relpath(f, f"files[{i}]") for i, f in enumerate(files))
+    return _plan(spec, plugin, files, {"task_id": "(explain)", "labels": labels}, "changed_files")
+
+
+def task_land_checklist(spec, plugin, task):
+    packet = task.to_dict()
+    paths = task.delivery_scope or task.owned_paths
+    basis = "delivery_scope" if task.delivery_scope else "owned_paths" if paths else "no_paths_declared"
+    return _plan(spec, plugin, paths, packet, basis)["land_checklist"]
+
+
+def _reviewer_families(config, packet, *, pre_land):
+    registry = HarnessRegistry(config)
+    policy = reviewer_policy_with_cooldowns(acceptance_batch_policy(config, registry=registry), ())
+    available = resolve_reviewer_profiles(config, registry=registry)
+    _, profiles = configured_reviewers(packet, policy, available, pre_land=pre_land)
+    return list(dict.fromkeys(p.resolved_family() for p in profiles))
+
+
+def _signoff(spec, plugin, files, packet):
+    rule = evaluate_task_acceptance_rule(spec, {**packet, "owned_paths": files})
+    reasons = list(rule["reasons"]) if rule["requires_human_signoff"] else []
+    ctx = packet.get("context") or {"labels": packet.get("labels", [])}
+    if ctx.get("requires_human_signoff") or isinstance(ctx.get("human_signoff_pending"), dict):
+        reasons.append("任务已要求人工签收")
+    post = review_post_land_cfg(spec.config)
+    if is_manual_acceptance_task({**packet, "context": ctx}, post.get("manual_acceptance_tasks", ())):
+        reasons.append("任务要求人工验收")
+    alignment = ctx.get("goal_alignment") or {}
+    bound = set(alignment.get("all_bound_ids") or ()) | set(alignment.get("all_bound_codes") or ())
+    if plugin.acceptance and plugin.acceptance.requires_human_signoff(spec, packet["task_id"], tuple(sorted(bound))):
+        reasons.append("项目验收策略要求人工签收")
+    return {"requires_human_signoff": bool(reasons), "reasons": reasons}
+
+
+def _plan(spec, plugin, files, packet, basis):
+    config = effective_config(spec)
+    packet = {**packet, "changed_files": list(files)}
+    target = config.get("merge", {}).get("target_branch", spec.default_branch)
+    try:
+        verify = _verification(spec, plugin, files, target)
+    except (ValidationError, OSError, subprocess.SubprocessError) as exc:
+        verify = {"status": "skipped" if isinstance(exc, VerificationSkipped) else "unavailable",
+                  "commands": [], "reason": str(exc)}
+
+    def lock_for(paths):
+        return resolve_merge_lock_key(plugin.merge, spec, target_branch=target, changed_files=paths)
+
+    serial, lock = lock_for(files)
+    pre = pre_land_config(spec)
+    profile, _, rule = review_route(pre, files, packet, owned_scope=basis != "changed_files")
+    op_lock = lock if serial or config.get("merge", {}).get("serialize_deliver_verify") else None
+    skip, high_risk = gated_review_route(pre, files, packet, op_lock, owned_scope=basis != "changed_files")
+    mode = pre.get("mode", "off")
+    if not rule:
+        if profile == "artifact_integrity":
+            rule = {"non_code_globs": pre["non_code_globs"]}
+        elif profile == "exempt":
+            rule = {"exempt_labels": pre["exempt_labels"]}
+        else:
+            rule = "default review profile"
+    protected = {p: [f for f in files if paths_overlap(f, p)] for p in config["protected_paths"]}
+    result = {
+        "project_id": spec.project_id, "delivery_mode": config["delivery_mode"],
+        "verify": verify,
+        "review": {**public_review_settings(config), "mode": effective_review_mode(spec, plugin.review),
+                   "pre_land": {"mode": mode, "profile": profile, "high_risk": high_risk, "reason": rule,
+                                "gated_skip_reason": skip if mode == "gated" else None}},
+        "protected_paths": {p: hits for p, hits in protected.items() if hits},
+        "merge": {"serialized": bool(op_lock), "lock_key": lock, "target_branch": target,
+                  "matched_files": [f for f in files if lock_for((f,))[0]]},
+    }
+    route = {}
+    post = result["review"]["post_land"]
+    if profile != "exempt":
+        if post.get("enabled", True):
+            route["post_land"] = _reviewer_families(config, packet, pre_land=False)
+        if mode == "shadow" or (mode == "gated" and not skip):
+            pre_config = candidate_reviewer_config(config)
+            route["pre_land"] = _reviewer_families(pre_config, packet, pre_land=True)
+    signoff = _signoff(spec, plugin, files, packet)
+    result["land_checklist"] = land_checklist(verify, result["review"], result["protected_paths"], signoff, route,
+                                              basis=basis)
+    return result

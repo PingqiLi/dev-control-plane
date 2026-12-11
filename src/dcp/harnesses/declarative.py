@@ -1,0 +1,18 @@
+"""Build composed harnesses from machine-local execution settings and project metadata."""
+from ..core.harness_policy import local_harness_settings, validate_harnesses
+
+
+def declarations(config):
+    local, reviewers = local_harness_settings()
+    project = (config or {}).get("harnesses", {})
+    validate_harnesses(project)
+    merged = {}
+    for name in dict.fromkeys((*local, *project)):
+        settings = dict(local.get(name, {}))
+        # Flatten local HTTP options before overlaying model/schema metadata.
+        if "http_llm" in settings:
+            settings.update(settings.pop("http_llm"))
+            settings.setdefault("wire_format", "openai")
+        merged[name] = {**settings, **project.get(name, {})}
+    validate_harnesses(merged, machine_local=True)
+    return merged, reviewers

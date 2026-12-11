@@ -1,0 +1,17 @@
+[project]
+id = "local-demo"
+provider = "local"
+adapter = "generic.v1"
+
+[verify]
+executor = "local_sandbox"
+
+[[verify.commands]]
+name = "unit"
+cmd = ["python3", "-m", "unittest", "discover", "-v"]
+
+[review]
+mode = "none"
+
+[review.post_land]
+enabled = false
