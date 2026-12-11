@@ -75,12 +75,19 @@ def test_unified_select_chevron_styling_dark_mode_forced_colors_and_no_double_ch
     )
     assert "appearance: none;" in select_block
     assert "-webkit-appearance: none;" in select_block
+    assert "-moz-appearance: none;" in select_block
     assert "padding-right: 34px;" in select_block
     assert "padding-inline-end: 34px;" in select_block
     assert "background-image: var(--dcp-select-chevron);" in select_block
     assert "background-position: right 12px center;" in select_block
     assert "background-repeat: no-repeat;" in select_block
     assert "background-size: 12px 12px;" in select_block
+
+    # Suppress Chromium 135+ CustomizableSelect ::picker-icon and legacy ::-ms-expand in separate blocks
+    picker_block = _extract_css_block(UI_CSS, "select.select-input::picker-icon")
+    assert "display: none;" in picker_block
+    ms_expand_block = _extract_css_block(UI_CSS, "select.select-input::-ms-expand")
+    assert "display: none;" in ms_expand_block
 
     # Light + Dark + System-Dark chevron SVG stroke colors defined
     root_block = _extract_css_block(module_css, ":root {")

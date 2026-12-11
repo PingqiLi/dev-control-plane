@@ -105,7 +105,13 @@
 .detail-md-frontmatter .fm-dep-chip {
   font-family: var(--font-mono);
   font-size: 11px;
+  white-space: nowrap;
   transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.detail-prop-val .js-jump-task,
+.chip-dep-done,
+.chip-dep-wait {
+  white-space: nowrap;
 }
 .detail-md-frontmatter .fm-dep-chip:hover {
   border-color: var(--accent);

@@ -319,8 +319,56 @@ def test_conservative_parser_leaves_prose_colons_mixed_lists_and_code_blocks_unt
     assert body_att == attached_prose
 
 
+def test_mid_document_standalone_metadata_block_extracted_after_prepend_banner() -> None:
+    """Prepend banners (`## 收口说明` + `---`) often leave Priority/Depends on/Owned paths mid-document."""
+    raw_md = (
+        "## 收口说明（替代原绑定任务 `gh-2280`）\n\n"
+        "本单是双轨汇合关口：\n"
+        "- 满足全部前置验收条件后签收发布。\n\n"
+        "---\n\n"
+        "Priority: P1\n"
+        "Depends on: #2278, #2279, `CORE-80`, `OPS-95`, `OPS-418`, `OPS-445`, `DATA-455`, `OPS-456`\n"
+        "Owned paths: configs/agent/producer.yaml, configs/agent/conventions.yaml, docs/manual/ops/deploy.md\n\n"
+        "## 当前并行排程\n\n"
+        "按依赖顺序并行推进。\n"
+    )
+    entries, body = split_markdown_frontmatter(raw_md)
+    assert [e.key for e in entries] == ["priority", "depends_on", "owned_paths"]
+    assert "## 收口说明" in body
+    assert "## 当前并行排程" in body
+    assert "Priority: P1" not in body
+    assert "Depends on:" not in body
+    assert "Owned paths:" not in body
+
+    html = render_task_details_html(
+        _base_task("OPS-603"),
+        active_pid="demo",
+        task_state_map={"gh-2278": "done", "CORE-80": "ready", "OPS-95": "done"},
+        description_info={"status": "complete", "text": raw_md},
+    )
+    fm_idx = html.index('<div class="detail-md-frontmatter" aria-label="文档元数据">')
+    md_idx = html.index('<div class="detail-markdown md-body">')
+    assert fm_idx < md_idx
+    assert '<span class="badge prio-p1 fm-prio-badge">P1</span>' in html
+    assert 'js-jump-task chip-dep-done" data-jump-task-id="gh-2278"' in html
+    assert 'js-jump-task chip-dep-wait" data-jump-task-id="CORE-80"' in html
+    assert 'js-jump-task chip-dep-done" data-jump-task-id="OPS-95"' in html
+    assert "+ 其余 2 项依赖" in html
+    assert '<code class="path-chip fm-path-chip">configs/agent/producer.yaml</code>' in html
+    assert '<code class="path-chip fm-path-chip">docs/manual/ops/deploy.md</code>' in html
+    assert _extract_textarea_raw(html) == raw_md
+
+    # Conservative guard: a mid-document block inside fenced code or with only 1 key must NOT be stripped
+    single_key_mid = "## 说明\n\nOwner: team-a\n\n## 后续\n正文。\n"
+    assert split_markdown_frontmatter(single_key_mid) == ([], single_key_mid)
+
+    soft_only_mid = "## 说明\n\nGoal: 提升吞吐\nStatus: ready\n\n## 后续\n正文。\n"
+    assert split_markdown_frontmatter(soft_only_mid) == ([], soft_only_mid)
+
+
 def test_modular_frontmatter_css_loaded_into_ui_assets() -> None:
     assert ".detail-md-frontmatter" in UI_CSS
     assert ".detail-md-frontmatter" in ASSETS["settings.css"].data.decode("utf-8")
     assert ".fm-grid" in UI_CSS
     assert ".fm-item-wide" in UI_CSS
+    assert "white-space: nowrap;" in UI_CSS

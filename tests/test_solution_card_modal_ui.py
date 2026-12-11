@@ -471,6 +471,7 @@ assert.equal(dom.dlg.open, false);
 document.dispatch("click", { target: dom.c1.summaryP });
 assert.equal(dom.dlg.open, true);
 assert.equal(dom.dlg.querySelector("#dlg-sol-title").textContent, payload1.title);
+assert.equal(dom.dlg.querySelector("#dlg-sol-id-row").hidden, false);
 assert.equal(dom.dlg.querySelector("#dlg-sol-card-id").textContent, "dcp-preserve-claim");
 assert.equal(dom.dlg.querySelector("#dlg-sol-mechanism-sec").hidden, false);
 assert.equal(dom.dlg.querySelector("#dlg-sol-check-sec").hidden, false);
@@ -508,6 +509,9 @@ dom = mountBody();
 document.dispatch("click", { target: dom.c2.openBtn });
 assert.equal(dom.dlg.open, true);
 assert.equal(dom.dlg.querySelector("#dlg-sol-title").textContent, "dup-summary-card");
+// When title === card_id, hide the duplicate monospace id row
+assert.equal(dom.dlg.querySelector("#dlg-sol-id-row").hidden, true);
+assert.equal(dom.dlg.querySelector("#dlg-sol-card-id").textContent, "");
 // Summary duplicates mechanism -> summary section hidden!
 assert.equal(dom.dlg.querySelector("#dlg-sol-summary-sec").hidden, true);
 assert.ok(dom.dlg.querySelector("#dlg-sol-meta").textContent.includes("按复核周期"));

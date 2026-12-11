@@ -22,6 +22,7 @@ select.text-input,
 .filter-popover-body select.filter-select {
   appearance: none;
   -webkit-appearance: none;
+  -moz-appearance: none;
   padding-right: 34px;
   padding-inline-end: 34px;
   background-image: var(--dcp-select-chevron);
@@ -30,6 +31,18 @@ select.text-input,
   background-size: 12px 12px;
   text-overflow: ellipsis;
   cursor: pointer;
+}
+/* Suppress native picker icons in Chromium CustomizableSelect (135+) and legacy IE/Edge so only the SVG chevron renders */
+select.select-input::picker-icon,
+select.text-input::picker-icon,
+.filter-popover-body select.filter-select::picker-icon {
+  display: none;
+  content: none;
+}
+select.select-input::-ms-expand,
+select.text-input::-ms-expand,
+.filter-popover-body select.filter-select::-ms-expand {
+  display: none;
 }
 select.select-input:hover:not(:disabled),
 select.text-input:hover:not(:disabled) {
@@ -71,9 +84,16 @@ select.text-input:disabled {
   .filter-popover-body select.filter-select {
     appearance: auto;
     -webkit-appearance: auto;
+    -moz-appearance: auto;
     background-image: none;
     padding-right: 10px;
     padding-inline-end: 10px;
+  }
+  select.select-input::picker-icon,
+  select.text-input::picker-icon,
+  .filter-popover-body select.filter-select::picker-icon {
+    display: inline-flex;
+    content: revert;
   }
 }
 

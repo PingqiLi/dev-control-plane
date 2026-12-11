@@ -199,7 +199,7 @@
 
     if (titleEl) titleEl.textContent = title;
     if (cardIdEl && idRowEl) {
-      if (cardId) {
+      if (cardId && cardId !== title) {
         cardIdEl.textContent = cardId;
         idRowEl.hidden = false;
       } else {

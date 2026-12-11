@@ -427,8 +427,83 @@ def _merge_entries(entries: Sequence[FrontmatterEntry]) -> list[FrontmatterEntry
     return [merged[k] for k in order]
 
 
+def _extract_standalone_meta_block(lines: list[str]) -> tuple[list[FrontmatterEntry], list[str]]:
+    """Extract the first standalone canonical metadata paragraph inside a document.
+
+    Handles tasks that begin with a prepend banner or horizontal rule followed by a
+    blank-line-bounded metadata block (`Priority:`, `Depends on:`, `Owned paths:`, ...),
+    while staying conservative: every line in the paragraph must be a known metadata key,
+    outside fenced code blocks, with >= 2 distinct canonical keys including >= 1 strong key.
+    """
+    n = len(lines)
+    if n < 2:
+        return [], lines
+    fence_mask = _compute_fence_mask(lines)
+
+    idx = 0
+    while idx < n:
+        if fence_mask[idx] or _is_block_boundary_line(lines[idx]):
+            idx += 1
+            continue
+        start = idx
+        while idx < n and not fence_mask[idx] and not _is_block_boundary_line(lines[idx]):
+            idx += 1
+        end = idx - 1  # inclusive
+
+        # Require clean boundaries around the candidate paragraph
+        prev_ok = start == 0 or _is_block_boundary_line(lines[start - 1])
+        next_ok = end + 1 >= n or _is_block_boundary_line(lines[end + 1])
+        if not (prev_ok and next_ok):
+            continue
+
+        parsed: list[_ParsedMetaLine] = []
+        all_meta = True
+        for j in range(start, end + 1):
+            pm = _parse_known_meta_line(lines[j])
+            if pm is None:
+                all_meta = False
+                break
+            parsed.append(pm)
+        if not all_meta or len(parsed) < 2:
+            continue
+
+        distinct_keys = {p.entry.key for p in parsed}
+        if len(distinct_keys) < 2 or not any(k in _STRONG_KEYS for k in distinct_keys):
+            continue
+
+        if any(p.has_bullet for p in parsed):
+            if (start > 0 and _MD_UL_RE.match(lines[start - 1])) or (
+                end + 1 < n and _MD_UL_RE.match(lines[end + 1])
+            ):
+                continue
+
+        before = list(lines[:start])
+        after = list(lines[end + 1 :])
+        while before and not before[-1].strip():
+            before.pop()
+        while after and not after[0].strip():
+            after.pop(0)
+        # Drop an orphaned decorative horizontal rule only if nothing remains on one side
+        if not before and after and _MD_HR_RE.match(after[0]) and any(ln.strip() for ln in after[1:]):
+            after.pop(0)
+            while after and not after[0].strip():
+                after.pop(0)
+        if not after and before and _MD_HR_RE.match(before[-1]) and any(ln.strip() for ln in before[:-1]):
+            before.pop()
+            while before and not before[-1].strip():
+                before.pop()
+
+        if before and after:
+            kept = before + [""] + after
+        else:
+            kept = before or after
+        return [p.entry for p in parsed], kept
+
+    return [], lines
+
+
 def split_markdown_frontmatter(raw_text: str) -> tuple[list[FrontmatterEntry], str]:
-    """Extract leading YAML or leading/trailing metadata blocks while preserving prose body."""
+    """Extract leading YAML or leading/trailing/standalone metadata blocks while preserving prose body."""
     raw = str(raw_text or "")
     if not raw.strip():
         return [], raw
@@ -447,6 +522,10 @@ def split_markdown_frontmatter(raw_text: str) -> tuple[list[FrontmatterEntry], s
 
     trail_entries, lines = _extract_trailing_plain_meta(lines)
     entries.extend(trail_entries)
+
+    if not entries:
+        mid_entries, lines = _extract_standalone_meta_block(lines)
+        entries.extend(mid_entries)
 
     if not entries:
         return [], raw

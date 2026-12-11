@@ -382,8 +382,8 @@ def render_milestone_editor_modal(
         </details>
 
         <div class="ms-form-actions">
-          <button type="submit" class="btn btn-subtle btn-sm" id="ms-commit-item">更新到目标列表</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="ms-reset-item">清空当前表单</button>
+          <button type="submit" class="btn btn-ghost btn-sm" id="ms-commit-item">更新到目标列表</button>
+          <button type="button" class="btn btn-subtle btn-sm" id="ms-reset-item">清空当前表单</button>
         </div>
       </form>
     </div>
