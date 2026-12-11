@@ -3,10 +3,52 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from urllib.parse import quote as url_quote
 
 from .common import _MD_FENCE_RE, _MD_HEADING_RE, _MD_HR_RE, _MD_UL_RE, _esc, _priority_badge, _render_safe_inline_md
+
+
+_ACTIVE_ISSUE_TASK_MAP: ContextVar[Mapping[int | str, str] | None] = ContextVar(
+    "_ACTIVE_ISSUE_TASK_MAP", default=None
+)
+
+
+def build_issue_task_map(tasks: Sequence[Mapping[str, object]]) -> dict[int, str]:
+    """Build an `issue_number -> canonical task_id` lookup from project tasks."""
+    out: dict[int, str] = {}
+    for task in tasks:
+        tid = str(task.get("task_id") or "").strip()
+        if not tid:
+            continue
+        ctx = task.get("context")
+        raw_num = task.get("issue_number")
+        if raw_num is None and isinstance(ctx, Mapping):
+            raw_num = ctx.get("issue_number")
+        if isinstance(raw_num, bool) or raw_num is None:
+            continue
+        if isinstance(raw_num, int):
+            num = raw_num
+        elif isinstance(raw_num, str) and raw_num.strip().isdigit():
+            num = int(raw_num.strip())
+        else:
+            continue
+        if num > 0 and num not in out:
+            out[num] = tid
+    return out
+
+
+@contextmanager
+def frontmatter_issue_task_map(issue_task_map: Mapping[int | str, str] | None) -> Iterator[None]:
+    """Bind an `issue_number -> task_id` mapping for nested frontmatter rendering."""
+    token = _ACTIVE_ISSUE_TASK_MAP.set(issue_task_map)
+    try:
+        yield
+    finally:
+        _ACTIVE_ISSUE_TASK_MAP.reset(token)
 
 
 @dataclass(frozen=True)
@@ -607,23 +649,45 @@ def _render_priority_value(raw_value: str) -> str:
     return f'<span class="badge prio-p3 fm-prio-badge">{_esc(val)}</span>'
 
 
+def _resolve_issue_task_id(
+    num: int,
+    *,
+    issue_task_map: Mapping[int | str, str] | None = None,
+    state_map: Mapping[str, str],
+) -> str | None:
+    if issue_task_map:
+        for key in (num, str(num), f"#{num}"):
+            mapped = issue_task_map.get(key)
+            if mapped is not None and str(mapped).strip():
+                return str(mapped).strip()
+    gh_id = f"gh-{num}"
+    if gh_id in state_map:
+        return gh_id
+    return None
+
+
 def _render_depends_value(
     entry: FrontmatterEntry,
     *,
     task_state_map: Mapping[str, str] | None = None,
+    issue_task_map: Mapping[int | str, str] | None = None,
 ) -> tuple[str, int]:
     tokens = _split_list_tokens(entry, split_whitespace=True)
     if not tokens:
         return '<span class="fm-empty">无</span>', 0
     state_map = task_state_map or {}
+    active_issue_map = issue_task_map if issue_task_map is not None else _ACTIVE_ISSUE_TASK_MAP.get()
     chips: list[str] = []
     for tok in tokens:
         clean_tok = tok.rstrip(".,;:。；")
         m_hash = _HASH_ISSUE_RE.match(clean_tok)
+        issue_attr = ""
         if m_hash:
             num = int(m_hash.group(1))
-            jump_id = f"gh-{num}"
             display = f"#{num}"
+            issue_attr = f' data-dep-issue="{num}"'
+            resolved = _resolve_issue_task_id(num, issue_task_map=active_issue_map, state_map=state_map)
+            jump_id = resolved if resolved else display
         elif _SAFE_TASK_ID_RE.match(clean_tok):
             jump_id = clean_tok
             display = clean_tok
@@ -639,9 +703,10 @@ def _render_depends_value(
             else:
                 extra_cls = " chip-dep-wait"
                 tip = f"跳转到任务 {display}（待完成）"
+        href = f"?view=tasks&task={url_quote(jump_id, safe='')}"
         chips.append(
-            f'<button type="button" class="chip fm-dep-chip js-jump-task{extra_cls}" '
-            f'data-jump-task-id="{_esc(jump_id)}" title="{_esc(tip)}">{_esc(display)}</button>'
+            f'<a href="{_esc(href)}" class="chip fm-dep-chip js-jump-task{extra_cls}" '
+            f'data-jump-task-id="{_esc(jump_id)}"{issue_attr} title="{_esc(tip)}">{_esc(display)}</a>'
         )
     return _render_overflow_chips(chips, limit=_DEPS_VISIBLE_LIMIT, more_label="项依赖"), len(chips)
 
@@ -681,6 +746,7 @@ def render_markdown_frontmatter_html(
     entries: Sequence[FrontmatterEntry],
     *,
     task_state_map: Mapping[str, str] | None = None,
+    issue_task_map: Mapping[int | str, str] | None = None,
     standalone: bool = False,
 ) -> str:
     """Render extracted frontmatter entries into a structured, XSS-safe, CSP-strict card."""
@@ -696,7 +762,11 @@ def render_markdown_frontmatter_html(
         if entry.key == "priority":
             val_html = _render_priority_value(entry.raw_value)
         elif entry.key == "depends_on":
-            val_html, count = _render_depends_value(entry, task_state_map=task_state_map)
+            val_html, count = _render_depends_value(
+                entry,
+                task_state_map=task_state_map,
+                issue_task_map=issue_task_map,
+            )
             is_wide = True
         elif entry.key == "owned_paths":
             val_html, count = _render_paths_value(entry)

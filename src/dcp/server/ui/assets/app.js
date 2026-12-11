@@ -576,7 +576,10 @@
   const cards = Array.from(document.querySelectorAll(".task-card"));
   const taskLookup = new Map(cards.map(card => [card.dataset.taskId, card]));
   for (const card of cards) {
-    for (const alias of (card.dataset.aliases || "").split(" ")) {
+    const idText = (card.dataset.idText || "").trim();
+    const issueNum = (card.dataset.issueNumber || "").trim();
+    const issueHash = issueNum ? "#" + issueNum : (/#(\d+)$/.exec(idText)?.[0] || "");
+    for (const alias of [idText, issueHash, ...(card.dataset.aliases || "").split(" ")]) {
       if (alias && !taskLookup.has(alias)) taskLookup.set(alias, card);
     }
   }
@@ -655,7 +658,10 @@
       if (effectiveLayoutMode() === "dag") {
         applyFilters(null);
         const tid = new URLSearchParams(window.location.search).get("task");
-        if (tid) revealTask(findTaskCard(tid));
+        if (tid) {
+          restoringUrlSelection = true;
+          try { revealTask(findTaskCard(tid)); } finally { restoringUrlSelection = false; }
+        }
       }
     }).catch(() => {
       dagLoading = null;
@@ -1534,6 +1540,7 @@
       statusVal !== "all" ||
       (scopeSelect && !scopeSelect.disabled && scopeVal !== "all") ||
       q.length > 0;
+    document.body.dataset.subFiltering = isSubFiltering ? "1" : "0";
     const isNarrowView = view !== "tasks";
     const isDagLayout = effectiveLayoutMode() === "dag";
 
@@ -1664,7 +1671,7 @@
         let showAllBtn = false;
 
         const projectHasTasks = Number(document.body.dataset.projectTaskCount ?? cards.length) > 0;
-        if (isTaskView && projectHasTasks && shown === 0) {
+        if (isTaskView && (projectHasTasks || openAtt > 0 || openBlockedHeads > 0 || isSubFiltering) && shown === 0) {
           if (isSubFiltering) {
             showEmpty = true;
           } else if (view === "tasks") {
@@ -2079,6 +2086,7 @@
     det.dataset.loaded = "1";
     det.dataset.loadedAt = String(Date.now());
     refreshAllElapsedTimers(bodyEl);
+    globalThis.__DCP_PRIMARY_UX__?.hydrateFrontmatterDepChips?.(bodyEl, findTaskCard);
     if (cardStateChanged) {
       const curMode = effectiveLayoutMode();
       if (curMode === "dag" && dagController && typeof dagController.syncCards === "function") {
@@ -2127,6 +2135,10 @@
     highlightSelectedCard(tid);
     document.body.dataset.inspectorOpen = "1";
     inspectorPane.setAttribute("aria-hidden", "false");
+    globalThis.__DCP_PRIMARY_UX__?.clearCopyFallback?.(inspectorPane);
+    if (tid && isDesktopShell() && !mobileDetail?.open && !restoringUrlSelection) {
+      globalThis.__DCP_PRIMARY_UX__?.syncInspectorTaskUrl?.(tid);
+    }
     if (!mobileDetail?.open && effectiveLayoutMode() === "dag") {
       dagController?.onInspectorLayoutChange(tid);
     }
@@ -2149,6 +2161,7 @@
         code.textContent = idText;
         inspectorIdEl.append(code);
       }
+      globalThis.__DCP_PRIMARY_UX__?.renderInspectorIdCopyButton?.(inspectorIdEl, tid, { showToast });
     }
     renderInspectorBadges(card);
     if (inspectorTitleEl) inspectorTitleEl.textContent = card.dataset.title || "";
@@ -2185,6 +2198,7 @@
         const res = await loadTaskDetail(card);
         if (selectedTaskId === tid && request === inspectorRequest) {
           inspectorBodyEl.innerHTML = res.html;
+          globalThis.__DCP_PRIMARY_UX__?.hydrateFrontmatterDepChips?.(inspectorBodyEl, findTaskCard);
           renderInspectorBadges(card);
           refreshAllElapsedTimers(inspectorBodyEl);
         }
@@ -2223,6 +2237,7 @@
       }
       setInspectorStale(false);
       inspectorBodyEl.innerHTML = res.html;
+      globalThis.__DCP_PRIMARY_UX__?.hydrateFrontmatterDepChips?.(inspectorBodyEl, findTaskCard);
       renderInspectorBadges(card);
       refreshAllElapsedTimers(inspectorBodyEl);
     } catch (_) {
@@ -2260,6 +2275,7 @@
       inspectorHome.appendChild(inspectorPane);
     }
     highlightSelectedCard(returningToSheet ? mobileSheet.dataset.taskId : "");
+    globalThis.__DCP_PRIMARY_UX__?.clearCopyFallback?.(inspectorPane);
     delete document.body.dataset.inspectorOpen;
     inspectorPane?.setAttribute("aria-hidden", "true");
     if (returningToSheet) restoreMobileCamera(prevTid);
@@ -2445,7 +2461,11 @@
   });
 
   function findTaskCard(id) {
-    return id ? taskLookup.get(id) : null;
+    if (!id) return null;
+    const hit = taskLookup.get(id);
+    if (hit) return hit;
+    const m = /^#(\d+)$/.exec(String(id).trim());
+    return m ? taskLookup.get("gh-" + m[1]) || null : null;
   }
 
   function revealTask(card) {
@@ -2511,7 +2531,7 @@
     }
 
     const jumpTaskBtn = e.target?.closest?.(".js-jump-task");
-    if (!jumpTaskBtn || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if (!jumpTaskBtn || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || (typeof e.button === "number" && e.button !== 0)) return;
     e.preventDefault();
     e.stopPropagation();
     const tid = (jumpTaskBtn.dataset.jumpTaskId || "").trim();
@@ -2521,6 +2541,7 @@
       window.location.assign(jumpTaskBtn.getAttribute("href") || ("?view=tasks&task=" + encodeURIComponent(tid)));
       return;
     }
+    const canonicalTid = targetCard.dataset?.taskId || tid;
     const current = new URL(window.location.href);
     const view = document.body.dataset.view || "tasks";
     if (!current.searchParams.has("view") || (selectedTaskId && current.searchParams.get("task") !== selectedTaskId)) {
@@ -2530,7 +2551,7 @@
     }
     const target = new URL(current);
     target.searchParams.set("view", "tasks");
-    target.searchParams.set("task", tid);
+    target.searchParams.set("task", canonicalTid);
     target.searchParams.delete("group"); target.searchParams.delete("category");
     target.hash = "";
     if (target.href !== current.href) window.history.pushState(null, "", target);
@@ -3056,77 +3077,83 @@
 
   let inlineUrlDetails = null;
   let highlightedOperation = null;
+  let restoringUrlSelection = false;
   function restoreSelect(select, value) {
     if (!select) return;
     const valid = value && Array.from(select.options).some(option => option.value === value);
     select.value = valid ? value : "all";
   }
   function restoreUrlSelection() {
-    highlightedOperation?.classList.remove("operation-target");
-    highlightedOperation = null;
-    const params = new URLSearchParams(window.location.search);
-    const urlTask = (params.get("task") || "").trim();
-    const taskParams = ["group_by", "group", "layout", "state", "filter", "scope", "q", "milestone"];
-    const view = params.get("view") || (urlTask || taskParams.some(key => params.has(key)) ? "tasks" : savedView) || "tasks";
-    if (mobileDetail?.open && !params.has("detail") && view === "tasks" && params.get("layout") === "dag" &&
-        urlTask === mobileSheet.dataset.taskId) {
-      closeInspector({ restoreFocus: true, preserveUrl: true });
-      return;
-    }
-    closeInspector({ restoreFocus: false, preserveUrl: true });
-    if (inlineUrlDetails) inlineUrlDetails.open = false;
-    inlineUrlDetails = null;
-    restoreSelect(statusSelect, params.get("state") || params.get("filter"));
-    restoreSelect(scopeSelect, view === "compound" ? null : params.get("scope"));
-    if (searchInput) searchInput.value = params.get("q") || "";
-    setActiveView(view, { skipPersistView: true, preserveFilters: true, skipSavePrev: true });
-    writeBoardUrl("replaceState");
-    const operationId = params.get("operation_id");
-    if (operationId && (view === "inbox" || view === "infra")) {
-      const target = document.getElementById((view === "inbox" ? "operation-" : "delivery-operation-") + operationId);
-      if (target) {
-        highlightedOperation = target;
-        target.classList.add("operation-target");
-        const drawer = target.closest("details");
-        if (drawer) drawer.open = true;
-        requestAnimationFrame(() => focusAttentionTarget(target.id));
+    restoringUrlSelection = true;
+    try {
+      highlightedOperation?.classList.remove("operation-target");
+      highlightedOperation = null;
+      const params = new URLSearchParams(window.location.search);
+      const urlTask = (params.get("task") || "").trim();
+      const taskParams = ["group_by", "group", "layout", "state", "filter", "scope", "q", "milestone"];
+      const view = params.get("view") || (urlTask || taskParams.some(key => params.has(key)) ? "tasks" : savedView) || "tasks";
+      if (mobileDetail?.open && !params.has("detail") && view === "tasks" && params.get("layout") === "dag" &&
+          urlTask === mobileSheet.dataset.taskId) {
+        closeInspector({ restoreFocus: true, preserveUrl: true });
         return;
       }
-    }
-    if (view === "compound") return;
-    if (urlTask) {
-      const card = findTaskCard(urlTask);
-      const attId = "attention-task-" + (card?.dataset.taskId || urlTask);
-      if (view === "inbox" && document.getElementById(attId)) {
-        requestAnimationFrame(() => focusAttentionTarget(attId));
-      } else if (!isDesktopShell()) {
-        revealTask(findTaskCard(urlTask));
-        inlineUrlDetails = card?.querySelector("details.task-details");
-      } else if (card) {
-        if (view !== "tasks" && (card.classList.contains("hidden") || !["inbox", "goal", "review"].includes(view))) {
-          setActiveView("tasks", { skipPersistView: true });
+      closeInspector({ restoreFocus: false, preserveUrl: true });
+      if (inlineUrlDetails) inlineUrlDetails.open = false;
+      inlineUrlDetails = null;
+      restoreSelect(statusSelect, params.get("state") || params.get("filter"));
+      restoreSelect(scopeSelect, view === "compound" ? null : params.get("scope"));
+      if (searchInput) searchInput.value = params.get("q") || "";
+      setActiveView(view, { skipPersistView: true, preserveFilters: true, skipSavePrev: true });
+      writeBoardUrl("replaceState");
+      const operationId = params.get("operation_id");
+      if (operationId && (view === "inbox" || view === "infra")) {
+        const target = document.getElementById((view === "inbox" ? "operation-" : "delivery-operation-") + operationId);
+        if (target) {
+          highlightedOperation = target;
+          target.classList.add("operation-target");
+          const drawer = target.closest("details");
+          if (drawer) drawer.open = true;
+          requestAnimationFrame(() => focusAttentionTarget(target.id));
+          return;
         }
-        revealTask(card);
       }
-    } else if (!isDesktopShell() && view === "infra") {
-      const drawer = document.querySelector(".infra-drawer");
-      if (drawer) {
-        drawer.open = true;
-        drawer.scrollIntoView({ block: "start" });
-      }
-    } else if (isDesktopShell()) {
-      try {
-        const key = "dcp_ui_restore_inspector:" + activeProjectId;
-        const raw = sessionStorage.getItem(key);
-        if (raw) {
-          sessionStorage.removeItem(key);
-          const saved = JSON.parse(raw);
-          if (saved && saved.tid && Date.now() - Number(saved.at || 0) < 15000) {
-            const card = findTaskCard(saved.tid);
-            if (card) openInspectorForCard(card, card);
+      if (view === "compound") return;
+      if (urlTask) {
+        const card = findTaskCard(urlTask);
+        const attId = "attention-task-" + (card?.dataset.taskId || urlTask);
+        if (view === "inbox" && document.getElementById(attId)) {
+          requestAnimationFrame(() => focusAttentionTarget(attId));
+        } else if (!isDesktopShell()) {
+          revealTask(findTaskCard(urlTask));
+          inlineUrlDetails = card?.querySelector("details.task-details");
+        } else if (card) {
+          if (view !== "tasks" && (card.classList.contains("hidden") || !["inbox", "goal", "review"].includes(view))) {
+            setActiveView("tasks", { skipPersistView: true });
           }
+          revealTask(card);
         }
-      } catch (_) {}
+      } else if (!isDesktopShell() && view === "infra") {
+        const drawer = document.querySelector(".infra-drawer");
+        if (drawer) {
+          drawer.open = true;
+          drawer.scrollIntoView({ block: "start" });
+        }
+      } else if (isDesktopShell()) {
+        try {
+          const key = "dcp_ui_restore_inspector:" + activeProjectId;
+          const raw = sessionStorage.getItem(key);
+          if (raw) {
+            sessionStorage.removeItem(key);
+            const saved = JSON.parse(raw);
+            if (saved && saved.tid && Date.now() - Number(saved.at || 0) < 15000) {
+              const card = findTaskCard(saved.tid);
+              if (card) openInspectorForCard(card, card);
+            }
+          }
+        } catch (_) {}
+      }
+    } finally {
+      restoringUrlSelection = false;
     }
   }
 
@@ -3554,113 +3581,7 @@
 
     const editBtn = target.closest(".js-edit-task");
     if (editBtn) {
-      const pid = editBtn.dataset.project;
-      const tid = editBtn.dataset.task;
-      const dlgEdit = document.getElementById("dlg-edit-task");
-      const formEdit = document.getElementById("form-edit-task");
-      if (!dlgEdit || !formEdit) return;
-      editBtn.disabled = true;
-      try {
-        const resp = await fetch(`/ui/api/projects/${encodeURIComponent(pid)}/tasks/${encodeURIComponent(tid)}/detail`, {
-          headers: { Accept: "application/json" }
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok || !data.task) {
-          throw new Error(data.message || data.error || `HTTP ${resp.status}`);
-        }
-        const t = data.task;
-        const descStatus = String(data.description_status || "empty");
-        const descText = typeof data.description === "string" ? data.description : "";
-        const descSha = String(data.description_cas_sha256 || "");
-        const labelsArr = Array.isArray(t.labels) ? t.labels.map((x) => String(x || "").trim()).filter(Boolean) : [];
-        const depsArr = Array.isArray(t.depends_on) ? t.depends_on.map((x) => String(x || "").trim()).filter(Boolean) : [];
-        const pathsArr = Array.isArray(t.owned_paths) ? t.owned_paths.map((x) => String(x || "").trim()).filter(Boolean) : [];
-        const acArr = Array.isArray(t.acceptance) ? t.acceptance.map((x) => String(x || "").trim()).filter(Boolean) : [];
-        const rawExpAc = Array.isArray(t.exploratory_acceptance) ? t.exploratory_acceptance : [];
-        const expAcArr = rawExpAc.map((x) => String(x || "").trim()).filter(Boolean);
-        formEdit.dataset.project = pid;
-        formEdit.dataset.initRetries = String(t.max_auto_retries);
-        formEdit.elements.max_auto_retries.value = formEdit.dataset.initRetries;
-        formEdit.dataset.initTitle = t.title || "";
-        formEdit.dataset.initPriority = String(t.priority ?? 60);
-        formEdit.dataset.initLabels = JSON.stringify(labelsArr);
-        formEdit.dataset.initDepends = JSON.stringify(depsArr);
-        formEdit.dataset.initPaths = JSON.stringify(pathsArr);
-        formEdit.dataset.initAcceptance = JSON.stringify(acArr);
-        formEdit.dataset.initExploratoryAcceptance = JSON.stringify(expAcArr);
-        formEdit.dataset.initDescription = descStatus === "missing_cas" ? "" : descText;
-        formEdit.dataset.descStatus = descStatus;
-        formEdit.dataset.descSha = descSha;
-        document.getElementById("edit-task-id").value = t.task_id || tid;
-        const localNum = t.local_number;
-        const tidStr = t.task_id || tid;
-        const isSemanticLocalId = /^[A-Z][A-Z0-9]{1,11}-\d+$/.test(tidStr);
-        const idLabel = localNum && !isSemanticLocalId && `T-${localNum}` !== tidStr
-          ? `T-${localNum} (${tidStr})`
-          : tidStr;
-        document.getElementById("edit-task-id-label").textContent = idLabel;
-        document.getElementById("edit-task-title").value = t.title || "";
-        document.getElementById("edit-task-priority").value = String(t.priority ?? 60);
-        const editCatSel = document.getElementById("edit-task-category");
-        if (editCatSel) {
-          const optVals = Array.from(editCatSel.options).map((o) => String(o.value || "").trim()).filter(Boolean);
-          const lblLowerMap = new Map(labelsArr.map((l) => [l.toLowerCase(), l]));
-          let matchedCat = "";
-          for (const ov of optVals) {
-            if (lblLowerMap.has(ov.toLowerCase())) {
-              matchedCat = ov;
-              break;
-            }
-          }
-          editCatSel.value = matchedCat;
-          const otherLabels = labelsArr.filter((label) => label.toLowerCase() !== matchedCat.toLowerCase());
-          const hint = document.getElementById("edit-task-category-hint");
-          editCatSel.onchange = () => hint?.classList.toggle("hidden", !isSemanticLocalId || editCatSel.value === matchedCat);
-          editCatSel.onchange();
-          formEdit.dataset.initCategory = matchedCat;
-          formEdit.dataset.initOtherLabels = JSON.stringify(otherLabels);
-          document.getElementById("edit-task-labels").value = otherLabels.join(", ");
-        } else {
-          formEdit.dataset.initCategory = "";
-          formEdit.dataset.initOtherLabels = JSON.stringify(labelsArr);
-          document.getElementById("edit-task-labels").value = labelsArr.join(", ");
-        }
-        const descInput = document.getElementById("edit-task-description");
-        const descWarn = document.getElementById("edit-task-desc-warn");
-        if (descInput) {
-          if (descStatus === "missing_cas") {
-            descInput.value = "";
-            descInput.placeholder = "当前正文快照不可用；留空保存将保留原引用，输入新内容可覆盖恢复";
-            descWarn?.classList.remove("hidden");
-          } else {
-            descInput.value = descText;
-            descInput.placeholder = "背景、设计约束、接口约定等";
-            descWarn?.classList.add("hidden");
-          }
-        }
-        document.getElementById("edit-task-depends").value = depsArr.join(", ");
-        document.getElementById("edit-task-paths").value = pathsArr.join("\n");
-        document.getElementById("edit-task-acceptance").value = acArr.join("\n");
-        const expAcInput = document.getElementById("edit-task-exploratory-acceptance");
-        if (expAcInput) expAcInput.value = expAcArr.join("\n");
-        document.getElementById("edit-task-reason").value = "";
-        const ghWrap = document.getElementById("edit-task-gh-wrap");
-        const ghLabel = document.getElementById("edit-task-gh-label");
-        const ghChk = document.getElementById("edit-task-sync-gh");
-        const issueNum = t.issue_number || (/^gh-(\d+)$/.test(t.task_id || "") ? Number(t.task_id.slice(3)) : null);
-        ghWrap.classList.toggle("hidden", formEdit.dataset.githubProvider !== "1");
-        ghChk.checked = false;
-        ghLabel.textContent = issueNum ? `同步回写 GitHub Issue #${issueNum}`
-          : t.pending_issue_create ? "重试补建并关联 GitHub Issue" : "同时创建并关联 GitHub Issue";
-        setDialogError("edit-task-error", "");
-        const advanced = formEdit.querySelector("details");
-        if (advanced) advanced.open = false;
-        dlgEdit.showModal();
-      } catch (err) {
-        showToast("加载任务信息失败：" + err.message, true);
-      } finally {
-        editBtn.disabled = false;
-      }
+      await globalThis.__DCP_PRIMARY_UX__?.openEditTaskDialog?.(editBtn, { setDialogError, showToast, applyEditCategoryFields });
       return;
     }
 
@@ -3714,12 +3635,14 @@
         "# 在 Codex 中直接运行。Antigravity 请将 DCP_HARNESS 设为 antigravity；其他工具还需在 claim 命令中加 --owner。",
         `dcp task claim --project ${shellQuote(pid)} --id ${shellQuote(tid)} --harness "\${DCP_HARNESS:-codex}" && dcp task context --project ${shellQuote(pid)} --id ${shellQuote(tid)}`,
       ].join("\n");
-      try {
-        await navigator.clipboard.writeText(cmd);
-        showToast(`已复制 ${tid} 开工指令`, false);
-      } catch (_) {
-        showToast(cmd, false);
-      }
+      await globalThis.__DCP_PRIMARY_UX__?.copyTextWithFallback?.({
+        text: cmd,
+        button: copyBtn,
+        container: copyBtn.closest?.("#inspector-pane, dialog, .details-body"),
+        label: `${tid} 开工指令`,
+        multiline: true,
+        showToast,
+      });
     }
   });
 
@@ -3834,6 +3757,26 @@
     }
   });
 
+  function applyEditCategoryFields(formEdit, editCatSel, labelsArr, isSemanticLocalId) {
+    const optVals = Array.from(editCatSel.options).map((o) => String(o.value || "").trim()).filter(Boolean);
+    const lblLowerMap = new Map(labelsArr.map((l) => [l.toLowerCase(), l]));
+    let matchedCat = "";
+    for (const ov of optVals) {
+      if (lblLowerMap.has(ov.toLowerCase())) {
+        matchedCat = ov;
+        break;
+      }
+    }
+    editCatSel.value = matchedCat;
+    const otherLabels = labelsArr.filter((label) => label.toLowerCase() !== matchedCat.toLowerCase());
+    const hint = document.getElementById("edit-task-category-hint");
+    editCatSel.onchange = () => hint?.classList.toggle("hidden", !isSemanticLocalId || editCatSel.value === matchedCat);
+    editCatSel.onchange();
+    formEdit.dataset.initCategory = matchedCat;
+    formEdit.dataset.initOtherLabels = JSON.stringify(otherLabels);
+    document.getElementById("edit-task-labels").value = otherLabels.join(", ");
+  }
+
   const mergeCategoryAndLabels = (catVal, manualList) => {
     const out = [];
     const seen = new Set();
@@ -3947,6 +3890,8 @@
   if (formEdit) {
     formEdit.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (globalThis.__DCP_PRIMARY_UX__?.canSubmitEditTask && !globalThis.__DCP_PRIMARY_UX__.canSubmitEditTask(formEdit)) return;
+      const submitSeq = formEdit.dataset.editSeq || "";
       const pid = formEdit.dataset.project;
       const fd = new FormData(formEdit);
       const tid = String(fd.get("task_id") || "").trim();
@@ -3996,7 +3941,8 @@
       setDialogError("edit-task-error", "");
       try {
         const res = await patchJson(`/ui/api/projects/${encodeURIComponent(pid)}/tasks/${encodeURIComponent(tid)}`, payload);
-        dlgEdit?.close();
+        const sameDialog = !globalThis.__DCP_PRIMARY_UX__?.isEditDialogCurrent || globalThis.__DCP_PRIMARY_UX__.isEditDialogCurrent(dlgEdit, formEdit, submitSeq);
+        if (sameDialog) dlgEdit?.close();
         const ghSynced = !!(res.github_sync && res.github_sync.synced);
         const nothingToSync = res.github_sync?.reason === "no_github_fields_changed";
         if (syncGh && res.github_sync && !ghSynced && !nothingToSync) {
@@ -4025,9 +3971,15 @@
         showToast(`${summary}${ghNote}`, false);
         scheduleReload(500);
       } catch (err) {
-        setDialogError("edit-task-error", "更新失败：" + err.message);
+        const sameDialog = !globalThis.__DCP_PRIMARY_UX__?.isEditDialogCurrent || globalThis.__DCP_PRIMARY_UX__.isEditDialogCurrent(dlgEdit, formEdit, submitSeq);
+        if (sameDialog) setDialogError("edit-task-error", "更新失败：" + err.message);
+        else showToast(`更新 ${tid} 失败：` + err.message, true);
       } finally {
         unlock();
+        if (formEdit.dataset.loading === "1" || formEdit.dataset.loading === "error") {
+          const submitBtn = formEdit.querySelector?.('button[type="submit"]');
+          if (submitBtn) submitBtn.disabled = true;
+        }
       }
     });
   }
@@ -4184,6 +4136,7 @@
       statusVal !== "all" ||
       (scopeSelect && !scopeSelect.disabled && scopeVal !== "all") ||
       q.length > 0;
+    document.body.dataset.subFiltering = isSubFiltering ? "1" : "0";
     const matchedIds = new Set();
     for (const card of cards) {
       const bucket = card.dataset.statusBucket || "";

@@ -2675,5 +2675,279 @@ console.log("ALL_UI179_LAYOUT_CHECKS_PASSED");
     assert "ALL_UI179_LAYOUT_CHECKS_PASSED" in proc.stdout
 
 
+def test_dag_scope_focus_aria_pressed_and_desktop_fit_all_unclamped() -> None:
+    """UI-220 (Fixes 6 & 7): DAG scope aria-pressed + keyboard focus preservation, desktop Fit All unclamped & smooth + zoom."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js unavailable")
+    dag_js_path = Path(__file__).resolve().parents[1] / "src/dcp/server/ui/assets/dag.js"
+    script = r"""
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+
+class FakeEl {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.parentElement = null;
+    this.dataset = {};
+    this.attributes = {};
+    this.listeners = new Map();
+    this._text = "";
+    this.open = false;
+    this.hidden = false;
+    this.value = "";
+    this.style = {};
+    const classes = new Set();
+    this._classes = classes;
+    this.classList = {
+      add: (...ns) => ns.forEach((n) => n && classes.add(n)),
+      remove: (...ns) => ns.forEach((n) => classes.delete(n)),
+      toggle: (n, on) => (on === undefined ? (classes.has(n) ? classes.delete(n) : classes.add(n)) : (on ? classes.add(n) : classes.delete(n))),
+      contains: (n) => classes.has(n),
+    };
+  }
+  get className() { return [...this._classes].join(" "); }
+  set className(s) { this._classes.clear(); for (const n of String(s || "").split(/\s+/)) if (n) this._classes.add(n); }
+  set textContent(t) { this._text = String(t ?? ""); this.children = []; }
+  get textContent() { return (this._text || "") + this.children.map((c) => c.textContent || "").join(""); }
+  append(...els) {
+    for (const el of els) {
+      if (el instanceof FakeEl) { el.parentElement = this; this.children.push(el); }
+      else if (el !== null && el !== undefined) { this._text = (this._text || "") + String(el); }
+    }
+  }
+  appendChild(el) { this.append(el); return el; }
+  prepend(...els) {
+    for (const el of [...els].reverse()) {
+      if (el instanceof FakeEl) { el.parentElement = this; this.children.unshift(el); }
+    }
+  }
+  remove() {
+    if (!this.parentElement) return;
+    const idx = this.parentElement.children.indexOf(this);
+    if (idx >= 0) this.parentElement.children.splice(idx, 1);
+    this.parentElement = null;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  setAttribute(k, v) {
+    this.attributes[k] = String(v);
+    if (k === "class") this.className = v;
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this.dataset[camel] = String(v);
+    }
+  }
+  getAttribute(k) {
+    if (k in this.attributes) return this.attributes[k];
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      if (camel in this.dataset) return this.dataset[camel];
+    }
+    return null;
+  }
+  removeAttribute(k) { delete this.attributes[k]; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatchClick() {
+    for (const fn of (this.listeners.get("click") || [])) {
+      fn({ target: this, preventDefault() {}, stopPropagation() {} });
+    }
+  }
+  focus() { global.document.activeElement = this; }
+  getBoundingClientRect() {
+    if (this._rect) return this._rect;
+    return { left: 0, right: 600, top: 0, bottom: 500, width: 600, height: 500 };
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (sel === "#mobile-dag" && cur.id === "mobile-dag") return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  *descendants() {
+    for (const c of this.children) {
+      if (c instanceof FakeEl) { yield c; yield* c.descendants(); }
+    }
+  }
+  querySelectorAll(sel) {
+    if (sel.startsWith(".")) return [...this.descendants()].filter((e) => e.classList.contains(sel.slice(1)));
+    const attrM = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(sel);
+    if (attrM) {
+      return [...this.descendants()].filter((e) => {
+        const val = e.getAttribute(attrM[1]);
+        return attrM[2] === undefined ? val !== null : val === attrM[2];
+      });
+    }
+    return [];
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+global.window = global;
+global.innerWidth = 1280;
+global.addEventListener = () => {};
+global.removeEventListener = () => {};
+global.requestAnimationFrame = (fn) => fn();
+global.ResizeObserver = class { observe() {} disconnect() {} };
+global.CSS = { escape: (s) => s };
+
+const searchInput = new FakeEl("input", "task-search");
+const body = Object.assign(new FakeEl("body"), { dataset: { activeProject: "demo", view: "tasks" } });
+const byId = new Map([["task-search", searchInput]]);
+global.document = {
+  documentElement: new FakeEl("html"),
+  body,
+  activeElement: null,
+  getElementById: (id) => byId.get(id) || null,
+  createElement: (tag) => new FakeEl(tag),
+  createElementNS: (_ns, tag) => new FakeEl(tag),
+  addEventListener: () => {},
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+
+eval(fs.readFileSync(process.argv[1].replace(/dag\.js$/, "time.js"), "utf8"));
+eval(fs.readFileSync(process.argv[1], "utf8"));
+const dag = global.__DCP_DAG__;
+assert(dag && typeof dag.createController === "function");
+
+// Build a wide graph: 18 two-node components + 1 completed upstream dep so world width >> 4000px in 600px viewport
+const cards = [];
+function addCard(id, state, deps, bucket) {
+  const el = new FakeEl("article");
+  el.classList.add("task-card");
+  el.dataset = {
+    taskId: id,
+    idText: id,
+    title: "Task " + id,
+    state,
+    statusBucket: bucket || (state === "done" ? "done" : "ready"),
+    bucketLabel: state === "done" ? "已完成" : "待开发",
+    bucketCls: state === "done" ? "st-done" : "st-ready",
+    prio: "P2",
+    prioCls: "prio-p2",
+    prioNum: "60",
+    scope: "other",
+    depends: JSON.stringify(deps),
+    search: id.toLowerCase(),
+    rework: "0",
+    isRework: "0",
+    isTerminal: state === "done" ? "1" : "0",
+  };
+  cards.push(el);
+}
+addCard("DONE-PRE", "done", [], "done");
+for (let i = 1; i <= 18; i++) {
+  const a = `C${i}-A`;
+  const b = `C${i}-B`;
+  addCard(a, "ready", i === 1 ? ["DONE-PRE"] : [], "ready");
+  addCard(b, "pending", [a], "pending");
+}
+
+const mount = new FakeEl("section", "dag-board");
+const ctrl = dag.createController({
+  container: mount,
+  cards,
+  onSelect: () => {},
+  onClearSelection: () => {},
+});
+ctrl.render({ view: "tasks", isSubFiltering: false, statusVal: "all", matchedIds: null, searchQuery: "" });
+
+// ── Fix 6: aria-pressed & keyboard focus preservation on scope buttons ──
+const getScopeBtns = () => mount.querySelectorAll("[data-dag-scope]");
+let scopeBtns = getScopeBtns();
+assert.equal(scopeBtns.length, 3);
+assert.equal(scopeBtns.find((b) => b.dataset.dagScope === "open").getAttribute("aria-pressed"), "true");
+assert.equal(scopeBtns.find((b) => b.dataset.dagScope === "open_deps").getAttribute("aria-pressed"), "false");
+assert.equal(scopeBtns.find((b) => b.dataset.dagScope === "all").getAttribute("aria-pressed"), "false");
+
+// Focus "open_deps" and activate it -> toolbar rebuilds, focus MUST stay on new "open_deps" button with aria-pressed="true"
+const openDepsBefore = scopeBtns.find((b) => b.dataset.dagScope === "open_deps");
+openDepsBefore.focus();
+assert.equal(document.activeElement, openDepsBefore);
+openDepsBefore.dispatchClick();
+
+scopeBtns = getScopeBtns();
+const openDepsAfter = scopeBtns.find((b) => b.dataset.dagScope === "open_deps");
+assert.notEqual(openDepsAfter, openDepsBefore, "renderToolbar rebuilt the button DOM node");
+assert.equal(document.activeElement, openDepsAfter, "Focus must be restored to newly rendered [data-dag-scope] button");
+assert.equal(openDepsAfter.getAttribute("aria-pressed"), "true");
+assert.equal(scopeBtns.find((b) => b.dataset.dagScope === "open").getAttribute("aria-pressed"), "false");
+assert.equal(scopeBtns.find((b) => b.dataset.dagScope === "all").getAttribute("aria-pressed"), "false");
+
+// Must NOT steal focus when search input is focused
+searchInput.focus();
+ctrl.render({ view: "tasks", isSubFiltering: false, statusVal: "all", matchedIds: null, searchQuery: "" });
+assert.equal(document.activeElement, searchInput, "renderToolbar must not steal focus from search input");
+
+// Must NOT steal focus when a graph node is focused
+const firstNode = mount.querySelector(".dag-node");
+assert(firstNode, "Expected rendered .dag-node");
+firstNode.focus();
+ctrl.render({ view: "tasks", isSubFiltering: false, statusVal: "all", matchedIds: null, searchQuery: "" });
+assert.equal(document.activeElement, firstNode, "renderToolbar must not steal focus from graph node");
+
+// ── Fix 7: Desktop Fit All unclamped below 0.2 + continuous + zoom + 100% reset ──
+// Initial load keeps readable scale (>= 0.76)
+const initPose = ctrl.cameraPose();
+assert(initPose.scale >= 0.76, `Initial desktop scale must remain readable (>=0.76), got ${initPose.scale}`);
+
+// Verify world is genuinely wider than 5x viewport (so fit scale < 0.2)
+const svgEl = mount.querySelector(".dag-svg");
+assert(svgEl, "Expected .dag-svg");
+const fitBtn = [...mount.descendants()].find((el) => el.tagName === "BUTTON" && el.textContent === "适配全图");
+assert(fitBtn, "Expected desktop 适配全图 button");
+fitBtn.dispatchClick();
+
+const fitPose = ctrl.cameraPose();
+assert(fitPose.scale > 0 && fitPose.scale < 0.2, `Wide graph Fit All must not clamp at 0.2 (got ${fitPose.scale})`);
+
+// Zoom in with "+" from below 0.2 must zoom smoothly upward (fitPose.scale * 1.22), NOT jump discontinuously to 0.2
+const zoomInBtn = [...mount.descendants()].find((el) => el.tagName === "BUTTON" && el.textContent === "+");
+assert(zoomInBtn, "Expected + zoom button");
+zoomInBtn.dispatchClick();
+const step1Pose = ctrl.cameraPose();
+const expectedStep1 = fitPose.scale * 1.22;
+assert(
+  Math.abs(step1Pose.scale - expectedStep1) < 1e-4,
+  `+ zoom from ${fitPose.scale} should advance smoothly to ${expectedStep1}, got ${step1Pose.scale}`
+);
+assert(step1Pose.scale > fitPose.scale, "+ zoom must increase scale monotonically");
+if (expectedStep1 < 0.2) {
+  assert(step1Pose.scale < 0.2, "Must not jump discontinuously to 0.2 when fitScale * 1.22 < 0.2");
+}
+
+// Trackpad pinch wheel zoom from scale < 0.2 also stays smooth without jumping to 0.2
+const pinchUp = dag._computeWheelAction({ ctrlKey: true, deltaMode: 0, deltaX: 0, deltaY: -10 }, 0.12);
+assert.equal(pinchUp.kind, "zoom");
+assert(pinchUp.nextScale > 0.12 && pinchUp.nextScale < 0.2, `Pinch from 0.12 must stay smooth (<0.2), got ${pinchUp.nextScale}`);
+
+// 100% reset button still resets cleanly to 1.0
+const resetBtn = mount.querySelector(".dag-zoom-val");
+assert(resetBtn, "Expected .dag-zoom-val reset button");
+resetBtn.dispatchClick();
+assert(Math.abs(ctrl.cameraPose().scale - 1.0) < 1e-4, `100% reset must restore scale=1.0, got ${ctrl.cameraPose().scale}`);
+
+console.log("ALL_UI220_DAG_CHECKS_PASSED");
+"""
+    proc = subprocess.run([node_bin, "-e", script, str(dag_js_path)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"UI-220 DAG UX tests failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "ALL_UI220_DAG_CHECKS_PASSED" in proc.stdout
+
+
+
 
 

@@ -5,8 +5,13 @@ from __future__ import annotations
 import html as html_lib
 import re
 
-from dcp.server.ui import ASSETS, UI_CSS, render_task_details_html
-from dcp.server.ui.md_frontmatter import render_markdown_frontmatter_html, split_markdown_frontmatter
+from dcp.server.ui import ASSETS, UI_CSS, render_board_page, render_task_details_html
+from dcp.server.ui.md_frontmatter import (
+    build_issue_task_map,
+    frontmatter_issue_task_map,
+    render_markdown_frontmatter_html,
+    split_markdown_frontmatter,
+)
 
 
 def _base_task(task_id: str = "CORE-100") -> dict:
@@ -74,10 +79,15 @@ def test_trailing_metadata_block_renders_card_before_prose_and_preserves_raw_sou
     assert "优先级" in html
     assert '<span class="badge prio-p1 fm-prio-badge">P1</span>' in html
     assert "前置依赖" in html
-    assert 'data-jump-task-id="gh-2278"' in html and ">#2278</button>" in html
-    assert 'data-jump-task-id="gh-2279"' in html and ">#2279</button>" in html
-    assert 'data-jump-task-id="CORE-80"' in html and ">CORE-80</button>" in html
-    assert 'data-jump-task-id="OPS-95"' in html and ">OPS-95</button>" in html
+    assert '<a href="?view=tasks&amp;task=gh-2278"' in html
+    assert 'data-jump-task-id="gh-2278" data-dep-issue="2278"' in html and ">#2278</a>" in html
+    # Unmapped #2279 preserves structured #2279 instead of blindly guessing gh-2279
+    assert '<a href="?view=tasks&amp;task=%232279"' in html
+    assert 'data-jump-task-id="#2279" data-dep-issue="2279"' in html and ">#2279</a>" in html
+    assert '<a href="?view=tasks&amp;task=CORE-80"' in html
+    assert 'data-jump-task-id="CORE-80"' in html and ">CORE-80</a>" in html
+    assert '<a href="?view=tasks&amp;task=OPS-95"' in html
+    assert 'data-jump-task-id="OPS-95"' in html and ">OPS-95</a>" in html
     # State awareness from task_state_map applies subtle done/wait chip classes
     assert 'js-jump-task chip-dep-done" data-jump-task-id="gh-2278"' in html
     assert 'js-jump-task chip-dep-wait" data-jump-task-id="CORE-80"' in html
@@ -145,8 +155,10 @@ def test_leading_yaml_frontmatter_with_lists_and_all_known_labels() -> None:
     for expected_label in ("优先级", "前置依赖", "涉及路径", "标签", "里程碑", "轨道", "目标", "状态", "负责人", "reviewer"):
         assert f'<span class="fm-label">{expected_label}</span>' in html
     assert '<span class="badge prio-p0 fm-prio-badge">P0</span>' in html
-    assert 'data-jump-task-id="gh-101"' in html and ">#101</button>" in html
-    assert 'data-jump-task-id="RESEARCH-80"' in html and ">RESEARCH-80</button>" in html
+    assert 'href="?view=tasks&amp;task=%23101"' in html
+    assert 'data-jump-task-id="#101" data-dep-issue="101"' in html and ">#101</a>" in html
+    assert 'href="?view=tasks&amp;task=RESEARCH-80"' in html
+    assert 'data-jump-task-id="RESEARCH-80"' in html and ">RESEARCH-80</a>" in html
     assert '<code class="path-chip fm-path-chip">src/ui/a.py</code>' in html
     assert '<span class="chip fm-label-chip">domain:ui</span>' in html
     assert '<span class="chip fm-label-chip">scope:gate</span>' in html
@@ -169,9 +181,10 @@ def test_leading_plain_bold_and_bullet_metadata_with_decorative_hr() -> None:
     assert [e.key for e in entries] == ["priority", "depends_on", "owned_paths", "labels"]
     assert body == "## 正文说明\n这里是正文。"
 
-    fm_html = render_markdown_frontmatter_html(entries)
+    fm_html = render_markdown_frontmatter_html(entries, issue_task_map={300: "CORE-300"})
     assert '<span class="badge prio-p2 fm-prio-badge">P2</span>' in fm_html
-    assert 'data-jump-task-id="gh-300"' in fm_html
+    assert 'href="?view=tasks&amp;task=CORE-300"' in fm_html
+    assert 'data-jump-task-id="CORE-300" data-dep-issue="300"' in fm_html
     assert 'data-jump-task-id="OPS-12"' in fm_html
     assert '<code class="path-chip fm-path-chip">src/app.py</code>' in fm_html
     assert '<span class="chip fm-label-chip">domain:core</span>' in fm_html
@@ -201,7 +214,7 @@ def test_long_dependency_and_path_lists_collapse_with_overflow_toggle() -> None:
     assert "+ 其余 2 条路径" in html
     assert '<span class="fm-count">6</span>' in html
     # All jump IDs still exist inside the card (both visible and overflow)
-    assert 'data-jump-task-id="gh-2200"' in html
+    assert 'data-jump-task-id="#2200" data-dep-issue="2200"' in html
     assert 'data-jump-task-id="PIPE-9"' in html
     assert '<code class="path-chip fm-path-chip">src/mod_5/file_5.py</code>' in html
 
@@ -221,7 +234,8 @@ def test_github_issue_snapshot_and_metadata_only_description() -> None:
     )
     assert issue_html.index('class="detail-md-frontmatter"') < issue_html.index('class="detail-markdown md-body"')
     assert '<span class="badge prio-p3 fm-prio-badge">P3</span>' in issue_html
-    assert 'data-jump-task-id="gh-42"' in issue_html
+    assert 'data-jump-task-id="#42" data-dep-issue="42"' in issue_html
+    assert 'href="?view=tasks&amp;task=%2342"' in issue_html
     assert "Priority: P3" not in _extract_markdown_body(issue_html)
     assert _extract_textarea_raw(issue_html) == issue_md
 
@@ -274,7 +288,7 @@ def test_xss_escaping_and_strict_csp_in_frontmatter() -> None:
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in fm_html
     assert "&lt;script&gt;evil()&lt;/script&gt;" in fm_html
     assert "&lt;b onmouseover=&quot;x&quot;&gt;lbl&lt;/b&gt;" in fm_html
-    assert 'data-jump-task-id="gh-12"' in fm_html
+    assert 'data-jump-task-id="#12" data-dep-issue="12"' in fm_html
     assert 'data-jump-task-id="CORE-9"' in fm_html
 
 
@@ -372,3 +386,59 @@ def test_modular_frontmatter_css_loaded_into_ui_assets() -> None:
     assert ".fm-grid" in UI_CSS
     assert ".fm-item-wide" in UI_CSS
     assert "white-space: nowrap;" in UI_CSS
+
+
+def test_hash_issue_depends_resolves_to_actual_internal_task_id_and_keeps_explicit_gh_id() -> None:
+    raw_md = (
+        "依赖解析校验。\n\n"
+        "Priority: P1\n"
+        "Depends on: #42, gh-42, #999\n"
+    )
+    tasks = [
+        {"task_id": "A", "title": "Consumer", "state": "ready", "priority": 30, "depends_on": [], "context": {"labels": [], "description_excerpt": raw_md}},
+        {"task_id": "B", "title": "Provider issue", "state": "done", "priority": 30, "depends_on": [], "context": {"labels": [], "issue_number": 42}},
+    ]
+    issue_map = build_issue_task_map(tasks)
+    assert issue_map == {42: "B"}
+
+    # Explicit issue_task_map resolves #42 -> B (done) while keeping explicit gh-42 literal
+    entries, _ = split_markdown_frontmatter(raw_md)
+    fm_html = render_markdown_frontmatter_html(
+        entries,
+        task_state_map={"A": "ready", "B": "done"},
+        issue_task_map=issue_map,
+    )
+    assert '<a href="?view=tasks&amp;task=B" class="chip fm-dep-chip js-jump-task chip-dep-done" data-jump-task-id="B" data-dep-issue="42"' in fm_html
+    assert '>#42</a>' in fm_html
+    assert '<a href="?view=tasks&amp;task=gh-42" class="chip fm-dep-chip js-jump-task" data-jump-task-id="gh-42"' in fm_html
+    assert '>gh-42</a>' in fm_html
+    assert 'data-jump-task-id="gh-42" data-dep-issue=' not in fm_html
+    assert '<a href="?view=tasks&amp;task=%23999" class="chip fm-dep-chip js-jump-task" data-jump-task-id="#999" data-dep-issue="999"' in fm_html
+    assert 'data-jump-task-id="gh-999"' not in fm_html
+
+    # Context-bound frontmatter_issue_task_map propagates through render_task_details_html
+    with frontmatter_issue_task_map(issue_map):
+        det_html = render_task_details_html(
+            tasks[0],
+            active_pid="demo",
+            task_state_map={"A": "ready", "B": "done"},
+            description_info={"status": "complete", "text": raw_md},
+        )
+    assert '<a href="?view=tasks&amp;task=B" class="chip fm-dep-chip js-jump-task chip-dep-done" data-jump-task-id="B" data-dep-issue="42"' in det_html
+
+    # Full board SSR via cards.py attaches data-issue-number + #42 alias and resolves inline frontmatter #42 -> B
+    board_html = render_board_page(
+        projects=[{"project_id": "demo", "repository_slug": "org/demo"}],
+        active_project={"project_id": "demo", "repository_slug": "org/demo"},
+        tasks=tasks,
+        progress={"total": 2, "by_state": {"ready": 1, "done": 1}},
+        ready_next_ids={"A"},
+        operations=[],
+        health={},
+    )
+    assert 'data-task-id="B"' in board_html
+    assert 'data-issue-number="42"' in board_html
+    assert 'data-aliases="#42"' in board_html
+    assert '<a href="?view=tasks&amp;task=B" class="chip fm-dep-chip js-jump-task chip-dep-done" data-jump-task-id="B" data-dep-issue="42"' in board_html
+    assert 'data-jump-task-id="gh-42"' in board_html
+

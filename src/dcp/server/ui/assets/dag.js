@@ -37,7 +37,7 @@
       const clampedDy = Math.max(-PINCH_MAX_STEP_PX, Math.min(PINCH_MAX_STEP_PX, dy));
       const factor = Math.exp(-clampedDy * PINCH_ZOOM_SENSITIVITY);
       const base = Number.isFinite(currentScale) && currentScale > 0 ? currentScale : 1;
-      const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, base * factor));
+      const nextScale = Math.max(Math.min(MIN_SCALE, base), Math.min(MAX_SCALE, base * factor));
       return { kind: "zoom", factor, nextScale };
     }
     let panDx = -dx;
@@ -2715,8 +2715,8 @@
       if (!box) return;
       const vis = getVisibleCanvasRect();
       const pad = 28;
-      const sx = (vis.width - pad * 2) / Math.max(1, box.w);
-      const sy = (vis.height - pad * 2) / Math.max(1, box.h);
+      const sx = Math.max(1, vis.width - pad * 2) / Math.max(1, box.w);
+      const sy = Math.max(1, vis.height - pad * 2) / Math.max(1, box.h);
       let s = Math.min(sx, sy);
       if (typeof maxScaleCap === "number") s = Math.min(s, maxScaleCap);
       if (typeof minScaleFloor === "number") s = Math.max(s, minScaleFloor);
@@ -3580,6 +3580,8 @@
     }
 
     function renderToolbar(model, compFrames) {
+      const ae = typeof document !== "undefined" ? document.activeElement : null;
+      const focusedScope = ae && (typeof toolbarEl.contains !== "function" || toolbarEl.contains(ae)) ? (ae.dataset?.dagScope || ae.getAttribute?.("data-dag-scope") || null) : null;
       toolbarEl.textContent = "";
 
       const backGroupLink = opts.getBackGroupLink ? opts.getBackGroupLink() : opts.backGroupLink;
@@ -3596,19 +3598,18 @@
       scopeGroup.className = "dag-seg-group";
       scopeGroup.setAttribute("role", "group");
       scopeGroup.setAttribute("aria-label", "依赖图节点范围");
-      const scopes = [
-        ["open", "仅未完成"],
-        ["open_deps", "含已完成前置"],
-        ["all", "全部"],
-      ];
+      const scopes = [["open", "仅未完成"], ["open_deps", "含已完成前置"], ["all", "全部"]];
+      let restoreScopeBtn = null;
       for (const [k, label] of scopes) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "dag-seg-btn" + (state.scopeMode === k ? " is-active" : "");
         btn.dataset.dagScope = k;
+        btn.setAttribute("aria-pressed", state.scopeMode === k ? "true" : "false");
         btn.textContent = label;
         btn.addEventListener("click", () => setScopeMode(k));
         scopeGroup.appendChild(btn);
+        if (focusedScope === k) restoreScopeBtn = btn;
       }
       toolbarEl.appendChild(scopeGroup);
 
@@ -3769,7 +3770,7 @@
         fitBtn.title = "缩放画布以完整查看所有连通分量";
         fitBtn.addEventListener("click", () => {
           if (state.world) {
-            fitBox({ x: 0, y: 0, w: state.world.width, h: state.world.height }, 1.0, mobile() ? 0 : MIN_SCALE);
+            fitBox({ x: 0, y: 0, w: state.world.width, h: state.world.height }, 1.0, 0);
           }
         });
         const camera = document.createElement("div");
@@ -3895,6 +3896,7 @@
         }
         toolbarEl.prepend(options);
       }
+      if (restoreScopeBtn) restoreScopeBtn.focus?.({ preventScroll: true });
     }
 
     function zoomByFactor(factor, clientX, clientY) {
@@ -3903,7 +3905,7 @@
       const vis = getVisibleCanvasRect();
       const cx = typeof clientX === "number" ? clientX - rect.left : vis.width / 2;
       const cy = typeof clientY === "number" ? clientY - rect.top : vis.height / 2;
-      const floor = mobile() ? Math.min(MIN_SCALE, state.scale) : MIN_SCALE;
+      const floor = Math.min(MIN_SCALE, state.scale);
       const nextScale = Math.max(floor, Math.min(MAX_SCALE, state.scale * factor));
       const ratio = nextScale / state.scale;
       let nextTx = cx - (cx - state.tx) * ratio;
@@ -4491,7 +4493,7 @@
         if (!inSafariGesture || pointers.size >= 2) return;
         const rawScale = Number(e.scale);
         if (!Number.isFinite(rawScale) || rawScale <= 0 || !(state.scale > 0)) return;
-        const targetScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, gestureStartScale * rawScale));
+        const targetScale = Math.max(Math.min(MIN_SCALE, gestureStartScale), Math.min(MAX_SCALE, gestureStartScale * rawScale));
         const hasPt = Number.isFinite(e.clientX) && Number.isFinite(e.clientY) && (e.clientX !== 0 || e.clientY !== 0);
         zoomByFactor(targetScale / state.scale, hasPt ? e.clientX : undefined, hasPt ? e.clientY : undefined);
       }, { passive: false });

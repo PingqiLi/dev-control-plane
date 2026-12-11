@@ -1,0 +1,100 @@
+/* Primary Workspace & Inspector UX Polish (Strict CSP, Light & Dark themes, Domain-neutral)
+ * Auto-appended after settings.css by static.py. */
+
+/* Frontmatter Depends-on links: render as interactive chips without link underline */
+.detail-md-frontmatter a.fm-dep-chip {
+  text-decoration: none;
+  cursor: pointer;
+}
+
+/* 1. Edit-task modal loading state */
+.edit-task-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+#dlg-edit-task.is-loading .field {
+  opacity: 0.65;
+}
+
+/* 4. Narrow-viewport (<=959px) Inbox: keep search/filter/clear toolbar & empty reset banner reachable
+ * when decisions, blocked heads, or active URL/sub-filters exist; collapse only the empty task list. */
+@media (max-width: 959px) {
+  body[data-view="inbox"][data-manual-count="0"][data-attention-count]:not([data-attention-count="0"]) .slot-tasks,
+  body[data-view="inbox"][data-manual-count="0"][data-blocked-heads-count]:not([data-blocked-heads-count="0"]) .slot-tasks,
+  body[data-view="inbox"][data-manual-count="0"][data-sub-filtering="1"] .slot-tasks {
+    display: block;
+  }
+  body[data-view="inbox"][data-manual-count="0"] .slot-tasks > #list-board,
+  body[data-view="inbox"][data-manual-count="0"] .slot-tasks > #kanban-board,
+  body[data-view="inbox"][data-manual-count="0"] .slot-tasks > #dag-board,
+  body[data-view="inbox"][data-manual-count="0"] .slot-tasks > #board-group-bar,
+  body[data-view="inbox"][data-manual-count="0"] .slot-tasks > #project-empty {
+    display: none;
+  }
+}
+
+/* 5. Overlay inspector drawer at 960px..1319px (e.g. 1280x800): start below 50px .main-header
+ * so layout switches and "+ 新建" remain directly clickable in Light & Dark themes. */
+@media (min-width: 960px) and (max-width: 1319px) {
+  body[data-inspector-open="1"] .inspector-pane {
+    top: var(--topbar-height, 50px);
+    bottom: 0;
+    height: auto;
+    max-height: calc(100dvh - var(--topbar-height, 50px));
+  }
+}
+
+/* 8. Inspector ID copy button & selectable read-only clipboard fallback box */
+#inspector-id {
+  gap: 6px;
+}
+.inspector-copy-id-btn {
+  padding: 2px 7px;
+  min-height: 22px;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.inspector-copy-id-btn.is-copied,
+.js-copy-worker-cmd.is-copied {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: var(--accent-soft);
+}
+.dcp-copy-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: var(--surface-subtle);
+}
+.dcp-copy-fallback-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dcp-copy-fallback-hint {
+  font-size: 12px;
+  color: var(--text-strong);
+  font-weight: 500;
+}
+.dcp-copy-fallback-field {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--surface-elevated);
+  color: var(--text-strong);
+  resize: vertical;
+}

@@ -41,6 +41,7 @@ from .common import (
 from .task_tree import GoalNavigation
 from .category_progress import resolve_domain_group as _resolve_domain_group
 from .details import WAIVER_LABELS, active_waiver_badge, render_task_details_html
+from .md_frontmatter import build_issue_task_map, frontmatter_issue_task_map
 
 
 DECISION_CONSEQUENCES = {
@@ -548,12 +549,8 @@ def _compute_task_card_meta(
         t,
         lease_acquired_by_tid=lease_acquired_by_tid,
     )
-    claimed_at_attr = (
-        f"{claimed_at_ts:.3f}".rstrip("0").rstrip(".") if claimed_at_ts is not None else ""
-    )
-    elapsed_txt = (
-        _fmt_elapsed_short(ts_now - claimed_at_ts) if claimed_at_ts is not None else ""
-    )
+    claimed_at_attr = f"{claimed_at_ts:.3f}".rstrip("0").rstrip(".") if claimed_at_ts is not None else ""
+    elapsed_txt = _fmt_elapsed_short(ts_now - claimed_at_ts) if claimed_at_ts is not None else ""
     if tid in depends_on_map:
         card_deps = [
             d
@@ -607,7 +604,7 @@ def _compute_task_card_meta(
     local_number = t.get("local_number") or ctx.get("local_number")
     number_alias = f"T-{local_number}" if local_number else ""
     aliases = " ".join(
-        str(a) for a in dict.fromkeys((number_alias, short_id_tok, *(ctx.get("legacy_task_ids") or ()))) if a
+        str(a) for a in dict.fromkeys((issue_tok, number_alias, short_id_tok, *(ctx.get("legacy_task_ids") or ()))) if a
     )
     search_blob = " ".join(
         part
@@ -666,6 +663,7 @@ def _compute_task_card_meta(
         "prioCls": p_cls,
         "prioNum": str(prio_num),
         "idText": id_plain,
+        "issueNumber": str(issue_num) if issue_num else "",
         "issueUrl": issue_url,
         "age": age_txt,
         "escalatedKind": esc_kind,
@@ -819,6 +817,7 @@ def render_task_groups(
     patrol_by_tid = index_patrol_findings_by_task(patrol_state if patrol_enabled else None)
     eff_group_by = group_by if group_by in ("status", "milestone", "domain") else "status"
     t_by_id = tasks_by_id if tasks_by_id is not None else {str(t["task_id"]): t for t in tasks}
+    issue_task_map = build_issue_task_map(list(t_by_id.values()))
     navigation = GoalNavigation(goal_cat, t_by_id)
     dep_graph = dependency_graph if isinstance(dependency_graph, dict) else {}
     depends_on_map: dict[str, list[str]] = {
@@ -1068,19 +1067,20 @@ def render_task_groups(
         if lazy_details:
             inner_details = '<p class="muted">展开加载详情…</p>'
         else:
-            inner_details = render_task_details_html(
-                t, bottlenecks=patrol_by_tid.get(tid, ()),
-                active_pid=active_pid,
-                task_state_map=task_state_map,
-                navigation=navigation,
-                node_code_by_id=node_code_by_id,
-                human_signoff_ids=human_signoff_set,
-                status_label=b_lbl,
-                now=ts_now,
-                lease_acquired_by_tid=lease_acquired_by_tid,
-                pre_land_review_enabled=pre_land_review_enabled,
-                scored_catalog=scored_catalog,
-            )
+            with frontmatter_issue_task_map(issue_task_map):
+                inner_details = render_task_details_html(
+                    t, bottlenecks=patrol_by_tid.get(tid, ()),
+                    active_pid=active_pid,
+                    task_state_map=task_state_map,
+                    navigation=navigation,
+                    node_code_by_id=node_code_by_id,
+                    human_signoff_ids=human_signoff_set,
+                    status_label=b_lbl,
+                    now=ts_now,
+                    lease_acquired_by_tid=lease_acquired_by_tid,
+                    pre_land_review_enabled=pre_land_review_enabled,
+                    scored_catalog=scored_catalog,
+                )
         # Even a small board with inline task text fetches live correspondence on first open.
         details_markup = (
             f'<details class="task-details" data-lazy-detail="1" '
@@ -1135,7 +1135,7 @@ def render_task_groups(
         )
 
         return f"""
-<article class="task-card" tabindex="0" data-task-id="{_esc(ds["taskId"])}" data-state="{_esc(ds["state"])}" data-block-kind="{_esc(ds["blockKind"])}" data-aliases="{_esc(ds["aliases"])}" data-status-bucket="{_esc(ds["statusBucket"])}" data-bucket-label="{_esc(ds["bucketLabel"])}" data-bucket-cls="{_esc(ds["bucketCls"])}" data-scope="{_esc(ds["scope"])}" data-search="{_esc(ds["search"])}" data-title="{_esc(ds["title"])}" data-prio="{_esc(ds["prio"])}" data-prio-cls="{_esc(ds["prioCls"])}" data-prio-num="{_esc(ds["prioNum"])}" data-id-text="{_esc(ds["idText"])}" data-issue-url="{_esc(ds["issueUrl"])}" data-age="{_esc(ds["age"])}" data-escalated-kind="{_esc(ds["escalatedKind"])}" data-harness="{_esc(ds["harness"])}" data-owner="{_esc(ds["owner"])}" data-active-harness="{_esc(ds["activeHarness"])}" data-assignee="{_esc(ds["assignee"])}" data-lease-expired="{_esc(ds["leaseExpired"])}" data-claimed-at="{_esc(ds["claimedAt"])}" data-elapsed="{_esc(ds["elapsed"])}" data-elapsed-approx="{_esc(ds["elapsedApprox"])}" data-depends="{_esc(ds["depends"])}" data-ready-next="{_esc(ds["readyNext"])}" data-blocked-reason="{_esc(ds["blockedReason"])}" data-esc-reason="{_esc(ds["escReason"])}" data-rework="{_esc(ds["rework"])}" data-is-rework="{_esc(ds["isRework"])}" data-is-terminal="{_esc(ds["isTerminal"])}" data-env="{_esc(ds["env"])}" data-goal-tip="{_esc(ds["goalTip"])}" data-dag-highlight="{_esc(ds["dagHighlight"])}" data-dag-highlight-label="{_esc(ds["dagHighlightLabel"])}" data-patrol-tip="{_esc(ds["patrolTip"])}" data-preland-status="{_esc(ds["prelandStatus"])}" data-preland-label="{_esc(ds["prelandLabel"])}" data-preland-tip="{_esc(ds["prelandTip"])}" data-task-version="{_esc(ds["taskVersion"])}">
+<article class="task-card" tabindex="0" data-task-id="{_esc(ds["taskId"])}" data-state="{_esc(ds["state"])}" data-block-kind="{_esc(ds["blockKind"])}" data-aliases="{_esc(ds["aliases"])}" data-status-bucket="{_esc(ds["statusBucket"])}" data-bucket-label="{_esc(ds["bucketLabel"])}" data-bucket-cls="{_esc(ds["bucketCls"])}" data-scope="{_esc(ds["scope"])}" data-search="{_esc(ds["search"])}" data-title="{_esc(ds["title"])}" data-prio="{_esc(ds["prio"])}" data-prio-cls="{_esc(ds["prioCls"])}" data-prio-num="{_esc(ds["prioNum"])}" data-id-text="{_esc(ds["idText"])}" data-issue-number="{_esc(ds["issueNumber"])}" data-issue-url="{_esc(ds["issueUrl"])}" data-age="{_esc(ds["age"])}" data-escalated-kind="{_esc(ds["escalatedKind"])}" data-harness="{_esc(ds["harness"])}" data-owner="{_esc(ds["owner"])}" data-active-harness="{_esc(ds["activeHarness"])}" data-assignee="{_esc(ds["assignee"])}" data-lease-expired="{_esc(ds["leaseExpired"])}" data-claimed-at="{_esc(ds["claimedAt"])}" data-elapsed="{_esc(ds["elapsed"])}" data-elapsed-approx="{_esc(ds["elapsedApprox"])}" data-depends="{_esc(ds["depends"])}" data-ready-next="{_esc(ds["readyNext"])}" data-blocked-reason="{_esc(ds["blockedReason"])}" data-esc-reason="{_esc(ds["escReason"])}" data-rework="{_esc(ds["rework"])}" data-is-rework="{_esc(ds["isRework"])}" data-is-terminal="{_esc(ds["isTerminal"])}" data-env="{_esc(ds["env"])}" data-goal-tip="{_esc(ds["goalTip"])}" data-dag-highlight="{_esc(ds["dagHighlight"])}" data-dag-highlight-label="{_esc(ds["dagHighlightLabel"])}" data-patrol-tip="{_esc(ds["patrolTip"])}" data-preland-status="{_esc(ds["prelandStatus"])}" data-preland-label="{_esc(ds["prelandLabel"])}" data-preland-tip="{_esc(ds["prelandTip"])}" data-task-version="{_esc(ds["taskVersion"])}">
   <div class="task-row-grid">
     <span class="prio-cell {p_cls}" title="优先级 {_esc(p_lbl)}">
       <span class="prio-glyph" aria-hidden="true"><i></i><i></i><i></i></span>
