@@ -182,14 +182,23 @@ def initialize(args, client, emit, *, root=None, state=None):
                                                   "merge": {"auto_merge": True, "strategy": "squash"}}
     verify = dict(config.get("verify", {}))
     previous_rows = verify.get("commands") or []
-    git_only = bool(previous_rows and previous_rows[0].get("name") == "git-only")
+    git_only = (
+        bool(previous_rows and previous_rows[0].get("name") == "git-only")
+        and verify.get("strategy", "commands") == "commands"
+    )
     if not previous or args.verify_cmd or git_only:
         commands = detect_commands(root, args.verify_cmd)
         rows = [{"name": f"test-{i}", "cmd": cmd} for i, cmd in enumerate(commands, 1)]
         verify["commands"] = rows or [{"name": "git-only", "cmd": ["git", "fsck", "--connectivity-only", "HEAD"]}]
-    config["verify"] = {**verify, "executor": "local_sandbox", "repo_path": str(bare)}
-    spec = ProjectSpec.from_dict({"project": {"id": pid, "provider": "local", "default_branch": branch,
-                                              "adapter": "generic.v1"}, "config": config})
+    if not previous:
+        verify["executor"] = "local_sandbox"
+    config["verify"] = {**verify, "repo_path": str(bare)}
+    header = (
+        {**{k: previous[k] for k in ("host", "repository_id", "repository_slug") if k in previous},
+         "id": pid, "provider": "local", "default_branch": branch, "adapter": "generic.v1"}
+        if previous else {"id": pid, "provider": "local", "default_branch": branch, "adapter": "generic.v1"}
+    )
+    spec = ProjectSpec.from_dict({"project": header, "config": config})
     _canonical(root, bare, branch)
     # Import new commits on a rerun without bypassing delivery on an existing canonical branch.
     if _git_text(bare, "cat-file", "-e", f"{sha}^{{commit}}").returncode:
@@ -205,13 +214,17 @@ def initialize(args, client, emit, *, root=None, state=None):
                                                  "no_auto_ff_mirror": True}), client)
     if anchor_result["status"] == "exists":
         raise ValidationError("existing anchor differs from the registered project; inspect .dcp.toml")
-    rows = verify["commands"]
+    rows = verify.get("commands") or []
+    verify_mode = (
+        "git-only / no project test configured yet"
+        if rows and rows[0].get("name") == "git-only"
+        else "project tests"
+    )
     result = {"project_id": pid, "repo_path": str(bare), "default_branch": branch, "commit_sha": sha,
               "canonical_head": git(bare, "rev-parse", f"refs/heads/{branch}"),
               "anchor": anchor_result, "land_remote": "dcp-local",
               "remote_note": "dcp-local receives staged candidates and verified deliveries. origin remains your upstream.",
-              "commands": [row["cmd"] for row in rows], "verify_mode": (
-                  "git-only / no project test configured yet" if rows[0]["name"] == "git-only" else "project tests")}
+              "commands": [row["cmd"] for row in rows], "verify_mode": verify_mode}
     if not args.no_verify:
         app = client.app
         try:

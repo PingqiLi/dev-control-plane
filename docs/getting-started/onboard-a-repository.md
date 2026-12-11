@@ -13,7 +13,7 @@ dcp doctor
 dcp status
 ```
 
-`dcp init` creates or reuses a local canonical bare repository (`~/.local/state/dcp/canonical/<PROJECT_ID>.git`), registers the project, adds the `dcp-local` remote and anchors the checkout with `.dcp.toml`. Inspect the receipt for the repository path and selected verification commands. When auto-detection finds no test runner it falls back to a Git connectivity check; supply a real test explicitly when needed, for example `dcp init --verify-cmd "python3 -m unittest discover -v"`.
+`dcp init` creates or reuses a local canonical bare repository (`~/.local/state/dcp/canonical/<PROJECT_ID>.git`), registers the project, adds the `dcp-local` remote and anchors the checkout with `.dcp.toml`. Inspect the receipt for `project_id`, `default_branch`, the repository path and selected verification commands. When auto-detection finds no test runner it falls back to a Git connectivity check; supply a real test explicitly when needed, for example `dcp init --verify-cmd "python3 -m unittest discover -v"`.
 
 ### Complete your first delivery loop
 
@@ -27,11 +27,12 @@ dcp status
    ```sh
    dcp land --wait
    ```
-3. Return to your primary checkout to fast-forward it from the canonical `dcp-local` remote and prune finished worktrees:
+3. Return to your primary checkout to fast-forward it from the canonical `dcp-local` remote (using `default_branch` and `project_id` from the `dcp init` receipt) and prune eligible worktrees:
    ```sh
-   git pull --ff-only dcp-local main
-   dcp worktree gc --apply
+   git pull --ff-only dcp-local <DEFAULT_BRANCH>
+   dcp worktree gc --project <PROJECT_ID> --apply
    ```
+   `dcp worktree gc` only prunes clean, eligible worktrees (merged by commit ancestry or past the stale-commit threshold); recently squash-merged worktrees may remain until eligible.
 
 To connect Codex, Claude Code, Antigravity, Cursor, Gemini CLI or custom coding agents to this repository, follow [Connect coding agents](agent-setup.md) and the [worker workflow](../guides/worker-workflow.md).
 
@@ -66,5 +67,5 @@ For a new project already backed by a canonical repository, use `dcp project reg
 | **Port 8780 is already in use (or bound to another database)** | Start on a different loopback port with `dcp up --port 8781` (or point to the matching `--db <DB_PATH>`). |
 | **`dcp up` / `dcp init` exits with code 2 when a remote `client.toml` exists** | Local-database commands refuse to run against a remote `DCP_CONFIG` profile. Temporarily run `unset DCP_CONFIG` or pass `--db ~/.local/state/dcp/state.sqlite3`. |
 | **`dcp task claim --id T-1 --harness human` asks for `--owner`** | `human` auto-falls back to your OS user / `git user.name` only when `--worktree` is passed. Either add `--worktree` or pass `--owner alice`. |
-| **Primary checkout does not show newly landed commits** | Local `dcp init` delivers to the canonical bare repository (`dcp-local`). Run `git pull --ff-only dcp-local main` in your primary checkout (or configure `dcp mirror sync`). |
+| **Primary checkout does not show newly landed commits** | Local `dcp init` delivers to the canonical bare repository (`dcp-local`). Run `git pull --ff-only dcp-local <DEFAULT_BRANCH>` (using `default_branch` from the `dcp init` receipt) in your primary checkout (or configure `dcp mirror sync`). |
 | **Docker verification fails or produces root-owned artifacts** | Confirm `docker info` succeeds and required images are pulled; pass `--verify-container-user` (or set `docker_user` in `[verify]`) if your host needs UID:GID mapping. See [Docker & PostgreSQL example](../../examples/docker-postgres/README.md). |

@@ -33,7 +33,7 @@ dcp demo
    dcp task add --title "Document how to run tests" --paths README.md --ac "README includes the test command"
    dcp task claim --id T-1 --harness human --worktree
    ```
-   合入（`dcp land --wait`）成功后，在主检出目录执行 `git pull --ff-only dcp-local main` 同步代码，并用 `dcp worktree gc --apply` 清理已结束的临时工作树。
+   合入（`dcp land --wait`）成功后，按 `dcp init` 回执中的 `default_branch` 与 `project_id`，在主检出目录执行 `git pull --ff-only dcp-local <DEFAULT_BRANCH>` 同步代码，并用 `dcp worktree gc --project <PROJECT_ID> --apply` 清理符合条件的临时工作树（刚完成 squash 合入的工作树可能暂不满足回收条件而保留，待满足条件后再清理）。
 3. **让你的 AI Agent 自动按 DCP 契约工作**：直接复制 [编码代理接入模板（AGENTS.md / CLAUDE.md）](../getting-started/agent-setup.md) 到你的仓库，或在看板左侧底栏点击 **Worker 指令** 复制现成提示词。
 
 ### 常见本地排错速查

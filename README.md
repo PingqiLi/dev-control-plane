@@ -53,7 +53,7 @@ dcp task add --title "Document how to run tests" --paths README.md --ac "README 
 dcp task claim --id T-1 --harness human --worktree
 ```
 
-Change into the returned `worktree_path`, edit `README.md` and commit the change there. Run `dcp land --wait` from that worktree, check `operation.state = succeeded` and `task_completion.state`, then sync your primary checkout with `git pull --ff-only dcp-local main`.
+Change into the returned `worktree_path`, edit `README.md` and commit the change there. Run `dcp land --wait` from that worktree, check `operation.state = succeeded` and `task_completion.state`, then sync your primary checkout with `git pull --ff-only dcp-local <DEFAULT_BRANCH>` (using `default_branch` from the `dcp init` receipt) and prune eligible worktrees with `dcp worktree gc --project <PROJECT_ID> --apply` (recently squash-merged worktrees may remain until eligible).
 
 - **Connect coding agents to your repo:** drop our copy-paste template into your repo's `AGENTS.md` / `CLAUDE.md` — [Agent setup guide](docs/getting-started/agent-setup.md)
 - **Full repository onboarding & troubleshooting:** [Onboard a repository](docs/getting-started/onboard-a-repository.md) · [Worker workflow](docs/guides/worker-workflow.md)

@@ -522,3 +522,46 @@ def test_distill_runs_declared_headless_capabilities(run, monkeypatch, tmp_path,
     client = FakeClient(("GET", BASE + "/status", None, status()), ("GET", BASE + "/dossier?mode=auto&dry_run=true", None, dossier()),
                         ("GET", PROJECT, None, {"config": config}))
     assert run(client, "distill", "--dry-run")["report"] == output
+
+
+def test_tutorial_enable_and_language_override_fallback(tmp_path, capsys):
+    from dcp.cli.client import _LocalAppClient
+    from dcp.core import ProjectSpec, StateDB
+    from dcp.server import ControlPlaneApp
+
+    app = ControlPlaneApp(StateDB(tmp_path / "state.sqlite3"))
+    app.projects.register(ProjectSpec.from_dict({"project": {"id": "demo"}}))
+    client = _LocalAppClient(app)
+    parser = cli.build_parser()
+
+    def invoke(*argv):
+        assert cli._dispatch_command(parser.parse_args(["compound", *argv, "--project", "demo"]), client) == 0
+        return json.loads(capsys.readouterr().out)
+
+    # New project starts with collect & distill disabled; tutorial toggle enables both effective flags.
+    initial = invoke("status")
+    assert initial["effective"]["collect"] is False and initial["effective"]["distill"] is False
+    toggled = invoke("toggle", "--enable", "--collect", "on", "--distill", "on")
+    assert toggled["effective"]["collect"] is True and toggled["effective"]["distill"] is True
+    after = invoke("status")
+    assert after["effective"]["collect"] is True and after["effective"]["distill"] is True
+
+    # Language precedence: compound.summary_language -> project.summary_language -> en.
+    proj_lang = invoke("toggle", "--project-summary-language", "zh-cn")
+    assert proj_lang["summary_language"] == "zh-CN"
+
+    override = invoke("toggle", "--summary-language", "ja")
+    assert override["summary_language"] == "ja"
+    assert override["compound"]["summary_language"] == "ja"
+
+    cleared = invoke("toggle", "--clear-summary-language")
+    assert cleared["compound"]["summary_language"] is None
+    assert cleared["summary_language"] == "zh-CN"
+
+    invoke("toggle", "--summary-language", "fr")
+    cleared_none = invoke("toggle", "--summary-language", "none")
+    assert cleared_none["compound"]["summary_language"] is None
+    assert cleared_none["summary_language"] == "zh-CN"
+
+    reset_default = invoke("toggle", "--clear-project-summary-language")
+    assert reset_default["summary_language"] == "en"

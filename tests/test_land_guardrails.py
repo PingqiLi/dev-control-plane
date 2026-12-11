@@ -158,3 +158,61 @@ def test_url_errors_are_json(remote_http, capsys, reason, code):
     remote_http.side_effect = urllib.error.URLError(reason)
     assert main([*REMOTE, "status"]) == 5
     assert json.loads(capsys.readouterr().err)["code"] == code
+
+
+@pytest.mark.parametrize("bad_wait", ["0", "-1", "nan", "inf"])
+def test_invalid_land_wait_fails_before_staging_and_submit(tmp_path, monkeypatch, remote_http, capsys, bad_wait):
+    from dcp.cli import local_delivery
+    from dcp.cli.main import build_parser
+
+    assert build_parser().parse_args(["land", "--wait"]).wait == 300
+
+    # 1. Remote mode without project clue fails at entry with exit 2 and zero staging/HTTP calls.
+    stage_spy = Mock(wraps=local_delivery.stage_local)
+    monkeypatch.setattr(local_delivery, "stage_local", stage_spy)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DCP_PROJECT", raising=False)
+    assert main([*REMOTE, "land", "--wait", bad_wait]) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["code"] == "usage_error" and "positive finite timeout" in err["message"]
+    stage_spy.assert_not_called()
+    remote_http.assert_not_called()
+
+    # 2. Local bound `dcp init` worktree fails with exit 2 before touching refs/staging/<task> or queueing an op.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USER", "developer")
+    monkeypatch.delenv("DCP_CONFIG", raising=False)
+    monkeypatch.delenv("DCP_MIRRORS_FILE", raising=False)
+    repo = tmp_path / f"local-{bad_wait}"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Dev")
+    _git(repo, "config", "user.email", "dev@example.com")
+    (repo / "README.md").write_text("hi\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    db = tmp_path / f"db-{bad_wait}/state.sqlite3"
+    monkeypatch.chdir(repo)
+    assert main(["--db", str(db), "init", "--no-verify"]) == 0
+    init_res = json.loads(capsys.readouterr().out)
+    assert main(["--db", str(db), "task", "add", "--title", "Edit", "--paths", "README.md"]) == 0
+    tid = json.loads(capsys.readouterr().out)["task"]["task_id"]
+    assert main(["--db", str(db), "task", "claim", "--id", tid, "--harness", "human", "--worktree",
+                 "--worktree-dir", str(tmp_path / "wts")]) == 0
+    from pathlib import Path
+    wt = Path(json.loads(capsys.readouterr().out)["worktree_path"])
+    (wt / "README.md").write_text("changed\n")
+    _git(wt, "commit", "-am", "candidate")
+
+    monkeypatch.chdir(wt)
+    assert main(["--db", str(db), "land", "--wait", bad_wait]) == 2
+    local_err = json.loads(capsys.readouterr().err)
+    assert local_err["code"] == "usage_error" and "positive finite timeout" in local_err["message"]
+    stage_spy.assert_not_called()
+    ref_check = subprocess.run(
+        ["git", "-C", init_res["repo_path"], "show-ref", "--verify", f"refs/staging/{tid}"],
+        capture_output=True, text=True,
+    )
+    assert ref_check.returncode != 0
+    assert ControlPlaneApp(StateDB(db)).ops.list(project_id=init_res["project_id"]) == []

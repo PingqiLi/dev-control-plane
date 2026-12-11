@@ -462,9 +462,9 @@ def _match_project_from_git_remotes(git_root: Path, client: CliClient) -> str | 
     return None
 
 
-def _resolve_project_id(args: argparse.Namespace, client: CliClient, *, cwd: Path | None = None) -> str:
-    """Resolve target project_id: --project > DCP_PROJECT > .dcp.toml/.dcp.json > git remote match."""
-    explicit = str(getattr(args, "project", None) or "").strip()
+def _resolve_optional_project_id(args: argparse.Namespace, client: CliClient, *, cwd: Path | None = None) -> str | None:
+    """Resolve target project_id or None: --project > DCP_PROJECT > .dcp.toml/.dcp.json > git remote match."""
+    explicit = str(getattr(args, "project", None) or getattr(args, "project_id", None) or "").strip()
     if explicit:
         return explicit
 
@@ -480,8 +480,14 @@ def _resolve_project_id(args: argparse.Namespace, client: CliClient, *, cwd: Pat
         return cfg_proj
 
     if git_root is not None:
-        matched = _match_project_from_git_remotes(git_root, client)
-        if matched:
-            return matched
+        return _match_project_from_git_remotes(git_root, client)
 
+    return None
+
+
+def _resolve_project_id(args: argparse.Namespace, client: CliClient, *, cwd: Path | None = None) -> str:
+    """Resolve target project_id: --project > DCP_PROJECT > .dcp.toml/.dcp.json > git remote match."""
+    pid = _resolve_optional_project_id(args, client, cwd=cwd)
+    if pid:
+        return pid
     raise ValidationError(_PROJECT_REQUIRED_MSG)

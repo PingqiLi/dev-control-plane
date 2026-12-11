@@ -33,12 +33,14 @@ dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
 
 HTTP 202 means queued. Wait for `operation.state` to reach `succeeded` and check `task_completion.state`. For `awaiting_acceptance`, the independent reviewer takes over. After a wait timeout, run the receipt's `follow_up_command`. For an `uncertain` write, check the authoritative ref or provider and [settle the original operation](../concepts/delivery-and-settlement.md#resolve-an-uncertain-write).
 
-After a local `dcp init` delivery lands on `dcp-local/main`, sync your primary checkout and clean up finished worktrees:
+After a local `dcp init` delivery lands on `dcp-local/<DEFAULT_BRANCH>` (using `default_branch` and `project_id` from the `dcp init` receipt), sync your primary checkout and clean up eligible worktrees:
 
 ```sh
-git pull --ff-only dcp-local main
-dcp worktree gc --apply
+git pull --ff-only dcp-local <DEFAULT_BRANCH>
+dcp worktree gc --project <PROJECT_ID> --apply
 ```
+
+Project-scoped `dcp worktree gc --project <PROJECT_ID> --apply` leaves other registered mirrors untouched and only prunes clean, eligible worktrees (recently squash-merged worktrees may remain until eligible).
 
 ## Handle a scope change or external blocker
 

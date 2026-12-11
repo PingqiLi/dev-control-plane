@@ -13,8 +13,8 @@ from urllib.request import urlopen
 from ..core import ValidationError
 from ..core.engine import OPERATION_STATES
 from ..core.service_presence import live_service
-from .client import (_LocalAppError, _check_origin, _default_db_path, _find_git_toplevel, _q,
-                     _read_project_from_local_config)
+from .client import (_LocalAppError, _check_origin, _default_db_path, _q,
+                     _resolve_optional_project_id)
 from .errors import UsageError
 
 
@@ -156,15 +156,15 @@ def up(args, emit, *, foreground=None):
 
 def status(args, client):
     health = client.request("GET", "/health")
-    cwd = Path.cwd()
-    pid = args.project_id or _read_project_from_local_config(cwd, _find_git_toplevel(cwd))
+    explicit = str(getattr(args, "project_id", None) or getattr(args, "project", None) or "").strip()
+    pid = _resolve_optional_project_id(args, client)
     if not pid:
         return health
     try:
         project = client.request("GET", f"/v1/projects/{_q(pid)}/status")
     except (HTTPError, _LocalAppError) as exc:
         status_code = exc.code if isinstance(exc, HTTPError) else getattr(exc, "http_status", None)
-        if args.project_id or status_code != 404:
+        if explicit or status_code != 404:
             raise
         return {**health, "project_overview": {"project_id": pid, "registered": False}}
     counts = project["tasks"]["counts"]

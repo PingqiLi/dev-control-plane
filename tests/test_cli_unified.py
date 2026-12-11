@@ -932,3 +932,135 @@ def test_cli_task_ack_and_release_paths(tmp_path: Path, capsys: pytest.CaptureFi
     assert rel_out["released_paths"] == ["src/a.py"]
     assert rel_out["task"]["owned_paths"] == ["src/b.py"]
     assert rel_out["spec_changed"] is False
+
+
+def test_status_project_resolution_parity_and_diagnostics(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.delenv("DCP_PROJECT", raising=False)
+    db_path = tmp_path / "status_resolve.sqlite3"
+    app = ControlPlaneApp(StateDB(db_path))
+    app.projects.register(ProjectSpec.from_dict(_make_manifest("proj-a", repository_slug="org/repo-a")))
+    app.projects.register(ProjectSpec.from_dict(_make_manifest("proj-b", repository_slug="org/repo-b")))
+    app.projects.register(
+        ProjectSpec.from_dict(
+            _make_manifest("proj-git", provider="github", host="github.com", repository_slug="AcmeOrg/Status-Repo")
+        )
+    )
+    app.projects.register(
+        ProjectSpec.from_dict(_make_manifest("p-alpha", repository_id="r-a", repository_slug="team/ambig-status"))
+    )
+    app.projects.register(
+        ProjectSpec.from_dict(_make_manifest("p-beta", repository_id="r-b", repository_slug="team/ambig-status"))
+    )
+    app.ops.submit(project_id="proj-b", operation_id="op-b-1", aggregate_key="agg:b", kind="verify", payload={}, authority={})
+
+    # 1. Anchor checkout (proj-a): DCP_PROJECT=proj-b overrides anchor (matching task/land), --project overrides DCP_PROJECT
+    repo_a = tmp_path / "repo_a"
+    repo_a.mkdir()
+    _git(repo_a, "init")
+    (repo_a / ".dcp.toml").write_text('project = "proj-a"\n', encoding="utf-8")
+    monkeypatch.chdir(repo_a)
+
+    assert cli_main(["--db", str(db_path), "status"]) == 0
+    assert json.loads(capsys.readouterr().out)["project"]["project_id"] == "proj-a"
+
+    monkeypatch.setenv("DCP_PROJECT", "proj-b")
+    assert cli_main(["--db", str(db_path), "status"]) == 0
+    out_env = json.loads(capsys.readouterr().out)
+    assert out_env["project"]["project_id"] == "proj-b"
+    assert out_env["project_overview"]["project_id"] == "proj-b"
+
+    assert cli_main(["--db", str(db_path), "status", "--operation", "op-b-1"]) == 0
+    assert json.loads(capsys.readouterr().out)["operation"]["operation_id"] == "op-b-1"
+
+    assert cli_main(["--db", str(db_path), "status", "--project", "proj-a"]) == 0
+    assert json.loads(capsys.readouterr().out)["project"]["project_id"] == "proj-a"
+    monkeypatch.delenv("DCP_PROJECT", raising=False)
+
+    # 2. Git-remote-only checkout (no .dcp.toml) resolves via git remote in both local and remote HTTP modes
+    repo_git = tmp_path / "repo_git"
+    repo_git.mkdir()
+    _git(repo_git, "init")
+    _git(repo_git, "remote", "add", "origin", "git@github.com:acmeorg/status-repo.git")
+    monkeypatch.chdir(repo_git)
+
+    assert cli_main(["--db", str(db_path), "status"]) == 0
+    assert json.loads(capsys.readouterr().out)["project"]["project_id"] == "proj-git"
+
+    server = create_http_server(app, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    try:
+        assert cli_main(["--core-url", f"http://127.0.0.1:{port}", "status"]) == 0
+        assert json.loads(capsys.readouterr().out)["project"]["project_id"] == "proj-git"
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=3)
+
+    # 3. No-project global health fallback: outside git repo & inside unrelated git repo
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    assert cli_main(["--db", str(db_path), "status"]) == 0
+    out_global = json.loads(capsys.readouterr().out)
+    assert out_global["status"] == "ok"
+    assert "project" not in out_global and "project_overview" not in out_global
+
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    _git(unrelated, "init")
+    _git(unrelated, "remote", "add", "origin", "https://github.com/nobody/unregistered.git")
+    monkeypatch.chdir(unrelated)
+    assert cli_main(["--db", str(db_path), "status"]) == 0
+    out_unrel = json.loads(capsys.readouterr().out)
+    assert out_unrel["status"] == "ok"
+    assert "project" not in out_unrel and "project_overview" not in out_unrel
+
+    # 4. Preserved diagnostics: explicit missing project, ambiguous remote, and auth failure
+    assert cli_main(["--db", str(db_path), "status", "--project", "missing-proj"]) == 1
+    assert json.loads(capsys.readouterr().err)["code"] == "not_found"
+
+    ambig = tmp_path / "ambig"
+    ambig.mkdir()
+    _git(ambig, "init")
+    _git(ambig, "remote", "add", "origin", "git@github.com:team/ambig-status.git")
+    monkeypatch.chdir(ambig)
+    assert cli_main(["--db", str(db_path), "status"]) == 1
+    ambig_err = json.loads(capsys.readouterr().err)
+    assert ambig_err["code"] == "validation_error"
+    assert "p-alpha" in ambig_err["message"] and "p-beta" in ambig_err["message"]
+
+    auth = Authenticator.from_dict(
+        {
+            "principals": [
+                {
+                    "name": "reader",
+                    "token_env": "STATUS_TOK",
+                    "projects": ["proj-git"],
+                    "scopes": ["projects:read", "operations:read"],
+                }
+            ]
+        },
+        environ={"STATUS_TOK": "status-secret-token-1234"},
+    )
+    auth_app = ControlPlaneApp(StateDB(tmp_path / "auth_status.sqlite3"), auth=auth)
+    auth_app.projects.register(
+        ProjectSpec.from_dict(
+            _make_manifest("proj-git", provider="github", host="github.com", repository_slug="AcmeOrg/Status-Repo")
+        )
+    )
+    auth_srv = create_http_server(auth_app, host="127.0.0.1", port=0)
+    auth_port = auth_srv.server_address[1]
+    auth_th = threading.Thread(target=auth_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    auth_th.start()
+    try:
+        monkeypatch.chdir(repo_git)
+        assert cli_main(["--core-url", f"http://127.0.0.1:{auth_port}", "status"]) == 3
+        assert json.loads(capsys.readouterr().err)["http_status"] == 401
+        assert cli_main(["--core-url", f"http://127.0.0.1:{auth_port}", "status", "--project", "proj-git"]) == 3
+        assert json.loads(capsys.readouterr().err)["http_status"] == 401
+    finally:
+        auth_srv.shutdown()
+        auth_srv.server_close()
+        auth_th.join(timeout=3)

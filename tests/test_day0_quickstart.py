@@ -581,3 +581,135 @@ def test_demo_resolves_symlinked_tempdir_without_dir_flag(clean, monkeypatch, ca
     assert out["fixed"]["state"] == "succeeded"
     assert out["tasks_after"] == {"T-1": "done", "T-2": "ready"}
 
+
+def test_init_rerun_preserves_verify_policy_and_skips_noop_patch(clean, monkeypatch, capsys):
+    from dcp.cli.client import _LocalAppClient
+    from dcp.core import ProjectSpec, StateDB
+    from dcp.core.verify_policy import verify_executor
+    from dcp.server import ControlPlaneApp
+
+    root = checkout(clean)
+    db = clean / "state/db"
+    monkeypatch.chdir(root)
+    assert main(["--db", str(db), "init", "--no-verify"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    pid, repo_path = first["project_id"], first["repo_path"]
+
+    def set_verify(verify_cfg):
+        app = ControlPlaneApp(StateDB(db))
+        cur = app.projects.get(pid).spec
+        cfg = {**cur.config, "verify": verify_cfg}
+        app.projects.update_config(ProjectSpec.from_dict({**cur.to_dict(), "config": cfg}))
+
+    docker_verify = {
+        "executor": "docker_host",
+        "docker_image": "python:3.12",
+        "repo_path": repo_path,
+        "commands": [{"name": "unit", "cmd": ["pytest", "-q"]}],
+    }
+    set_verify(docker_verify)
+
+    calls = []
+    orig_request = _LocalAppClient.request
+
+    def spy_request(client, method, path, payload=None):
+        calls.append((method, path))
+        return orig_request(client, method, path, payload)
+
+    monkeypatch.setattr(_LocalAppClient, "request", spy_request)
+
+    # Re-running `dcp init --no-verify` preserves docker_host config and issues no PATCH.
+    assert main(["--db", str(db), "init", "--no-verify"]) == 0
+    capsys.readouterr()
+    assert not any(method == "PATCH" for method, _ in calls)
+    stored = ControlPlaneApp(StateDB(db)).projects.get(pid).spec.config["verify"]
+    assert stored == docker_verify
+
+    # Strategy-inferred executor (no explicit `executor` or `commands`) is also preserved with no PATCH.
+    strategy_verify = {"strategy": "python_monorepo", "repo_path": repo_path}
+    set_verify(strategy_verify)
+    calls.clear()
+    assert main(["--db", str(db), "init", "--no-verify"]) == 0
+    rerun_strategy = json.loads(capsys.readouterr().out)
+    assert rerun_strategy["commands"] == []
+    assert not any(method == "PATCH" for method, _ in calls)
+    stored_strategy = ControlPlaneApp(StateDB(db)).projects.get(pid).spec.config["verify"]
+    assert stored_strategy == strategy_verify
+    assert "executor" not in stored_strategy
+    assert verify_executor(stored_strategy) == "docker_host"
+
+    # Explicit `--verify-cmd` updates only verify.commands while preserving executor & other verify keys.
+    set_verify(docker_verify)
+    calls.clear()
+    assert main(["--db", str(db), "init", "--no-verify", "--verify-cmd", "python3 -m unittest"]) == 0
+    capsys.readouterr()
+    assert sum(1 for method, _ in calls if method == "PATCH") == 1
+    stored_updated = ControlPlaneApp(StateDB(db)).projects.get(pid).spec.config["verify"]
+    assert stored_updated["executor"] == "docker_host"
+    assert stored_updated["docker_image"] == "python:3.12"
+    assert stored_updated["commands"] == [{"name": "test-1", "cmd": ["python3", "-m", "unittest"]}]
+
+
+def test_init_non_main_default_branch_and_scoped_worktree_gc(clean):
+    root = clean / "trunk-repo"
+    root.mkdir()
+    git(root, "init", "-b", "trunk")
+    git(root, "config", "user.name", "Developer")
+    git(root, "config", "user.email", "demo@localhost")
+    (root / "README.md").write_text("# Trunk\n")
+    (root / "tests").mkdir()
+    (root / "tests/test_trunk.py").write_text(
+        "import unittest\nclass Trunk(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1 + 1, 2)\n"
+    )
+    git(root, "add", ".")
+    git(root, "commit", "-m", "Initial trunk commit")
+
+    other = clean / "other-repo"
+    other.mkdir()
+    git(other, "init", "-b", "main")
+    git(other, "config", "user.name", "Developer")
+    git(other, "config", "user.email", "demo@localhost")
+    (other / "README.md").write_text("# Other\n")
+    git(other, "add", ".")
+    git(other, "commit", "-m", "Initial other commit")
+
+    db = clean / "state/db"
+    mirrors = db.parent / "local_mirrors.json"
+    init_trunk = cli(
+        root, "--db", db, "init", "--verify-cmd",
+        shlex.join([sys.executable, "-m", "unittest", "discover", "-s", "tests"]),
+    )
+    assert init_trunk["default_branch"] == "trunk"
+    assert tomllib.loads((root / ".dcp.toml").read_text())["default_branch"] == "trunk"
+    pid = init_trunk["project_id"]
+
+    init_other = cli(other, "--db", db, "init", "--no-verify")
+    other_wt = clean / "other-merged-wt"
+    git(other, "worktree", "add", "--detach", str(other_wt), "dcp-local/main")
+
+    added = cli(root, "--db", db, "task", "add", "--title", "Update README", "--paths", "README.md", "--ac", "Updated")
+    tid = added["task"]["task_id"]
+    claimed = cli(root, "--db", db, "task", "claim", "--id", tid, "--harness", "human", "--worktree",
+                  "--worktree-dir", clean / "wts")
+    wt = Path(claimed["worktree_path"])
+    (wt / "README.md").write_text("# Trunk updated\n")
+    git(wt, "commit", "-am", "Update README on trunk")
+    landed = cli(wt, "--db", db, "land", "--wait")
+    assert landed["operation"]["state"] == "succeeded"
+
+    # Primary checkout fast-forwards from dcp-local <DEFAULT_BRANCH> (`trunk`).
+    git(root, "pull", "--ff-only", "dcp-local", init_trunk["default_branch"])
+    assert (root / "README.md").read_text() == "# Trunk updated\n"
+
+    # Create an ancestor-merged clean worktree for trunk-repo alongside the recently squash-merged task worktree.
+    merged_wt = clean / "trunk-merged-wt"
+    git(root, "worktree", "add", "--detach", str(merged_wt), "dcp-local/trunk")
+
+    gc = cli(root, "--db", db, "worktree", "gc", "--project", pid, "--apply", "--mirrors-file", mirrors)
+    assert [p["project_id"] for p in gc["projects"]] == [pid]
+    assert not merged_wt.exists()
+    # Recently squash-merged worktree is not yet ancestor-merged or stale, so GC retains it safely.
+    assert wt.exists()
+    # Scoped GC must never touch the other registered project's eligible worktree.
+    assert init_other["project_id"] != pid and other_wt.exists()
+

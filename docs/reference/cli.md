@@ -4,7 +4,16 @@ Run `dcp --help` for global options. Add `--help` at any command or subcommand t
 
 ## Connection targets
 
-Put one target before the command. Use `--db` for local SQLite, `--core-url` (optionally with `--token-env`) for an explicit server, or `--config` for a client profile. Remote-capable commands consult `DCP_CONFIG` and then the default client profile when no target is provided. With no remote configuration they can use the local application. The checkout anchor or `--project` selects the project within that target.
+Put one target before the command. Use `--db` for local SQLite, `--core-url` (optionally with `--token-env`) for an explicit server, or `--config` for a client profile. Remote-capable commands consult `DCP_CONFIG` and then the default client profile when no target is provided. With no remote configuration they can use the local application.
+
+Within the selected target, project-scoped commands (including `status`, `task`, `land`, `guide`, and `compound`) resolve the project in strict precedence order:
+
+1. Explicit `--project <PROJECT_ID>` flag
+2. `DCP_PROJECT` environment variable
+3. Checkout anchor (`.dcp.toml` or `.dcp.json`, searching upward to the Git root and falling back to the primary checkout from linked worktrees)
+4. Git remote match (`git remote -v` matched against registered projects on Core)
+
+Plain `dcp status` falls back to the global `/health` receipt only when none of these clues identifies a project, while preserving explicit missing-project (`--project`), ambiguous-remote, and authentication diagnostics.
 
 | Mode | Examples |
 | --- | --- |
@@ -71,6 +80,18 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 `dcp serve --host ::1` binds IPv6 loopback. A bracketed literal is also accepted, for example `dcp serve --host '[::1]'`. Open the UI using brackets around the address in the URL.
 
 Backup snapshots contain the selected SQLite database and its reachable CAS objects. Restore installs them together into an offline directory as `state.sqlite3` and `state.cas/`. [Backup and restore](../operations/backup-and-restore.md)
+
+## Compound settings and summary language
+
+`compound toggle` updates project-level and compound-level human summary language settings (canonicalized BCP-47 tags such as `en` or `zh-CN`):
+
+```sh
+dcp compound toggle --project-summary-language zh-CN
+dcp compound toggle --summary-language ja
+dcp compound toggle --clear-summary-language
+```
+
+Effective summary language follows strict precedence: `compound.summary_language` → `project.summary_language` → `en`. Use `--clear-summary-language` (or `dcp compound toggle --summary-language none`) to remove the compound-level override and inherit `project.summary_language`, and `--clear-project-summary-language` (or `dcp compound toggle --project-summary-language none`) to reset the project language back to `en`.
 
 ## Messages and relay operation
 

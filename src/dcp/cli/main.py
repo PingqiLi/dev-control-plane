@@ -1860,16 +1860,20 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
         return dispatch_coord_command(args, client, emit=_emit)
     if cmd == "status":
         if getattr(args, "operation", None):
-            pid = args.project_id or _resolve_project_id(args, client)
+            pid = _resolve_project_id(args, client)
             receipt = client.request("GET", f"/v1/projects/{_q(pid)}/operations/{_q(args.operation)}")
             describe_operation(args, pid, receipt)
             return _emit(receipt)
         return _emit(quickstart.status(args, client))
 
-    if cmd == "land" and args.catalog_governance_reason is not None and args.task_id is not None:
-        raise ValidationError(
-            "catalog governance land cannot carry --task (remove --task or --catalog-governance-reason)"
-        )
+    if cmd == "land":
+        wait_seconds = getattr(args, "wait", None)
+        if wait_seconds is not None and (not math.isfinite(wait_seconds) or wait_seconds <= 0):
+            raise UsageError("--wait requires a positive finite timeout")
+        if args.catalog_governance_reason is not None and args.task_id is not None:
+            raise ValidationError(
+                "catalog governance land cannot carry --task (remove --task or --catalog-governance-reason)"
+            )
     binding_dir = getattr(args, "worktree", None)
     pid = _resolve_project_id(args, client, cwd=binding_dir if isinstance(binding_dir, Path) else None)
     args.project = pid
@@ -1993,9 +1997,6 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
             ),
         )
     if cmd == "land":
-        wait_seconds = getattr(args, "wait", None)
-        if wait_seconds is not None and (not math.isfinite(wait_seconds) or wait_seconds <= 0):
-            raise UsageError("--wait requires a positive finite timeout")
         land_resp = _submit_write(
             client,
             f"/v1/projects/{_q(pid)}/land",
@@ -2035,7 +2036,7 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
                 core_url=getattr(args, "core_url", None),
                 token_env=getattr(args, "token_env", None),
             )
-        if (isinstance(client, _LocalAppClient) and wait_seconds and getattr(args, "local_staging", False)
+        if (isinstance(client, _LocalAppClient) and getattr(args, "wait", None) and getattr(args, "local_staging", False)
                 and land_resp["operation"]["state"] == "queued"):
             local_delivery.start_local_worker(client.app.db.path, pid, land_resp["operation"]["operation_id"])
         return finish_land(client, args, pid, land_resp, _emit, clock=time)

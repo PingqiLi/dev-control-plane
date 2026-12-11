@@ -50,7 +50,9 @@ Click any category card to open its focused drill-down view (`?view=scorecard&ca
 - **Top bar:** DCP brand mark + three-state SVG theme switch (`system` / `light` / `dark`, also applied to the DAG canvas).
 - **Bottom global section:** **系统运行 (`/ui/system`)** shows cross-project service uptime, worker pool, host CPU/memory capacity, SQLite/WAL/CAS storage and security policy (requires global `projects:read`).
 - **Project Settings (`/ui/projects/{pid}?view=settings`):** Inspect effective policy and value sources, simulate which verification/review/signoff rules match a file diff, pause/resume the project, or preview TOML diffs for editable toggles. [Settings permissions](../reference/configuration.md#project-settings-permissions)
-- **Footer bar:** Primary **Worker 指令** button on the left (opens a project-aware DCP v1.0 prompt with an optional **Task ID** input to generate either an auto-pick or single-task prompt) plus compact icon buttons on the right for GitHub sync, board refresh and runtime metadata.
+- **Footer bar:** Primary **Worker 指令** button on the left plus compact icon buttons on the right for GitHub sync, board refresh and runtime metadata. The prompt modal supports two modes:
+  - **常规并行 Worker:** Generates a project-aware prompt for auto-picking up to 4 conflict-free tasks (`--limit 4`), or targets a single task when an optional **Task ID** is supplied.
+  - **目标闭环 Goal Prompt:** Choose either a configured **Milestone / highlighted Goal target** (whose scope is the union of `anchor_tasks` and their DAG prerequisites plus supplemental `include_labels`, minus `exclude_labels`) or a **Custom anchor task ID** target (`自定义目标任务 ID`, accepting one or more comma-separated anchor task IDs to drive their prerequisite closure directly).
 
 ## Inspect a task and settle a wake
 
