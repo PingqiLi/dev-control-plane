@@ -11,8 +11,8 @@ from .state import (
     compute_proposal_id, load_compound_state, load_compound_telemetry, load_task_receipts, record_compound_injection_receipt,
 )
 from .cadence import (
-    COMPOUND_DISTILL_SCHEMA, build_compound_distill_dossier, collect_compound_evidence,
-    evaluate_compound_triggers, validate_compound_distill_report,
+    COMPOUND_DISTILL_SCHEMA, build_compound_distill_dossier, build_compound_distill_schema,
+    collect_compound_evidence, evaluate_compound_triggers, validate_compound_distill_report,
 )
 from .governance import (
     adopt_compound_proposal, backfill_compound_proposal_summaries, build_compound_global_overview,

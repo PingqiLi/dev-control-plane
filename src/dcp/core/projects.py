@@ -423,6 +423,7 @@ _COMPOUND_INT_LIMITS = {
     "slow_max_cards_per_dir": (3, 2, 20),
     "slow_pending_proposals_threshold": (6, 2, 30),
     "slow_expired_cards_threshold": (2, 1, 20),
+    "min_evidence_tasks_for_proposal": (1, 1, 10),
 }
 _COMPOUND_DEFAULTS = {
     **dict.fromkeys(("enabled", *COMPOUND_SUBFEATURES), False),
@@ -435,6 +436,8 @@ _COMPOUND_DEFAULTS = {
     "governance_labels": None,
     "governance_docs_labels": None,
     "auto_create_governance_tasks": False,
+    "allow_guard_test_proposals": True,
+    "pause_distill_on_backlog": False,
 }
 
 
@@ -451,7 +454,10 @@ def validate_compound_config(raw: Any) -> dict[str, Any]:
     require(all(isinstance(k, str) for k in raw), "config.compound keys must be strings")
     obj = check_exact_keys(raw, required=set(), optional=set(_COMPOUND_DEFAULTS), label="config.compound")
     out = dict(obj)
-    for key in ("enabled", "auto_create_governance_tasks", *COMPOUND_SUBFEATURES):
+    for key in (
+        "enabled", "auto_create_governance_tasks", "allow_guard_test_proposals",
+        "pause_distill_on_backlog", *COMPOUND_SUBFEATURES,
+    ):
         if key in obj:
             require(type(obj[key]) is bool, f"config.compound.{key} must be a boolean")
     for key, (_, low, high) in _COMPOUND_INT_LIMITS.items():

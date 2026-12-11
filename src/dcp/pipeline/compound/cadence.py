@@ -259,6 +259,7 @@ def _task_metrics(tasks: dict, rejected: dict, ts: float, ratio: float) -> tuple
 
 
 _COHORTS = ("injected", "holdout", "unmatched")
+_ROI_MIN_SAMPLES_PER_COHORT = 15
 
 
 def _cohort_totals(summaries: Sequence[dict]) -> dict:
@@ -270,6 +271,30 @@ def _cohort_totals(summaries: Sequence[dict]) -> dict:
         passed = totals[pass_key] = sum(s.get(pass_key, 0) for s in summaries)
         totals[f"{cohort}_first_pass_rate"] = round(passed / done, 3) if done else None
     return totals
+
+
+def _roi_evaluation(totals: dict[str, Any]) -> dict[str, Any]:
+    """Objective A/B sample-readiness & lift verdict comparing injected vs holdout cohorts."""
+    inj_done = int(totals.get("injected_done_30d") or 0)
+    hold_done = int(totals.get("holdout_done_30d") or 0)
+    inj_rate = totals.get("injected_first_pass_rate")
+    hold_rate = totals.get("holdout_first_pass_rate")
+    delta = round(inj_rate - hold_rate, 3) if (inj_rate is not None and hold_rate is not None) else None
+    ready = inj_done >= _ROI_MIN_SAMPLES_PER_COHORT and hold_done >= _ROI_MIN_SAMPLES_PER_COHORT
+    if not ready or delta is None:
+        verdict = "insufficient_samples"
+    elif delta > 0.02:
+        verdict = "positive"
+    else:
+        verdict = "neutral_or_negative"
+    return {
+        "min_samples_per_cohort": _ROI_MIN_SAMPLES_PER_COHORT,
+        "injected_done_30d": inj_done,
+        "holdout_done_30d": hold_done,
+        "sample_ready": ready,
+        "delta_first_pass_rate": delta,
+        "verdict": verdict,
+    }
 
 
 def _roi_summary(cards: Sequence[CompoundCard], tasks: dict, rejected_ids: set[str], rework_times: dict, receipts: dict, ts: float) -> dict:
@@ -304,7 +329,8 @@ def _roi_summary(cards: Sequence[CompoundCard], tasks: dict, rejected_ids: set[s
                       low_effectiveness=counts["rework_after_inject_30d"] >= 2 or (done >= 3 and rate < 0.5),
                       zero_hit_30d=card.status == "active" and counts["hit_tasks_30d"] == 0
                       and ts - _iso_timestamp(card.verified_at) >= 14 * _DAY)
-    return {**_cohort_totals([cohorts]), "card_metrics": metrics,
+    totals = _cohort_totals([cohorts])
+    return {**totals, "card_metrics": metrics, "evaluation": _roi_evaluation(totals),
             "low_effectiveness_cards": sorted(cid for cid, m in metrics.items() if m["low_effectiveness"]),
             "zero_hit_cards": sorted(cid for cid, m in metrics.items() if m["zero_hit_30d"])}
 
@@ -434,11 +460,13 @@ def collect_compound_evidence(
     save_collection(db, pid, version, state, tasks, archived, ts)
     return {"project_id": pid, "collected_at": ts, "new_audit_events": new_events, "cursor_audit_seq": state["cursor_audit_seq"],
             "coverage_gaps": state["coverage_gaps"], "velocity": velocity, "card_health": health,
-            "card_drift": drift, "roi_summary": roi, "triggers": evaluate_compound_triggers(state, spec.config, now=ts)}
+            "card_drift": drift, "roi_summary": roi,
+            "triggers": evaluate_compound_triggers(state, spec.config, now=ts, open_governance_tasks=_open_governance(all_tasks.values()))}
 
 
 def evaluate_compound_triggers(
     state: dict[str, Any], config: dict[str, Any] | None, *, now: float | None = None,
+    open_governance_tasks: int | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else now
     cfg = resolve_compound_config(config)
@@ -477,21 +505,39 @@ def evaluate_compound_triggers(
     if cadence_due:
         reasons.append("slow_max_interval")
     pending = sum(p.get("status", "pending") == "pending" for p in state.get("pending_proposals") or [])
+    pause_on_backlog = bool(cfg["pause_distill_on_backlog"])
     hygiene_checks = {
         "broken_anchors": health.get("broken_anchor_count", 0) >= 1,
         "expired_cards": health.get("expired", 0) >= cfg["slow_expired_cards_threshold"],
         "invalid_cards": health.get("invalid", 0) >= 1,
         "active_card_cap": health.get("active", 0) >= cfg["slow_max_active_cards"],
         "crowded_directory": (state.get("card_drift") or {}).get("max_cards_per_dir", 0) >= cfg["slow_max_cards_per_dir"],
-        "pending_proposals_backlog": pending >= cfg["slow_pending_proposals_threshold"],
+        "pending_proposals_backlog": (not pause_on_backlog) and pending >= cfg["slow_pending_proposals_threshold"],
     }
     hygiene_reasons = [reason for reason, due in hygiene_checks.items() if due]
     hygiene_due = bool(hygiene_reasons) and (last_slow is None or elapsed >= 21600)
     if hygiene_due:
         reasons.extend(hygiene_reasons)
     slow_due = volume_due or cadence_due or hygiene_due
+    backlog_blocked: list[str] = []
+    if pause_on_backlog:
+        if (
+            cfg["auto_create_governance_tasks"]
+            and open_governance_tasks is not None
+            and open_governance_tasks >= cfg["max_open_governance_tasks"]
+        ):
+            backlog_blocked.append("governance_quota_full")
+        if pending >= cfg["slow_pending_proposals_threshold"]:
+            backlog_blocked.append("proposal_backlog_full")
+        if backlog_blocked:
+            fast_due = False
+            slow_due = False
+            for reason in backlog_blocked:
+                if reason not in blocked:
+                    blocked.append(reason)
     return {
         "due": slow_due or fast_due, "recommended_mode": "slow" if slow_due else "fast" if fast_due else None,
+        "paused_for_backlog": bool(backlog_blocked), "backlog_blocked_reasons": backlog_blocked,
         "fast": {"due": fast_due, "condition_met": condition_met, "blocked_reasons": blocked,
                  "pending_families": len(fast_families), "rejected_families_24h": rejected,
                  "done_since_last_fast": fast_done, "dynamic_fast_done_threshold": threshold, "runs_24h": runs},
@@ -516,17 +562,25 @@ def _object_schema(properties: dict) -> dict:
 _STRING = {"type": "string"}
 _OPT_STRING = {"type": ["string", "null"]}
 _STRINGS = {"type": "array", "items": _STRING}
-_PROPOSAL = _object_schema({
-    "kind": {"type": "string", "enum": ["solution_card", "guard_test", "rubric_update", "process_fix"]},
-    "title": _STRING,
-    "plain_summary": _STRING,
-    "target_paths": _STRINGS,
-    "mechanism": _STRING,
-    "check": _STRING,
-    "evidence_tasks": _STRINGS,
-    "rationale": _STRING,
-    "card_id": _OPT_STRING,
-})
+_PROPOSAL_KINDS_ALL = ("solution_card", "guard_test", "rubric_update", "process_fix")
+_PROPOSAL_KINDS_LEAN = ("solution_card", "rubric_update", "process_fix")
+
+
+def _proposal_schema(kinds: Sequence[str]) -> dict[str, Any]:
+    return _object_schema({
+        "kind": {"type": "string", "enum": list(kinds)},
+        "title": _STRING,
+        "plain_summary": _STRING,
+        "target_paths": _STRINGS,
+        "mechanism": _STRING,
+        "check": _STRING,
+        "evidence_tasks": _STRINGS,
+        "rationale": _STRING,
+        "card_id": _OPT_STRING,
+    })
+
+
+_PROPOSAL = _proposal_schema(_PROPOSAL_KINDS_ALL)
 _RETIRE = _object_schema({
     "card_id": _STRING,
     "recommended_status": {"type": "string", "enum": list(COMPOUND_CARD_STATUSES[1:])},
@@ -536,16 +590,29 @@ _RETIRE = _object_schema({
 _MERGE = _object_schema({"source_card_ids": _STRINGS, "target_card_id": _STRING, "target_path": _STRING,
                          "mechanism": _STRING, "check": _STRING, "reason": _STRING})
 _RENEW = _object_schema({"card_id": _STRING, "reason": _STRING})
-COMPOUND_DISTILL_SCHEMA: dict[str, Any] = _object_schema({
-    "mode": {"type": "string", "enum": ["fast", "slow"]},
-    "summary": _STRING,
-    "proposals": {"type": "array", "items": _PROPOSAL},
-    "retire_candidates": {"type": "array", "items": _RETIRE},
-    "merge_candidates": {"type": "array", "items": _MERGE},
-    "renew_candidates": {"type": "array", "items": _RENEW},
-    "no_action_reason": _OPT_STRING,
-    "dossier_sha256": _OPT_STRING,
-})
+
+
+def _distill_schema_for_kinds(kinds: Sequence[str]) -> dict[str, Any]:
+    return _object_schema({
+        "mode": {"type": "string", "enum": ["fast", "slow"]},
+        "summary": _STRING,
+        "proposals": {"type": "array", "items": _proposal_schema(kinds)},
+        "retire_candidates": {"type": "array", "items": _RETIRE},
+        "merge_candidates": {"type": "array", "items": _MERGE},
+        "renew_candidates": {"type": "array", "items": _RENEW},
+        "no_action_reason": _OPT_STRING,
+        "dossier_sha256": _OPT_STRING,
+    })
+
+
+COMPOUND_DISTILL_SCHEMA: dict[str, Any] = _distill_schema_for_kinds(_PROPOSAL_KINDS_ALL)
+_COMPOUND_DISTILL_SCHEMA_LEAN: dict[str, Any] = _distill_schema_for_kinds(_PROPOSAL_KINDS_LEAN)
+
+
+def build_compound_distill_schema(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the strict JSON schema matching project compound proposal policy."""
+    cfg = resolve_compound_config(config)
+    return COMPOUND_DISTILL_SCHEMA if cfg["allow_guard_test_proposals"] else _COMPOUND_DISTILL_SCHEMA_LEAN
 _REPORT_ARRAY_CAPS = {"report.proposals": 8, "report.retire_candidates": 20,
                       "report.merge_candidates": 10, "report.renew_candidates": 20}
 
@@ -673,25 +740,34 @@ def build_compound_distill_dossier(
     health = _card_health(loaded, ts, cfg["card_review_days"])
     drift = scan_compound_card_drift(spec, loaded["cards"], repo_dir=repo_dir)
     health["broken_anchor_count"] = drift["broken_anchor_count"]
-    triggers = evaluate_compound_triggers({**state, "card_health": health, "card_drift": drift}, spec.config, now=ts)
+    tasks = list(_evidence_tasks(db, spec.project_id, state, ts, set(), dossier=True).values())
+    open_gov = _open_governance(tasks)
+    triggers = evaluate_compound_triggers(
+        {**state, "card_health": health, "card_drift": drift}, spec.config, now=ts, open_governance_tasks=open_gov,
+    )
     roi = state["roi_summary"]
     metrics = roi.get("card_metrics", {})
     if mode == "auto":
         mode = triggers["recommended_mode"] or "fast"
-    tasks = list(_evidence_tasks(db, spec.project_id, state, ts, set(), dossier=True).values())
     cards = [{"id": c.card_id, "path": c.rel_path, "verified_at": c.verified_at,
               "mechanism": c.mechanism, "applies_to_paths": list(c.applies_to_paths[:4]),
               "hit_tasks_30d": metrics.get(c.card_id, {}).get("hit_tasks_30d", 0),
               "rework_after_inject_30d": metrics.get(c.card_id, {}).get("rework_after_inject_30d", 0),
               "expired": c.is_expired(ts, default_review_days=cfg["card_review_days"])}
              for c in loaded["cards"] if c.status == "active"]
+    roi_totals = _cohort_totals([roi])
     body = {
         "project_id": spec.project_id, "mode": mode,
         "summary_language": resolve_compound_summary_language(spec.config),
+        "policy": {
+            "allow_guard_test_proposals": cfg["allow_guard_test_proposals"],
+            "min_evidence_tasks_for_proposal": cfg["min_evidence_tasks_for_proposal"],
+            "pause_distill_on_backlog": cfg["pause_distill_on_backlog"],
+        },
         "cases": _case_batch(tasks, state["pending_evidence"], mode, cfg["max_cases_per_batch"]),
         "card_drift": {key: drift[key][:20] for key in ("broken_anchor_cards", "crowded_dirs")},
-        "roi_summary": {**_cohort_totals([roi]), **{key: roi.get(key, [])[:20]
-                         for key in ("low_effectiveness_cards", "zero_hit_cards")}},
+        "roi_summary": {**roi_totals, "evaluation": _roi_evaluation(roi_totals),
+                        **{key: roi.get(key, [])[:20] for key in ("low_effectiveness_cards", "zero_hit_cards")}},
         "pending_proposals": [{key: p.get(key) for key in ("proposal_id", "kind", "title", "target_paths", "status")}
                               for p in state["pending_proposals"]],
         "active_cards": cards, "velocity": {
@@ -700,7 +776,7 @@ def build_compound_distill_dossier(
         }, "card_health": health,
         "coverage_gaps": [{k: gap[k] for k in ("kind", "after_seq", "at") if k in gap}
                           for gap in state["coverage_gaps"][-20:]],
-        "open_governance_tasks": _open_governance(tasks), "max_open_governance_tasks": cfg["max_open_governance_tasks"],
+        "open_governance_tasks": open_gov, "max_open_governance_tasks": cfg["max_open_governance_tasks"],
     }
     families = {}
     for case in body["cases"]:

@@ -41,7 +41,10 @@ def collect_compound_signals(
         ts = result["collected_at"]
         drained = drain_pending_compound_governance(db, spec, now=ts, repo_dir=repo_dir)
         if drained:
-            result["triggers"] = evaluate_compound_triggers(load_compound_state(db, spec.project_id)[1], spec.config, now=ts)
+            result["triggers"] = evaluate_compound_triggers(
+                load_compound_state(db, spec.project_id)[1], spec.config, now=ts,
+                open_governance_tasks=open_governance_count(db, spec.project_id),
+            )
     return {**result, "auto_drained_task": drained}
 
 
@@ -442,7 +445,10 @@ def drain_pending_compound_governance(
         version, state = load_compound_state(db, spec.project_id)
         pending = _pending_by_age(state)
         version = _dismiss_removed_targets(db, spec, repo_dir, version, state, pending, actor, ts)
-        pending = [p for p in pending if p["status"] == "pending"]
+        pending = [
+            p for p in pending
+            if p["status"] == "pending" and (cfg["allow_guard_test_proposals"] or p.get("kind") != "guard_test")
+        ]
         if not pending:
             return None
         if open_governance_count(db, spec.project_id) >= cfg["max_open_governance_tasks"]:
@@ -519,12 +525,32 @@ def record_compound_distill_run(
         version, state = load_compound_state(db, pid)
         open_count = open_governance_count(db, pid)
         remaining = max(0, cfg["max_open_governance_tasks"] - open_count)
+        accepted_proposals: list[dict[str, Any]] = []
+        suppressed_proposals: list[dict[str, Any]] = []
+        min_ev = cfg["min_evidence_tasks_for_proposal"]
+        for proposal in report["proposals"]:
+            if not cfg["allow_guard_test_proposals"] and proposal["kind"] == "guard_test":
+                suppressed_proposals.append({
+                    "kind": proposal["kind"], "title": proposal["title"][:120], "reason": "guard_test_disabled",
+                })
+                continue
+            distinct_ev = {str(t).strip() for t in (proposal.get("evidence_tasks") or ()) if str(t).strip()}
+            if len(distinct_ev) < min_ev:
+                suppressed_proposals.append({
+                    "kind": proposal["kind"], "title": proposal["title"][:120],
+                    "reason": "insufficient_evidence_tasks",
+                })
+                continue
+            accepted_proposals.append(proposal)
         receipt = {
-            "run_id": run_id, "mode": run_mode, "recorded_at": ts, "proposals_count": len(report["proposals"]),
+            "run_id": run_id, "mode": run_mode, "recorded_at": ts, "proposals_count": len(accepted_proposals),
             "retire_candidates_count": len(report["retire_candidates"]), "open_governance_tasks": open_count,
             "max_open_governance_tasks": cfg["max_open_governance_tasks"], "governance_budget_remaining": remaining,
             "dossier_sha256": digest, "report_sha256": report_sha, "auto_created_task": None,
         }
+        if suppressed_proposals:
+            receipt["suppressed_proposals_count"] = len(suppressed_proposals)
+            receipt["suppressed_proposals"] = suppressed_proposals[:8]
         refs = {tid for proposal in report["proposals"] for tid in proposal["evidence_tasks"]}
         distilled = _consume_batch(state, batch, refs) if batch else []
         if run_mode == "fast":
@@ -538,7 +564,7 @@ def record_compound_distill_run(
         ])[-12:]
         seen = set(state["adopted_proposal_ids"] + state["dismissed_proposal_ids"])
         seen.update(p["proposal_id"] for p in state["pending_proposals"])
-        for proposal in report["proposals"]:
+        for proposal in accepted_proposals:
             proposal_id = compute_proposal_id(proposal)
             if proposal_id not in seen:
                 state["pending_proposals"].append({**proposal, "proposal_id": proposal_id, "status": "pending",
@@ -553,15 +579,22 @@ def record_compound_distill_run(
                                 [b for b in batches[1] if b["digest"] != digest], now=ts)
 
     if cfg["auto_create_governance_tasks"] and remaining:
-        run_ids = {compute_proposal_id(p) for p in report["proposals"]}
+        run_ids = {compute_proposal_id(p) for p in accepted_proposals}
         queued = [p for p in _pending_by_age(state) if p.get("run_id") != run_id]
         try:
             version = _dismiss_removed_targets(db, spec, repo_dir, version, state, queued, actor, ts)
-            candidates = [p for p in state["pending_proposals"] if p["status"] == "pending" and p["proposal_id"] in run_ids]
+            candidates = [
+                p for p in state["pending_proposals"]
+                if p["status"] == "pending" and p["proposal_id"] in run_ids
+                and (cfg["allow_guard_test_proposals"] or p.get("kind") != "guard_test")
+            ]
             items = _curation_items(state, spec, repo_dir, ts, preferred_ids=run_ids)
             routine_hygiene_due = any(items[k] for k in ("retire_candidates", "renew_candidates", "expired_card_ids"))
             if not run_ids and not routine_hygiene_due:
-                candidates = _pending_by_age(state)
+                candidates = [
+                    p for p in _pending_by_age(state)
+                    if cfg["allow_guard_test_proposals"] or p.get("kind") != "guard_test"
+                ]
             urgent_docs_due = any(items[k] for k in ("broken_anchor_cards", "invalid_cards", "merge_candidates")) or any(
                 p["kind"] == "solution_card" for p in candidates)
             if urgent_docs_due or (routine_hygiene_due and not candidates):
@@ -640,7 +673,7 @@ def build_compound_status_view(
         "summary_language": resolve_compound_summary_language(spec.config),
         "effective": {key: cfg["enabled"] and cfg[key] for key in COMPOUND_SUBFEATURES},
         **(index if include_cards else {}),
-        "triggers": evaluate_compound_triggers(state, spec.config, now=ts),
+        "triggers": evaluate_compound_triggers(state, spec.config, now=ts, open_governance_tasks=len(open_tasks)),
         "open_governance_tasks": len(open_tasks),
         "open_governance_items": [_governance_item(t) for t in open_tasks[:10]],
         "pending_proposals": [
@@ -661,6 +694,7 @@ def _feed_order(item: dict) -> tuple:
 
 def _overview_runs(runs: list[dict], pid: str) -> list[dict]:
     fields = ("run_id", "recorded_at", "mode", "summary", "no_action_reason", "proposals_count",
+              "suppressed_proposals_count", "suppressed_proposals",
               "retire_candidates_count", "open_governance_tasks", "max_open_governance_tasks",
               "governance_budget_remaining", "governance_budget_available", "dossier_sha256",
               "auto_created_task", "auto_governance_skipped_reason")
