@@ -115,6 +115,7 @@ def prepare_draft(project, changes):
     config = dict(project.spec.config)
     old = {}
     rendered_changes = {}
+    removed_keys = []
     for key, value in changes.items():
         if key == "task_display_prefixes":
             if key in config:
@@ -139,6 +140,10 @@ def prepare_draft(project, changes):
             elif "language" in config:
                 old[key] = config["language"]
             if value is None or (isinstance(value, str) and not value.strip()):
+                if "summary_language" in config:
+                    removed_keys.append("summary_language")
+                if "language" in config:
+                    removed_keys.append("language")
                 config.pop("summary_language", None)
                 config.pop("language", None)
             else:
@@ -151,6 +156,8 @@ def prepare_draft(project, changes):
             if base.get("summary_language"):
                 old[key] = base["summary_language"]
             if value is None or (isinstance(value, str) and not value.strip()):
+                if base.get("summary_language"):
+                    removed_keys.append("compound.summary_language")
                 base.pop("summary_language", None)
                 if base:
                     config["compound"] = base
@@ -170,8 +177,13 @@ def prepare_draft(project, changes):
         rendered_changes[key] = value
     spec = ProjectSpec.from_dict({**project.spec.to_dict(), "config": config})
     before, after = _toml_fields(old), _toml_fields(rendered_changes)
-    return spec, {"toml": "".join(after), "diff": "".join(difflib.unified_diff(
-        before, after, fromfile="a/project.toml", tofile="b/project.toml")), "expected_updated_at": project.updated_at}
+    return spec, {
+        "toml": "".join(after),
+        "diff": "".join(difflib.unified_diff(
+            before, after, fromfile="a/project.toml", tofile="b/project.toml")),
+        "removed_keys": removed_keys,
+        "expected_updated_at": project.updated_at,
+    }
 
 
 def _milestone_anchor_candidates(tasks):

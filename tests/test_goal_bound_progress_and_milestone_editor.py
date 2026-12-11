@@ -262,3 +262,333 @@ def test_milestone_modal_css_hides_empty_status_line_and_scrolls_cleanly() -> No
     assert ".ms-status-line:empty { display: none; }" in css
     assert ".ms-modal {" in css and "overflow-y: auto;" in css
     assert ".ms-modal-foot {" in css and "border-top:" in css
+
+
+def test_dual_milestone_include_cancelled_toml_preview_and_js_draft_preservation(tmp_path: Path) -> None:
+    import subprocess
+    from dcp.server.ui import ASSETS
+
+    # 1. Backend patch-preview TOML preserves per-milestone include_cancelled independently
+    app = _make_app(tmp_path)
+    app.tasks.add_task("demo", TaskSpec(task_id="A-1", title="Anchor A", priority=10))
+    app.tasks.add_task("demo", TaskSpec(task_id="B-1", title="Anchor B", priority=20))
+    dual_payload = [
+        {"id": "alpha", "name": "Alpha", "anchor_tasks": ["A-1"], "include_cancelled": True, "default": True},
+        {"id": "beta", "name": "Beta", "anchor_tasks": ["B-1"], "include_cancelled": False, "default": False},
+    ]
+    prev = app.dispatch(
+        "POST", "/v1/projects/demo/settings/patch-preview",
+        headers={"Authorization": "Bearer test-writer-token-0123456789", "Content-Type": "application/json"},
+        raw_body=json.dumps({"changes": {"milestone_views": dual_payload}}).encode(),
+    )
+    assert prev.status == 200, prev.body
+    parsed = tomllib.loads(prev.body["toml"])
+    assert parsed["milestone_views"][0]["id"] == "alpha"
+    assert parsed["milestone_views"][0].get("include_cancelled") is True
+    assert parsed["milestone_views"][1]["id"] == "beta"
+    assert not parsed["milestone_views"][1].get("include_cancelled", False)
+
+    # 2. Execute shipped settings.js in Node to verify Fix 1 (include_cancelled) & Fix 2 (open/switch/add/reset/late-GET drafts)
+    settings_js = ASSETS["settings.js"].data.decode("utf-8")
+    harness = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+class El extends EventTarget {
+  constructor(tag, id = "") {
+    super();
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.className = "";
+    this.dataset = {};
+    this.attrs = {};
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+    this.children = [];
+    this._text = "";
+    this.classes = new Set();
+    this.classList = {
+      add: (...ns) => ns.forEach(n => this.classes.add(n)),
+      remove: (...ns) => ns.forEach(n => this.classes.delete(n)),
+      contains: n => this.classes.has(n),
+      toggle: (n, on) => (on ? this.classes.add(n) : this.classes.delete(n)),
+    };
+  }
+  get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._text; }
+  set textContent(v) { this.children = []; this._text = String(v ?? ""); }
+  append(...items) {
+    for (const item of items) {
+      if (typeof item === "string") {
+        const t = new El("span"); t._text = item; this.children.push(t);
+      } else if (item) {
+        item.parentNode = this; this.children.push(item);
+      }
+    }
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "open") this.open = true; }
+  removeAttribute(k) { delete this.attrs[k]; if (k === "open") this.open = false; }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.dispatchEvent(new Event("close")); }
+  focus() { this.focused = true; }
+  matches(sel) {
+    return sel.split(",").map(s => s.trim()).some(part => {
+      if (part.startsWith(".")) return this.className.split(/\s+/).includes(part.slice(1));
+      if (part.startsWith("#")) return this.id === part.slice(1);
+      return false;
+    });
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentNode; }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = node => {
+      for (const c of node.children) {
+        if (c.matches(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+function makeEditorEnv(seed, fetchHandler) {
+  const ids = new Map();
+  const reg = (tag, id) => { const e = new El(tag, id); ids.set(id, e); return e; };
+  const dlg = reg("dialog", "dlg-milestones");
+  const closeBtn = new El("button"); closeBtn.className = "js-close-dialog"; dlg.append(closeBtn);
+  const seedEl = reg("textarea", "milestone-editor-seed");
+  seedEl.value = JSON.stringify(seed);
+  const listEl = reg("div", "ms-list");
+  const formEl = reg("form", "form-milestone-edit");
+  const nameIn = reg("input", "ms-name");
+  const idIn = reg("input", "ms-id");
+  const descIn = reg("input", "ms-desc");
+  const incIn = reg("input", "ms-inc-labels");
+  const excIn = reg("input", "ms-exc-labels");
+  const defIn = reg("input", "ms-is-default");
+  const searchIn = reg("input", "ms-anchor-search");
+  const selectedEl = reg("div", "ms-anchor-selected");
+  const countEl = reg("span", "ms-anchor-count");
+  const candEl = reg("div", "ms-anchor-candidates");
+  const previewEl = reg("div", "ms-closure-preview");
+  const statusEl = reg("p", "ms-status");
+  const tomlBox = reg("div", "ms-toml-box");
+  const tomlText = reg("textarea", "ms-toml-text");
+  const saveAllBtn = reg("button", "ms-save-all");
+  const addNewBtn = reg("button", "ms-add-new");
+  const resetBtn = reg("button", "ms-reset-item");
+  const copyTomlBtn = reg("button", "ms-copy-toml");
+
+  const doc = Object.assign(new EventTarget(), {
+    documentElement: new El("html"),
+    body: new El("body"),
+    getElementById: id => ids.get(id) || null,
+    querySelectorAll: () => [],
+    createElement: tag => new El(tag),
+  });
+  doc.body.dataset.activeProject = seed.project_id;
+  let reloads = 0;
+  const win = { location: { reload: () => { reloads++; } }, matchMedia: null };
+  const ctx = {
+    document: doc, window: win, localStorage: { getItem: () => null, setItem() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    fetch: fetchHandler, Event, console, encodeURIComponent,
+  };
+  vm.runInNewContext(SETTINGS_JS, ctx);
+  return {
+    doc, dlg, closeBtn, listEl, formEl, nameIn, idIn, descIn, incIn, excIn, defIn,
+    candEl, statusEl, tomlBox, tomlText, saveAllBtn, addNewBtn, resetBtn,
+    reloads: () => reloads,
+    openWith(milestoneId) {
+      const btn = new El("button");
+      btn.className = "js-open-milestone-modal";
+      btn.dataset = { project: seed.project_id, milestoneId };
+      const ev = new Event("click");
+      Object.defineProperty(ev, "target", { value: btn });
+      doc.dispatchEvent(ev);
+    },
+  };
+}
+
+(async () => {
+  const seed = {
+    project_id: "demo",
+    views: [
+      { id: "alpha", name: "Alpha", description: "A desc", anchor_tasks: ["A-1"], include_labels: [], exclude_labels: [], include_cancelled: true, default: true },
+      { id: "beta", name: "Beta", description: "B desc", anchor_tasks: ["B-1"], include_labels: [], exclude_labels: [], include_cancelled: false, default: false },
+    ],
+    tasks: [
+      { id: "A-1", disp: "A-1", title: "Task A", state: "ready", deps: [], hl: "", sink: true },
+      { id: "B-1", disp: "B-1", title: "Task B", state: "done", deps: [], hl: "", sink: true },
+      { id: "C-1", disp: "C-1", title: "Task C", state: "ready", deps: [], hl: "", sink: true },
+    ],
+  };
+
+  // Controlled deferred live GET to simulate late hydrateLiveSettings arrival
+  let resolveLateGet;
+  const requests = [];
+  let canApplyDirectly = true;
+  const env = makeEditorEnv(seed, async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    requests.push({ method, url, body });
+    if (method === "GET") {
+      return new Promise(resolve => {
+        resolveLateGet = () => resolve({
+          ok: true,
+          json: async () => ({
+            expected_updated_at: 99,
+            can_apply_directly: canApplyDirectly,
+            sections: {
+              tasks: {
+                milestone_views: {
+                  value: [
+                    { id: "alpha", name: "Alpha Server", description: "Fresh A desc", anchor_tasks: ["A-1"], include_labels: [], exclude_labels: [], include_cancelled: true, default: true },
+                    { id: "beta", name: "Beta Server", description: "Fresh B desc", anchor_tasks: ["B-1"], include_labels: [], exclude_labels: [], include_cancelled: false, default: false },
+                  ],
+                },
+              },
+            },
+            milestone_anchor_candidates: seed.tasks,
+          }),
+        });
+      });
+    }
+    if (url.endsWith("/settings/patch-preview")) {
+      return { ok: true, json: async () => ({ toml: "milestone_views = []" }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  });
+
+  // A. Open modal from non-default milestone "beta" -> must select beta (NOT alpha!)
+  env.openWith("beta");
+  assert.equal(env.nameIn.value, "Beta");
+  assert.equal(env.idIn.value, "beta");
+
+  // B. User starts editing beta BEFORE late hydrateLiveSettings resolves
+  env.nameIn.value = "Beta Draft Edited";
+  env.nameIn.dispatchEvent(new Event("input"));
+
+  // Late GET finishes now: MUST NOT clobber Beta's edited name or jump back to index 0!
+  resolveLateGet();
+  await flush();
+  assert.equal(env.nameIn.value, "Beta Draft Edited");
+  assert.equal(env.idIn.value, "beta");
+
+  // C. Switch to alpha -> untouched alpha received fresh server value "Alpha Server"
+  const listBtns = () => env.listEl.querySelectorAll(".ms-list-select");
+  listBtns()[0].dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "Alpha Server");
+  assert.equal(env.descIn.value, "Fresh A desc");
+
+  // Switch back to beta -> Beta's unsaved draft is STILL preserved!
+  listBtns()[1].dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "Beta Draft Edited");
+
+  // D. Click "+ 新增目标" -> enter draft "Gamma Draft", switch to alpha, switch back to "+ 新增目标"
+  env.addNewBtn.dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "");
+  env.nameIn.value = "Gamma Draft";
+  env.nameIn.dispatchEvent(new Event("input"));
+  listBtns()[0].dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "Alpha Server");
+  env.addNewBtn.dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "Gamma Draft");
+
+  // E. Clicking "清空当前表单" explicitly discards Gamma draft (and Beta draft remains intact!)
+  env.resetBtn.dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "");
+  env.addNewBtn.dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "");
+  listBtns()[1].dispatchEvent(new Event("click"));
+  assert.equal(env.nameIn.value, "Beta Draft Edited");
+
+  // F. Close and reopen modal -> Beta draft still preserved across open/close!
+  env.closeBtn.dispatchEvent(new Event("click"));
+  assert.equal(env.dlg.open, false);
+  env.openWith("beta");
+  assert.equal(env.nameIn.value, "Beta Draft Edited");
+  resolveLateGet();
+  await flush();
+  assert.equal(env.nameIn.value, "Beta Draft Edited");
+
+  // G. Edit Alpha too, add a new milestone Gamma with anchor C-1, and save via PATCH:
+  //    alpha MUST keep include_cancelled=true, beta MUST keep include_cancelled=false, new gamma MUST default false!
+  listBtns()[0].dispatchEvent(new Event("click"));
+  env.nameIn.value = "Alpha Renamed";
+  env.nameIn.dispatchEvent(new Event("input"));
+  env.addNewBtn.dispatchEvent(new Event("click"));
+  env.nameIn.value = "Gamma";
+  env.idIn.value = "gamma";
+  env.nameIn.dispatchEvent(new Event("input"));
+  // Toggle C-1 candidate anchor
+  const cRow = env.candEl.querySelectorAll(".ms-cand-row").find(r => r.textContent.includes("C-1"));
+  assert.ok(cRow);
+  cRow.dispatchEvent(new Event("click"));
+
+  env.saveAllBtn.dispatchEvent(new Event("click"));
+  await flush();
+  const patchReq = requests.find(r => r.method === "PATCH");
+  assert.ok(patchReq, "expected PATCH request");
+  const savedMvs = patchReq.body.changes.milestone_views;
+  assert.equal(savedMvs.length, 3);
+  assert.equal(savedMvs[0].id, "alpha");
+  assert.equal(savedMvs[0].name, "Alpha Renamed");
+  assert.equal(savedMvs[0].include_cancelled, true);
+  assert.equal(savedMvs[1].id, "beta");
+  assert.equal(savedMvs[1].name, "Beta Draft Edited");
+  assert.equal(savedMvs[1].include_cancelled, false);
+  assert.equal(savedMvs[2].id, "gamma");
+  assert.equal(savedMvs[2].include_cancelled, false);
+  assert.equal(env.reloads(), 1);
+
+  // H. Repo-managed preview (can_apply_directly: false) also preserves per-milestone include_cancelled
+  canApplyDirectly = false;
+  const envRepo = makeEditorEnv(seed, async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    requests.push({ method, url, body });
+    if (method === "GET") {
+      return {
+        ok: true,
+        json: async () => ({
+          expected_updated_at: 100,
+          can_apply_directly: false,
+          sections: { tasks: { milestone_views: { value: seed.views } } },
+          milestone_anchor_candidates: seed.tasks,
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ toml: "milestone_views = [{ id = \"alpha\", include_cancelled = true }]" }) };
+  });
+  envRepo.openWith("beta");
+  await flush();
+  envRepo.nameIn.value = "Beta Repo";
+  envRepo.nameIn.dispatchEvent(new Event("input"));
+  envRepo.saveAllBtn.dispatchEvent(new Event("click"));
+  await flush();
+  const previewReq = requests.find(r => r.method === "POST" && r.url.endsWith("/settings/patch-preview"));
+  assert.ok(previewReq, "expected patch-preview POST");
+  assert.equal(previewReq.body.changes.milestone_views[0].include_cancelled, true);
+  assert.equal(previewReq.body.changes.milestone_views[1].include_cancelled, false);
+  assert.equal(envRepo.tomlBox.classList.contains("hidden"), false);
+
+  console.log("MILESTONE_EDITOR_JS_OK");
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    proc = subprocess.run(
+        ["node", "-"],
+        input=f"const SETTINGS_JS = {json.dumps(settings_js)};\n" + harness,
+        text=True,
+        capture_output=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "MILESTONE_EDITOR_JS_OK" in proc.stdout

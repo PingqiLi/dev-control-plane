@@ -210,7 +210,16 @@ def test_modular_assets_bundled_and_syntax_valid():
     assert ".compound-card-foot" in UI_CSS
     assert "-webkit-line-clamp: 3" in UI_CSS
     assert "compound-modal-check" in UI_CSS
-    assert '.compound-detail-modal' in ASSETS["settings.css"].data.decode("utf-8")
+    settings_css = ASSETS["settings.css"].data.decode("utf-8")
+    assert ".compound-detail-modal" in settings_css
+    # Regression guard: hidden solution cards must beat `.compound-card-grid .compound-solution-card { display: flex }`
+    assert re.search(
+        r"\.compound-card-grid\s+\.compound-solution-card\[hidden\]\s*\{\s*display:\s*none;\s*\}",
+        settings_css,
+    )
+    assert settings_css.index(".compound-card-grid .compound-solution-card {") < settings_css.index(
+        ".compound-card-grid .compound-solution-card[hidden]"
+    )
     assert "js-open-solution-card" in UI_JS
     assert "js-open-solution-card" in ASSETS["app.js"].data.decode("utf-8")
     proc = subprocess.run(["node", "--check"], input=UI_JS, text=True, capture_output=True)

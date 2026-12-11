@@ -1,0 +1,164 @@
+/* Settings & Secondary Views UX Polish
+   Full-width language inputs, inline field errors, pure-delete diff notice,
+   patrol in-place findings status, and project-scoped compound actions bar.
+   Strict CSP, light + dark themes. */
+
+.settings-lang-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.settings-lang-field label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.settings-tool .settings-lang-input,
+.settings-lang-field input[type="text"].text-input {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.settings-lang-field input[aria-invalid="true"] {
+  border-color: var(--esc);
+  box-shadow: 0 0 0 2px var(--esc-bg);
+}
+
+.settings-lang-field .field-help {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.field-error {
+  display: block;
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 500;
+  color: var(--esc-text);
+}
+
+.field-error[hidden] {
+  display: none;
+}
+
+.settings-remove-notice {
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--ready) 35%, var(--border));
+  border-inline-start: 3px solid var(--ready);
+  background: var(--ready-bg);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-strong);
+}
+
+.settings-remove-notice[hidden],
+.settings-draft-actions [hidden] {
+  display: none;
+}
+
+.settings-remove-notice code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  margin-inline: 2px;
+}
+
+.settings-draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.patrol-run-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  margin: 10px 0 4px;
+}
+
+.patrol-run-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.patrol-run-status[hidden] {
+  display: none;
+}
+
+.patrol-run-status.is-clean {
+  border-color: color-mix(in srgb, var(--done) 32%, var(--border));
+  background: var(--done-bg);
+  color: var(--done-text);
+}
+
+.patrol-run-status.is-warn {
+  border-color: color-mix(in srgb, var(--ready) 38%, var(--border));
+  background: var(--ready-bg);
+  color: var(--text-strong);
+}
+
+.patrol-run-status.is-error {
+  border-color: color-mix(in srgb, var(--esc) 38%, var(--border));
+  background: var(--esc-bg);
+  color: var(--esc-text);
+}
+
+.patrol-findings-link {
+  font-weight: 600;
+  color: var(--accent-text, var(--accent));
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.patrol-findings-link:hover {
+  text-decoration: underline;
+}
+
+.compound-project-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 13px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.compound-project-bar-label {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.compound-project-bar-label strong {
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}

@@ -1061,14 +1061,15 @@ def render_progress_panel(
     sidebar_progress_title = f"已完成 {done_cnt}/{total} 项"
     sidebar_progress_bar_html = ""
     sidebar_blocking_gates = 0
-    manage_goals_btn = (
-        f'<button type="button" class="btn btn-ghost btn-xs js-open-milestone-modal" '
-        f'data-project="{_esc(active_pid)}" title="配置里程碑目标与终局锚点">管理目标</button>'
-    )
-
     spec_cfg = spec.get("config") if isinstance(spec.get("config"), dict) else {}
     scored_goal_cat = (goal_cat is not None) and is_scored_goal_catalog(spec_cfg)
     active_mv, all_mvs = resolve_active_milestone_view(milestone_views, selected_milestone)
+    active_mv_id = str(active_mv.get("id") or "").strip() if active_mv is not None else ""
+    mv_id_attr = f' data-milestone-id="{_esc(active_mv_id)}"' if active_mv_id else ""
+    manage_goals_btn = (
+        f'<button type="button" class="btn btn-ghost btn-xs js-open-milestone-modal" '
+        f'data-project="{_esc(active_pid)}"{mv_id_attr} title="配置里程碑目标与终局锚点">管理目标</button>'
+    )
 
     gc_extra: dict[str, Any] | None = None
     if goal_cat is not None:
@@ -1270,7 +1271,7 @@ def render_progress_panel(
             f'<div class="milestone-footer-row">'
             f"{anchors_html}"
             f'<div class="milestone-footer-actions">{manage_goals_btn}'
-            f'<a class="link-btn milestone-switch-link" href="{_esc(milestone_board_href)}">按依赖视角查看 ›</a></div>'
+            f'<a class="link-btn milestone-switch-link" href="{_esc(milestone_board_href)}">按依赖视角查看「{_esc(mv_name)}」 ›</a></div>'
             f"</div>"
         )
         if gc_extra is not None:

@@ -255,3 +255,288 @@ def test_browser_mutation_endpoints_never_leak_claim_token_or_internal_context(a
     assert exec_page.status == 200
     assert "看板阻塞巡检" in exec_page.raw_bytes.decode("utf-8")
 
+
+def test_settings_language_inheritance_pure_delete_and_css_bundle(app, tmp_path):
+    # 1. Default project language ('en') with empty summary_language_override shows inheritance (NOT "未知")
+    patrol_html = call(app, "GET", PROJECT, "writer", query={"view": "settings", "section": "patrol"}).raw_bytes.decode("utf-8")
+    assert "继承项目语言（当前为 en）" in patrol_html
+    assert "<dt>知识沉淀专属语言覆盖</dt><dd>未知</dd>" not in patrol_html
+    assert 'class="text-input settings-lang-input"' in patrol_html
+    assert 'id="compound-lang-help"' in patrol_html
+    assert 'data-error-for="summary_language" role="alert" hidden' in patrol_html
+    assert 'data-error-for="compound.summary_language" role="alert" hidden' in patrol_html
+    assert 'id="draft-remove-notice"' in patrol_html
+    assert 'id="copy-diff"' in patrol_html
+    assert 'style="' not in patrol_html and "onclick=" not in patrol_html
+
+    # 2. Setting project summary_language='zh-CN' updates inherited display & enables patrol status container
+    spec = app.projects.get("demo").spec
+    app.projects.update_config(replace(spec, config={
+        **spec.config,
+        "summary_language": "zh-CN",
+        "patrol": {"enabled": True},
+    }))
+    patrol_zh = call(app, "GET", PROJECT, "writer", query={"view": "settings", "section": "patrol"}).raw_bytes.decode("utf-8")
+    assert "继承项目语言（当前为 zh-CN）" in patrol_zh
+    assert 'id="patrol-run-status" class="patrol-run-status" role="status" aria-live="polite" hidden' in patrol_zh
+
+    # 3. Repo-managed pure-delete preview returns empty toml, non-empty diff, and removed_keys
+    repo = tmp_path / "repo-lang"
+    subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+    def git(*args, input=None):
+        return subprocess.run(
+            ["git", "-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+            input=input, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    blob = git("hash-object", "-w", "--stdin", input='[project]\nid="demo"\n')
+    tree = git("mktree", input=f"100644 blob {blob}\tproject.toml\n")
+    git("update-ref", "refs/heads/main", git("commit-tree", tree, "-m", "fixture"))
+    spec2 = app.projects.get("demo").spec
+    app.projects.update_config(replace(spec2, config={
+        **spec2.config,
+        "verify": {**spec2.config["verify"], "repo_path": str(repo)},
+        "compound": {"enabled": True, "summary_language": "ja"},
+    }))
+    clear_prev = call(app, "POST", SETTINGS + "/patch-preview", "writer", {"changes": {"compound.summary_language": ""}})
+    assert clear_prev.status == 200, clear_prev.body
+    assert clear_prev.body["toml"] == ""
+    assert '-compound.summary_language = "ja"' in clear_prev.body["diff"]
+    assert clear_prev.body["removed_keys"] == ["compound.summary_language"]
+
+    # 4. Bundled settings.css includes settings_ux_polish.css rules
+    settings_css = ASSETS["settings.css"].data.decode("utf-8")
+    for token in (".settings-lang-input", "width: 100%", ".field-error", ".patrol-run-status", ".settings-remove-notice"):
+        assert token in settings_css
+
+
+def test_settings_js_pure_delete_inline_validation_and_patrol_inplace_findings():
+    settings_js = ASSETS["settings.js"].data.decode("utf-8")
+    harness = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+class El extends EventTarget {
+  constructor(tag, id = "", opts = {}) {
+    super();
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.name = opts.name || "";
+    this.type = opts.type || "";
+    this.value = opts.value || "";
+    this.defaultValue = opts.defaultValue ?? this.value;
+    this.className = opts.className || "";
+    this.dataset = { ...(opts.dataset || {}) };
+    this.attrs = { ...(opts.attrs || {}) };
+    this.hidden = Boolean(opts.hidden);
+    this.disabled = false;
+    this.children = [];
+    this._text = "";
+    this.classes = new Set(this.className.split(/\s+/).filter(Boolean));
+    this.classList = {
+      add: (...ns) => ns.forEach(n => this.classes.add(n)),
+      remove: (...ns) => ns.forEach(n => this.classes.delete(n)),
+      contains: n => this.classes.has(n),
+      toggle: (n, on) => (on ? this.classes.add(n) : this.classes.delete(n)),
+    };
+  }
+  get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._text; }
+  set textContent(v) { this.children = []; this._text = String(v ?? ""); }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._text = "";
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        const t = new El("span"); t._text = n; this.children.push(t);
+      } else if (n) {
+        this.children.push(n);
+      }
+    }
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] || ""; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  focus() { this.focused = true; }
+  querySelectorAll(sel) {
+    if (sel === "[data-error-for]") return this._errors || [];
+    if (sel === "[aria-invalid='true']") return (this.elements || []).filter(e => e.attrs["aria-invalid"] === "true");
+    return [];
+  }
+  querySelector(sel) {
+    if (sel === "button") return this._submitBtn || null;
+    const mErr = sel.match(/^\[data-error-for="(.+)"\]$/);
+    if (mErr) return (this._errors || []).find(e => e.dataset.errorFor === mErr[1]) || null;
+    const mName = sel.match(/^\[name="(.+)"\]$/);
+    if (mName) return (this.elements || []).find(e => e.name === mName[1]) || null;
+    return null;
+  }
+}
+
+(async () => {
+  const ids = new Map();
+  const reg = (tag, id, opts) => { const e = new El(tag, id, opts); ids.set(id, e); return e; };
+  const statusEl = reg("p", "settings-status");
+  const patrolBtn = new El("button", "btn-patrol", { dataset: { operation: "run" } });
+  const patrolStatus = reg("div", "patrol-run-status", { hidden: true, attrs: { role: "status" } });
+
+  const draft = reg("form", "settings-draft");
+  const submitBtn = new El("button", "btn-preview");
+  const projLang = new El("input", "settings-summary-lang", { name: "summary_language", value: "zh-CN", defaultValue: "zh-CN" });
+  const compLang = new El("input", "settings-compound-lang", { name: "compound.summary_language", value: "ja", defaultValue: "ja" });
+  const errProj = new El("span", "error-summary-language", { hidden: true, dataset: { errorFor: "summary_language" }, attrs: { role: "alert" } });
+  const errComp = new El("span", "error-compound-summary-language", { hidden: true, dataset: { errorFor: "compound.summary_language" }, attrs: { role: "alert" } });
+  draft.elements = [projLang, compLang];
+  draft._errors = [errProj, errComp];
+  draft._submitBtn = submitBtn;
+
+  const resultBox = reg("div", "draft-result", { hidden: true });
+  const removeNotice = reg("div", "draft-remove-notice", { hidden: true });
+  const tomlWrap = reg("label", "draft-toml-wrap");
+  const draftToml = reg("textarea", "draft-toml");
+  const draftDiff = reg("pre", "draft-diff");
+  const copyToml = reg("button", "copy-toml");
+  const copyDiff = reg("button", "copy-diff", { hidden: true });
+
+  const doc = Object.assign(new EventTarget(), {
+    documentElement: new El("html"),
+    body: new El("body", "", { dataset: { settingsProject: "demo", version: "42" } }),
+    getElementById: id => ids.get(id) || null,
+    querySelectorAll: sel => sel === "[data-operation]" ? [patrolBtn] : [],
+    createElement: tag => new El(tag),
+    createTextNode: text => { const t = new El("#text"); t._text = String(text); return t; },
+  });
+
+  const copied = [];
+  const calls = [];
+  let reloads = 0;
+  let patrolPayload = {
+    scanned_at: 1735689600,
+    findings: [
+      { finding_id: "f1", severity: "high", kind: "stuck" },
+      { finding_id: "f2", severity: "medium", kind: "contention" },
+    ],
+  };
+  let previewMode = "pure-delete";
+
+  vm.runInNewContext(SETTINGS_JS, {
+    document: doc,
+    window: { location: { reload: () => { reloads++; } }, matchMedia: null },
+    localStorage: { getItem: () => null, setItem() {} },
+    navigator: { clipboard: { writeText: async text => { copied.push(text); } } },
+    Event, console, encodeURIComponent,
+    fetch: async (url, opts) => {
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      calls.push({ url, method: opts.method, body });
+      if (url.endsWith("/patrol/run")) {
+        return { ok: true, status: 200, json: async () => patrolPayload };
+      }
+      if (url.endsWith("/settings/patch-preview")) {
+        if (previewMode === "server-lang-error") {
+          return {
+            ok: false,
+            status: 400,
+            json: async () => ({ message: "config.compound.summary_language must be a valid BCP-47 language tag (e.g. en, zh-CN)" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            toml: "",
+            diff: '--- a/project.toml\n+++ b/project.toml\n@@ -1 +0,0 @@\n-compound.summary_language = "ja"\n',
+            removed_keys: ["compound.summary_language"],
+            expected_updated_at: 42,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  // 1. Inline client-side language validation error adjacent to offending field
+  projLang.value = "not valid lang!";
+  draft.dispatchEvent(new Event("submit"));
+  await flush();
+  assert.equal(calls.length, 0, "invalid BCP-47 should fail inline before fetch");
+  assert.equal(errProj.hidden, false);
+  assert.ok(errProj.textContent.includes("BCP-47"));
+  assert.equal(projLang.attrs["aria-invalid"], "true");
+  assert.equal(errComp.hidden, true);
+
+  // Typing clears the inline error
+  projLang.value = "zh-CN";
+  draft.dispatchEvent(new Event("input"));
+  assert.equal(errProj.hidden, true);
+  assert.equal(projLang.attrs["aria-invalid"], undefined);
+
+  // 2. Server-side validation error maps to adjacent field error element
+  previewMode = "server-lang-error";
+  compLang.value = "xx-YY";
+  draft.dispatchEvent(new Event("submit"));
+  await flush();
+  assert.equal(errComp.hidden, false);
+  assert.ok(errComp.textContent.includes("BCP-47"));
+  assert.equal(compLang.attrs["aria-invalid"], "true");
+
+  // 3. Pure-delete preview on repo-managed project hides empty TOML, lists removed key, and copies non-empty diff
+  previewMode = "pure-delete";
+  compLang.value = "";
+  draft.dispatchEvent(new Event("input"));
+  draft.dispatchEvent(new Event("submit"));
+  await flush();
+  assert.equal(resultBox.hidden, false);
+  assert.equal(removeNotice.hidden, false);
+  assert.ok(removeNotice.textContent.includes("compound.summary_language"));
+  assert.equal(tomlWrap.hidden, true);
+  assert.equal(copyToml.hidden, true);
+  assert.equal(copyDiff.hidden, false);
+  copyDiff.dispatchEvent(new Event("click"));
+  await flush();
+  assert.equal(copied.length, 1);
+  assert.ok(copied[0].includes('-compound.summary_language = "ja"'));
+  assert.equal(statusEl.textContent, "已复制配置差异");
+
+  // Guard: clicking copyToml while TOML is empty never claims success
+  copyToml.dispatchEvent(new Event("click"));
+  await flush();
+  assert.equal(copied.length, 1);
+  assert.ok(statusEl.textContent.includes("没有可复制"));
+
+  // 4. Patrol run updates #patrol-run-status in-place with findings + link WITHOUT reloading or wiping unsaved drafts
+  projLang.value = "fr";
+  patrolBtn.dispatchEvent(new Event("click"));
+  await flush();
+  assert.equal(reloads, 0);
+  assert.equal(projLang.value, "fr", "patrol run must never wipe unsaved settings drafts");
+  assert.equal(patrolStatus.hidden, false);
+  assert.equal(patrolStatus.classList.contains("is-warn"), true);
+  assert.ok(patrolStatus.textContent.includes("2025-01-01 00:00:00 UTC"));
+  assert.ok(patrolStatus.textContent.includes("2 项异常"));
+  assert.ok(patrolStatus.textContent.includes("高严重度 1 项"));
+  const link = patrolStatus.children.find(c => c.tagName === "A");
+  assert.ok(link);
+  assert.equal(link.href, "/ui/projects/demo?view=inbox#board-health");
+
+  // 5. Patrol run with 0 findings shows clean status without link
+  patrolPayload = { scanned_at: 1735689660, findings: [] };
+  patrolBtn.dispatchEvent(new Event("click"));
+  await flush();
+  assert.equal(reloads, 0);
+  assert.equal(projLang.value, "fr");
+  assert.equal(patrolStatus.classList.contains("is-clean"), true);
+  assert.ok(patrolStatus.textContent.includes("2025-01-01 00:01:00 UTC"));
+  assert.ok(patrolStatus.textContent.includes("0 项发现"));
+  assert.equal(patrolStatus.children.find(c => c.tagName === "A"), undefined);
+
+  console.log("SETTINGS_UX_JS_OK");
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    proc = subprocess.run(
+        ["node", "-"],
+        input=f"const SETTINGS_JS = {json.dumps(settings_js)};\n" + harness,
+        text=True,
+        capture_output=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SETTINGS_UX_JS_OK" in proc.stdout
+

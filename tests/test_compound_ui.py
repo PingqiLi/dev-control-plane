@@ -476,12 +476,25 @@ def test_rich_and_legacy_proposals_in_both_scopes(enabled, auto, mode, state, st
 
 
 def test_global_actions_follow_each_proposals_project():
-    projects = [{"project_id": pid, "enabled": True, "config": {"auto_create_governance_tasks": auto}}
+    projects = [{"project_id": pid, "enabled": True, "effective": {"collect": True},
+                 "card_health": {"expired": 1}, "config": {"auto_create_governance_tasks": auto}}
                 for pid, auto in (("manual", False), ("automatic", True))]
     proposals = [{"project_id": p["project_id"], "kind": "guard_test", "proposal_id": "shared"} for p in projects]
     page = render_compound_inner_html({"projects": projects, "global_proposals": proposals}, active_pid="manual", ts_now=NOW)
+    head_part, rest = page.split('data-compound-scope-panel="project"', 1)
+    project_part, global_part = rest.split('data-compound-scope-panel="global"', 1)
+    # Shared header only has refresh; project-scoped actions live strictly inside the project panel labeled with active_pid.
+    assert "js-compound-refresh" in head_part
+    assert "js-compound-collect" not in head_part and "js-compound-curate" not in head_part
+    assert "compound-project-bar" in project_part and "<strong>manual</strong>" in project_part
+    assert 'js-compound-collect" title="为 manual ' in project_part and 'data-project="manual"' in project_part
+    assert 'js-compound-curate" data-project="manual"' in project_part
+    # Global overview must never expose collect/curate buttons silently targeting the entry project.
+    assert "js-compound-collect" not in global_part and "js-compound-curate" not in global_part
+    # Per-row proposal buttons still route by each proposal's own project.
     for pid, label in (("manual", "采纳建单"), ("automatic", "提前手动建单")):
-        assert f'js-compound-adopt" data-project="{pid}" data-proposal-id="shared">{label}</button>' in page
+        assert f'js-compound-adopt" data-project="{pid}" data-proposal-id="shared">{label}</button>' in global_part
+        assert f'js-compound-dismiss" data-project="{pid}" data-proposal-id="shared">忽略</button>' in global_part
 
 
 def test_queue_banner_occupants_dependencies_and_legacy_counts():

@@ -36,6 +36,10 @@
   transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease, background-color 0.14s ease;
 }
 
+.compound-card-grid .compound-solution-card[hidden] {
+  display: none;
+}
+
 .compound-card-grid .compound-solution-card:hover {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
   box-shadow: 0 6px 18px rgba(15, 17, 21, 0.08), 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);

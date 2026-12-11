@@ -696,7 +696,17 @@ def render_compound_inner_html(overview: dict[str, Any] | None, *, active_pid: s
     disabled = "" if project.get("effective", {}).get("collect") else " disabled"
     curate_disabled = "" if _can_curate(project) else ' disabled title="当前项目暂无待整理事项"'
     total = (overview or {}).get("summary", {}).get("total_projects", 0)
-    body = _project_panel(project, ts_now) if project else _empty("没有可显示的项目数据。")
+    project_actions = ""
+    if project:
+        project_actions = (
+            '<div class="compound-project-bar">'
+            f'<span class="compound-project-bar-label">当前项目操作 · <strong>{_esc(active_pid)}</strong></span>'
+            '<div class="compound-actions">'
+            f'<button type="button" class="btn btn-ghost btn-xs js-compound-collect" title="为 {_esc(active_pid)} 采集近期完成与返工信号，不调用大模型" data-project="{_esc(active_pid)}"{disabled}>立即采集信号</button>'
+            f'<button type="button" class="btn btn-ghost btn-xs js-compound-curate" data-project="{_esc(active_pid)}"{curate_disabled}>一键发起整理单</button>'
+            '</div></div>'
+        )
+    body = f"{project_actions}{_project_panel(project, ts_now)}" if project else _empty("没有可显示的项目数据。")
     global_body = _global_panel(overview, ts_now) if overview is not None else _empty("尚未加载全局总览。")
     return f"""<div class="compound-head">
     <div class="compound-scope-switch" role="tablist" aria-label="知识沉淀范围">
@@ -705,8 +715,6 @@ def render_compound_inner_html(overview: dict[str, Any] | None, *, active_pid: s
     </div>
     <div class="compound-actions">
       <button type="button" class="btn btn-subtle btn-xs js-compound-refresh">刷新</button>
-      <button type="button" class="btn btn-ghost btn-xs js-compound-collect" title="采集近期完成与返工信号，不调用大模型" data-project="{_esc(active_pid)}"{disabled}>立即采集信号</button>
-      <button type="button" class="btn btn-ghost btn-xs js-compound-curate" data-project="{_esc(active_pid)}"{curate_disabled}>一键发起整理单</button>
     </div>
   </div>
   <div data-compound-scope-panel="project" role="tabpanel" id="compound-project" aria-labelledby="compound-project-tab">{body}</div>

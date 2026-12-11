@@ -198,7 +198,8 @@ def test_milestone_progress_panel_rendering_and_view_switcher_http(tmp_path: Pat
     assert "待验收 1 项" in html
     assert "阻塞/决策 2 项" in html
     assert "闭环外演进 1 项" in html
-    assert "按依赖视角查看 ›" in html
+    assert "按依赖视角查看「Go-Live 闭环」 ›" in html
+    assert 'class="btn btn-ghost btn-xs js-open-milestone-modal" data-project="demo" data-milestone-id="go-live"' in html
     assert "group_by=milestone" in html
 
     # View switcher pills present because len(views) == 2
@@ -215,6 +216,23 @@ def test_milestone_progress_panel_rendering_and_view_switcher_http(tmp_path: Pat
     assert "50.0%" in html_v2
     assert "已完成 1 / 2 项" in html_v2
     assert 'data-milestone-id="v2-evolution" aria-current="true"' in html_v2
+    assert 'data-project="demo" data-milestone-id="v2-evolution"' in html_v2
+    assert "按依赖视角查看「V2 演进」 ›" in html_v2
+
+    # Category progress cards & board links clarify full-project scope and preserve ?milestone=v2-evolution
+    assert "全项目按类别分布" in html_v2
+    assert 'href="/ui/projects/demo?view=scorecard&amp;category=CORE&amp;milestone=v2-evolution#category-progress"' in html_v2
+    assert 'href="/ui/projects/demo?view=tasks&amp;group_by=domain&amp;milestone=v2-evolution"' in html_v2
+
+    # Category detail drill-down preserves ?milestone=v2-evolution on back link and board link
+    html_cat = _html(
+        app.dispatch("GET", "/ui/projects/demo", query={"view": "scorecard", "category": "CORE", "milestone": "v2-evolution"})
+    )
+    _assert_strict_csp(html_cat)
+    assert 'data-milestone-id="v2-evolution" aria-current="true"' in html_cat
+    assert 'href="/ui/projects/demo?view=scorecard&amp;milestone=v2-evolution#category-progress"' in html_cat
+    assert 'href="/ui/projects/demo?view=tasks&amp;group_by=domain&amp;milestone=v2-evolution#domain-group-CORE"' in html_cat
+    assert 'href="/ui/projects/demo?view=tasks&amp;task=CORE-1&amp;milestone=v2-evolution"' in html_cat
 
     # Unknown ?milestone= falls back cleanly to default view
     html_bad = _html(app.dispatch("GET", "/ui/projects/demo", query={"milestone": "does-not-exist"}))

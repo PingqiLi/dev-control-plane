@@ -929,7 +929,7 @@ def render_board_page(
     scored_cat = is_scored_goal_catalog(proj_cfg)
     scorecard_body_html, cat_detail_open = compose_scorecard_body_html(
         active_pid=active_pid, tasks=tasks, label_prefix_rules=label_prefix_rules, catalog_prefixes=catalog_prefixes,
-        goal_scorecard_html=prog_res.goal_scorecard_html, goal_cat=goal_cat, scored_catalog=scored_cat, scorecard_group=scorecard_group, scorecard_category=scorecard_category,
+        goal_scorecard_html=prog_res.goal_scorecard_html, goal_cat=goal_cat, scored_catalog=scored_cat, scorecard_group=scorecard_group, scorecard_category=scorecard_category, selected_milestone=str(active_mv["id"]).strip() if (eff_milestone and active_mv and active_mv.get("id")) else eff_milestone,
     )
     board_view = "scorecard" if (scorecard_group is not None or cat_detail_open) else "tasks"
     if initial_view == "compound":

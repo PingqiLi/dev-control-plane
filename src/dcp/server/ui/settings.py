@@ -139,6 +139,8 @@ LABELS = {
 
 
 def _value(value, key=""):
+    if key == "summary_language_override" and (value is None or (isinstance(value, str) and not value.strip())):
+        return "继承项目语言"
     if value is None:
         return "未知"
     if isinstance(value, bool):
@@ -152,7 +154,12 @@ def _value(value, key=""):
                 label, child = ENUMS.get(k, k), ""
             else:
                 label, child = LABELS.get(k, k), k
-            rows.append(f'<dt>{_esc(label)}</dt><dd>{_value(v, child)}</dd>')
+            if k == "summary_language_override" and (v is None or (isinstance(v, str) and not v.strip())):
+                effective = str(value.get("summary_language") or "").strip()
+                rendered = f"继承项目语言（当前为 {_esc(effective)}）" if effective else "继承项目语言"
+            else:
+                rendered = _value(v, child)
+            rows.append(f'<dt>{_esc(label)}</dt><dd>{rendered}</dd>')
         return '<dl class="setting-values">' + "".join(rows) + "</dl>" if rows else "无"
     if isinstance(value, (list, tuple)):
         return "<ul>" + "".join(f"<li>{_value(v, key)}</li>" for v in value) + "</ul>" if value else "无"
@@ -219,7 +226,12 @@ def _tools(section, data, permissions):
     if section == "patrol":
         html += '<p><a href="?view=compound">查看知识沉淀</a></p>'
         if permissions["patrol"] and values["patrol"]["value"]["enabled"]:
-            html += '<button class="btn" data-operation="run">运行一次巡检</button>'
+            html += (
+                '<div class="patrol-run-row">'
+                '<button type="button" class="btn" data-operation="run">运行一次巡检</button>'
+                '<div id="patrol-run-status" class="patrol-run-status" role="status" aria-live="polite" hidden></div>'
+                '</div>'
+            )
     if section == "tasks" and permissions["preview"]:
         pid = data["project_id"]
         mv_list = values.get("milestone_views", {}).get("value") or []
@@ -255,26 +267,45 @@ def _tools(section, data, permissions):
             if section == "patrol":
                 proj_lang_val = data["sections"]["overview"].get("summary_language", {}).get("value") or "en"
                 comp_override = values["compound"]["value"].get("summary_language_override") or ""
+                comp_effective = values["compound"]["value"].get("summary_language") or proj_lang_val
                 presets = "".join(
                     f'<option value="{code}"></option>'
                     for code in ("en", "zh-CN", "zh-TW", "ja", "ko", "de", "fr", "es")
                 )
+                comp_help = (
+                    f"留空则继承项目语言（项目语言为 {_esc(proj_lang_val)}，当前生效：{_esc(comp_effective)}）。"
+                    if comp_override
+                    else f"留空则继承项目语言（当前为 {_esc(comp_effective)}）。"
+                )
                 inputs.append(
                     f'<datalist id="summary-lang-presets">{presets}</datalist>'
-                    '<label for="settings-summary-lang">项目人读摘要语言（BCP-47，如 en / zh-CN）'
-                    f'<input type="text" class="text-input" id="settings-summary-lang" name="summary_language" '
-                    f'list="summary-lang-presets" value="{_esc(proj_lang_val)}" placeholder="en 或 zh-CN" spellcheck="false"></label>'
-                    '<label for="settings-compound-lang">知识沉淀专属语言覆盖（留空则继承项目语言）'
-                    f'<input type="text" class="text-input" id="settings-compound-lang" name="compound.summary_language" '
-                    f'list="summary-lang-presets" value="{_esc(comp_override)}" placeholder="留空表示继承项目语言偏好" spellcheck="false"></label>'
+                    '<div class="settings-lang-field">'
+                    '<label for="settings-summary-lang">项目人读摘要语言（BCP-47）</label>'
+                    f'<input type="text" class="text-input settings-lang-input" id="settings-summary-lang" name="summary_language" '
+                    f'list="summary-lang-presets" value="{_esc(proj_lang_val)}" placeholder="en 或 zh-CN" '
+                    'aria-describedby="summary-lang-help" spellcheck="false">'
+                    '<span class="field-help" id="summary-lang-help">填写有效 BCP-47 语言标签（如 en、zh-CN、ja）；留空恢复默认 en。</span>'
+                    '<span class="field-error" id="error-summary-language" data-error-for="summary_language" role="alert" hidden></span>'
+                    '</div>'
+                    '<div class="settings-lang-field">'
+                    '<label for="settings-compound-lang">知识沉淀专属语言覆盖</label>'
+                    f'<input type="text" class="text-input settings-lang-input" id="settings-compound-lang" name="compound.summary_language" '
+                    f'list="summary-lang-presets" value="{_esc(comp_override)}" placeholder="例如 ja 或 zh-CN" '
+                    'aria-describedby="compound-lang-help" spellcheck="false">'
+                    f'<span class="field-help" id="compound-lang-help">{comp_help}</span>'
+                    '<span class="field-error" id="error-compound-summary-language" data-error-for="compound.summary_language" role="alert" hidden></span>'
+                    '</div>'
                 )
         apply_button = ('<button type="button" class="btn" id="apply-settings" hidden>应用已预览变更</button>'
                         if data["can_apply_directly"] and manage else "")
         html += f'''<form class="settings-tool" id="settings-draft"><h3>配置变更草稿</h3>{"".join(inputs)}
         <p>预览显示所选配置项的差异。将修改项合并到 project.toml，或在仅在控制面注册配置的项目中直接应用。</p>
         <button class="btn">预览配置变更</button><div id="draft-result" hidden>
-        <label>project.toml 修改项<textarea id="draft-toml" class="text-input" readonly></textarea></label>
-        <button type="button" class="btn" id="copy-toml">复制 TOML</button><pre id="draft-diff"></pre>{apply_button}</div></form>'''
+        <div id="draft-remove-notice" class="settings-remove-notice" hidden></div>
+        <label id="draft-toml-wrap">project.toml 修改项<textarea id="draft-toml" class="text-input" readonly></textarea></label>
+        <div class="actions-row settings-draft-actions"><button type="button" class="btn" id="copy-toml">复制 TOML</button>
+        <button type="button" class="btn" id="copy-diff" hidden>复制差异</button>{apply_button}</div>
+        <pre id="draft-diff"></pre></div></form>'''
     return html
 
 

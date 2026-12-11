@@ -196,6 +196,7 @@ def _render_category_task_row(
     active_pid: str,
     label_prefix_rules: list[dict[str, Any]],
     catalog_prefixes: set[str],
+    selected_milestone: str | None = None,
 ) -> str:
     tid = str(task.get("task_id") or "")
     ctx = task.get("context") or {}
@@ -209,7 +210,8 @@ def _render_category_task_row(
     )
     st = str(task.get("state") or "")
     st_lbl, st_cls, _ = _STATE_META.get(st, (st or "未知", "st-pending", 9))
-    href = f'/ui/projects/{quote(active_pid, safe="")}?view=tasks&amp;task={quote(tid, safe="")}'
+    ms_q = f'&amp;milestone={quote(selected_milestone, safe="")}' if selected_milestone else ""
+    href = f'/ui/projects/{quote(active_pid, safe="")}?view=tasks&amp;task={quote(tid, safe="")}{ms_q}'
     return (
         f'<li class="cat-task-row">'
         f'<div class="cat-task-left">'
@@ -228,9 +230,12 @@ def _render_category_detail(
     active_pid: str,
     label_prefix_rules: list[dict[str, Any]],
     catalog_prefixes: set[str],
+    selected_milestone: str | None = None,
 ) -> str:
-    base_url = f'/ui/projects/{quote(active_pid, safe="")}?view=scorecard'
-    domain_url = f'/ui/projects/{quote(active_pid, safe="")}?view=tasks&amp;group_by=domain#domain-group-{quote(bucket.key, safe="")}'
+    ms_id = str(selected_milestone or "").strip() or None
+    ms_q = f'&amp;milestone={quote(ms_id, safe="")}' if ms_id else ""
+    base_url = f'/ui/projects/{quote(active_pid, safe="")}?view=scorecard{ms_q}'
+    domain_url = f'/ui/projects/{quote(active_pid, safe="")}?view=tasks&amp;group_by=domain{ms_q}#domain-group-{quote(bucket.key, safe="")}'
     open_tasks = [t for t in bucket.tasks if str(t.get("state") or "") not in TERMINAL_TASK_STATES]
     done_tasks = [t for t in bucket.tasks if str(t.get("state") or "") == "done"]
     open_tasks.sort(
@@ -246,7 +251,8 @@ def _render_category_detail(
     if open_tasks:
         rows = "".join(
             _render_category_task_row(
-                t, active_pid=active_pid, label_prefix_rules=label_prefix_rules, catalog_prefixes=catalog_prefixes
+                t, active_pid=active_pid, label_prefix_rules=label_prefix_rules,
+                catalog_prefixes=catalog_prefixes, selected_milestone=ms_id,
             )
             for t in open_tasks
         )
@@ -258,7 +264,8 @@ def _render_category_detail(
     if done_tasks:
         rows = "".join(
             _render_category_task_row(
-                t, active_pid=active_pid, label_prefix_rules=label_prefix_rules, catalog_prefixes=catalog_prefixes
+                t, active_pid=active_pid, label_prefix_rules=label_prefix_rules,
+                catalog_prefixes=catalog_prefixes, selected_milestone=ms_id,
             )
             for t in done_tasks
         )
@@ -297,6 +304,7 @@ def render_category_progress_panel(
     label_prefix_rules: list[dict[str, Any]],
     catalog_prefixes: set[str],
     selected_category: str | None = None,
+    selected_milestone: str | None = None,
 ) -> tuple[str, bool]:
     """Render category progress cards (or a focused category drill-down when `selected_category` matches).
 
@@ -310,6 +318,8 @@ def render_category_progress_panel(
     if not buckets:
         return "", False
 
+    ms_id = str(selected_milestone or "").strip() or None
+    ms_q = f'&amp;milestone={quote(ms_id, safe="")}' if ms_id else ""
     wanted = str(selected_category or "").strip()
     if wanted:
         selected = next((b for b in buckets if b.key == wanted), None) or next(
@@ -322,19 +332,20 @@ def render_category_progress_panel(
                     active_pid=active_pid,
                     label_prefix_rules=label_prefix_rules,
                     catalog_prefixes=catalog_prefixes,
+                    selected_milestone=ms_id,
                 ),
                 True,
             )
 
     base_url = f'/ui/projects/{quote(active_pid, safe="")}?view=scorecard'
-    domain_board_url = f'/ui/projects/{quote(active_pid, safe="")}?view=tasks&amp;group_by=domain'
+    domain_board_url = f'/ui/projects/{quote(active_pid, safe="")}?view=tasks&amp;group_by=domain{ms_q}'
     sum_done = sum(b.done for b in buckets)
     sum_open = sum(b.open_cnt for b in buckets)
     sum_cancelled = sum(b.cancelled for b in buckets)
     cancel_meta = f" · {sum_cancelled} 项已取消不计入" if sum_cancelled else ""
     cards: list[str] = []
     for b in buckets:
-        href = f'{base_url}&amp;category={quote(b.key, safe="")}#category-progress'
+        href = f'{base_url}&amp;category={quote(b.key, safe="")}{ms_q}#category-progress'
         sub_html = f'<span class="cat-card-label">{_esc(b.subtitle)}</span>' if b.subtitle else ""
         cancel_tip = f"（另有 {b.cancelled} 项已取消不计入）" if b.cancelled else ""
         title_attr = f"{b.key}：在途 {b.open_cnt} 项 · 累计已完成 {b.done} 项{cancel_tip}"
@@ -361,12 +372,12 @@ def render_category_progress_panel(
         )
 
     html = (
-        f'<section class="card category-progress-card" id="category-progress" aria-label="按类别分布">'
+        f'<section class="card category-progress-card" id="category-progress" aria-label="全项目按类别分布">'
         f'<div class="cat-prog-head">'
         f"<div>"
-        f'<h2 class="cat-prog-title">按类别分布 '
+        f'<h2 class="cat-prog-title">全项目按类别分布 '
         f'<span class="score-meta">{len(buckets)} 类 · 在途 {sum_open} · 累计已完成 {sum_done} 项{_esc(cancel_meta)}</span></h2>'
-        f'<p class="cat-prog-sub">按任务类别汇总在途与累计交付分布（不含已取消任务），点击卡片查看该类别全部任务。</p>'
+        f'<p class="cat-prog-sub">汇总全项目各任务类别的在途与累计交付分布（不随里程碑筛选，不含已取消任务），点击卡片查看该类别全部任务。</p>'
         f"</div>"
         f'<a class="btn btn-ghost btn-xs" href="{domain_board_url}">按类别查看看板 →</a>'
         f"</div>"
@@ -421,6 +432,7 @@ def compose_scorecard_body_html(
     scored_catalog: bool,
     scorecard_group: str | None = None,
     scorecard_category: str | None = None,
+    selected_milestone: str | None = None,
 ) -> tuple[str, bool]:
     """Compose `slot-scorecard-body` HTML combining category cards with optional goal scorecard.
 
@@ -434,6 +446,7 @@ def compose_scorecard_body_html(
         label_prefix_rules=label_prefix_rules,
         catalog_prefixes=catalog_prefixes,
         selected_category=scorecard_category,
+        selected_milestone=selected_milestone,
     )
     if detail_matched:
         return cat_html, True
