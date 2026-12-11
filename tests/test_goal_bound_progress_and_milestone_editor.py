@@ -253,3 +253,12 @@ def test_settings_api_and_ui_support_milestone_views_preview_apply_and_clear(tmp
     # 6. Invalid milestone_views rejected with 400
     bad = req("POST", "/v1/projects/demo/settings/patch-preview", "writer", {"changes": {"milestone_views": [{"bogus": 1}]}})
     assert bad.status == 400
+
+
+def test_milestone_modal_css_hides_empty_status_line_and_scrolls_cleanly() -> None:
+    from dcp.server.ui import ASSETS
+
+    css = ASSETS["settings.css"].data.decode("utf-8")
+    assert ".ms-status-line:empty { display: none; }" in css
+    assert ".ms-modal {" in css and "overflow-y: auto;" in css
+    assert ".ms-modal-foot {" in css and "border-top:" in css
