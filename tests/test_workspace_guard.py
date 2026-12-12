@@ -1132,6 +1132,9 @@ def test_claim_context_and_worktree_bind_real_epoch(tmp_path, monkeypatch, capsy
     assert read_local_claim_state(mirror) is None
     monkeypatch.chdir(wt)
     assert cli_main(context) == 0
+    # A recycled dcp/<task> branch alone cannot establish a new claim.
+    assert read_local_claim_state(wt) is None
+    assert cli_main([*context, "--bind"]) == 0
     assert read_local_claim_state(wt)["claimed_at"] == pointer["claimed_at"]
     monkeypatch.chdir(mirror)
     assert cli_main([*context, "--bind"]) == 0

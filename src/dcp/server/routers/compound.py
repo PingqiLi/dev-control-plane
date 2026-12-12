@@ -160,15 +160,14 @@ def present_candidate_compound(
 
 def attach_author_compound_lessons(
     ctx: dict[str, Any], spec: Any, task_rec: Any, *, author_view: bool, db: Any = None,
-    path_evidence: PathEvidence | None = None,
+    path_evidence: PathEvidence | None = None, present: bool = True,
 ) -> None:
     """Attach a normal opening packet or a read-only candidate projection."""
     if not author_view or not is_compound_subfeature_enabled(spec.config, "inject_author"):
         return
-    present = (db is not None and path_evidence is None and task_rec.state in ("claimed", "rework")
-               and "notes" not in ctx)  # Full diagnostic reads are not author presentations.
+    # Previews respect existing assignments and budget without consuming either.
     previous = None
-    if present:
+    if db is not None and path_evidence is None and task_rec.state in ("claimed", "rework"):
         try:
             previous = load_task_receipts(db, spec.project_id, [task_rec.task_id]).get(task_rec.task_id, {})
         except Exception:
@@ -180,7 +179,7 @@ def attach_author_compound_lessons(
     if "path_domains" in projected:
         ctx["path_domains"] = projected["path_domains"]
     ctx.update(_author_fields(projected))
-    if previous is not None:
+    if present and previous is not None and "notes" not in ctx:
         try:
             _record_presentation(db, spec, task_rec, projected, previous)
         except Exception:

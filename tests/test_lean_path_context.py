@@ -86,7 +86,7 @@ def test_old_core_is_projected_in_one_request_without_changing_raw_packet(tmp_pa
         return legacy
 
     view = read_author_packet(older_core, "demo", "T-1")
-    assert calls == [("GET", URL + "?view=author&paths=lean")]
+    assert calls == [("GET", URL + "?view=author&paths=lean&read_intent=preview")]
     assert view["paths"] == ["src/run.py"] and INTERNAL.isdisjoint(view)
     assert view["path_conflict"]["holder_task_id"] == "other"
     assert len(legacy["context"]["active_other_leases"]) == 1 and "paths" not in legacy["context"]

@@ -47,7 +47,7 @@ from ...core.tasks import (
     validate_max_auto_retries,
     validate_priority,
 )
-from ...core.tasks.author_packet import lean_author_packet
+from ...core.tasks.author_packet import author_read_status, lean_author_packet
 from ...core.tasks.fsm import completion_review_scope
 from ...core.tasks.models import spec_thin_warning
 from ...pipeline import (
@@ -854,21 +854,23 @@ class TasksRouterMixin:
         preview = query.get("view") == "candidate"
         author_view = query.get("view") == "author" or full or preview
         ctx = self.tasks.build_task_context(pid, tid, require_review_on_land=require_review, author_view=author_view, full=full)
+        read = author_read_status(query, task_rec, ctx)
+        present = read is None or read["matched"]
         if author_view and "dependency_resume" in task_rec.context:
             ctx["dependency_resume"] = task_rec.context["dependency_resume"]
         if preview:
             self._authenticate(headers, "projects:read", pid)
             preview_task_checks(proj.spec, self.plugins.get(proj.spec.adapter), task_rec, ctx, query, db=self.db)
         else:
-            attach_author_compound_lessons(ctx, proj.spec, task_rec, author_view=author_view, db=self.db)
+            attach_author_compound_lessons(ctx, proj.spec, task_rec, author_view=author_view, db=self.db, present=present)
         pre_cfg = resolve_pre_land(proj.spec.config) if ctx["land_checklist"].get("available", True) else {}
         if has_review_routing_policy(pre_cfg):
             ctx["expected_review_profile"] = estimate_task_review_profile(pre_cfg, task_rec)
         if rule_eval is not None:
             ctx["acceptance_rule"] = rule_eval
         if not full and query.get("view") == "author" and query.get("paths") == "lean":
-            ctx = lean_author_packet(ctx, db=self.db)
-            return with_observation_offer(self, task_rec, {"context": ctx})
+            body = {"context": lean_author_packet(ctx, db=self.db), **({"author_read": read} if read else {})}
+            return with_observation_offer(self, task_rec, body) if present else HttpResponse(200, body)
         return HttpResponse(200, {"context": ctx})
 
     def _dependency_warnings(self, pid: str, dependencies: tuple[str, ...]) -> list[str]:

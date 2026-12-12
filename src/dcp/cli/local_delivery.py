@@ -11,9 +11,10 @@ import time
 from ..core import ValidationError
 from ..core.tasks.author_packet import read_author_packet
 from ..core.service_presence import has_standalone_worker, live_service
+from ..harnesses import HarnessRegistry
 from ..pipeline.merge import is_bare_git_repo
 from ..server import WorkerPool
-from .client import _project_id_from_anchor
+from .client import _find_git_toplevel, _project_id_from_anchor, _read_project_from_local_config
 from .errors import BOUNDARY_ERRORS, emit_error
 from .hints import author_hints, task_command
 from .path_observation import refresh
@@ -38,10 +39,11 @@ def claim_worktree(args, pid, resp, client, emit):
         path = Path(tree["worktree_path"])
         if not bind_task_claim(pid, task, cwd=path, explicit=True):
             raise ValidationError(f"could not bind claim to {path}")
-        context = read_author_packet(client.request, pid, args.task_id)
-        if context.get("interface_contracts"):
-            if context.get("claim_token") != task["claim_token"] or not bind_task_claim(pid, context, cwd=path, explicit=True):
-                raise ValidationError("could not bind interface snapshot to this claim")
+        context = read_author_packet(client.request, pid, args.task_id, binding=task)
+        if context.get("claim_token") != task["claim_token"]:
+            raise ValidationError("claim changed while fetching the author context")
+        if context.get("interface_contracts") and not bind_task_claim(pid, context, cwd=path, explicit=True):
+            raise ValidationError("could not bind interface snapshot to this claim")
         author_hints(args, pid, context)
         refresh(client, pid, args.task_id, task["claim_token"], resp.pop("path_observation", None),
                 cwd=path, initialize=True)
@@ -155,6 +157,23 @@ def contract_advisory(client, project, task_id):
     return None
 
 
+def _author_binding(pid, tid, cwd):
+    """Read the local claim before contacting Core. A branch name is not a claim."""
+    if any(os.getenv(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
+        return None
+    binding = read_local_claim_state(cwd)
+    if not binding or (binding["project_id"], binding["task_id"]) != (pid, tid):
+        return None
+    root = _find_git_toplevel((cwd or Path.cwd()).expanduser().resolve())
+    try:
+        if not root or _read_project_from_local_config(root, root) not in (None, pid):
+            return None
+        _, session, _ = HarnessRegistry().detect_identity(os.environ, harness=binding.get("owner_harness"))
+    except (ValueError, ValidationError):
+        return None
+    return binding if not session or session == binding.get("owner_thread") else None
+
+
 def author_context(args, pid, client):
     """Separate capability negotiation from the compact author prompt."""
     envelope = {}
@@ -162,15 +181,29 @@ def author_context(args, pid, client):
     def request(method, url):
         response = client.request(method, url)
         envelope["offer"] = response.get("path_observation")
+        envelope["read"] = response.get("author_read")
         return response
 
-    task = read_author_packet(request, pid, args.task_id, full=args.full)
+    binding = None if args.full else _author_binding(pid, args.task_id, args.worktree)
+    task = read_author_packet(request, pid, args.task_id, full=args.full, binding=binding)
     author_hints(args, pid, task)
     explicit = bool(args.bind or args.worktree)
-    bound = bind_task_claim(pid, task, cwd=args.worktree, explicit=explicit)
+    read = envelope["read"]
+    # Older servers omit the handshake. Never let their response turn a
+    # different or absent local claim into a presentation request.
+    matched = bool(binding and all(binding.get(k) == task.get(k) for k in
+                                   ("project_id", "task_id", "claim_token", "owner_thread", "claimed_at"))
+                   and (read is None or read.get("matched") is True))
+    bound = None
+    if explicit and (prior := read_local_claim_state(args.worktree)):
+        if (prior["project_id"], prior["task_id"]) != (pid, args.task_id):
+            raise ValidationError("the requested worktree is already bound to a different task")
+    if matched or explicit:
+        snapshot = {**task, **{k: read[k] for k in ("owner_gen", "owner_harness") if read and k in read}}
+        bound = bind_task_claim(pid, snapshot, cwd=args.worktree, explicit=explicit)
     if explicit and task.get("claim_token") and not bound:
         raise ValidationError("could not bind the active claim to the requested worktree")
-    if bound and not args.full and not task.get("spec_changed"):
+    if bound and matched and not task.get("spec_changed"):
         advisory = refresh(client, pid, args.task_id, task["claim_token"], envelope.get("offer"),
                            cwd=args.worktree, present=True)
         if advisory:

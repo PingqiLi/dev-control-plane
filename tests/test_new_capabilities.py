@@ -59,9 +59,11 @@ def test_task_board_dag_path_leases_unattended_dispatch_and_escalation(tmp_path:
     author_packets = {}
 
     def request(method, path):
-        assert path.endswith("/context?view=author&paths=lean")
+        assert "/context?view=author&paths=lean&read_intent=author&binding=v1." in path
         response = client.request(method, path)
         ctx = response["context"]
+        assert response["author_read"]["matched"] and ctx["claim_token"] not in path
+        assert ctx["task_id"] not in author_packets
         author_packets[ctx["task_id"]] = ctx
         return response
 

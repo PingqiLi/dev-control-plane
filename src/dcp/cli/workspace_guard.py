@@ -1463,6 +1463,8 @@ def write_local_claim_state(
     *,
     claimed_at: float | None = None,
     owner_thread: str | None = None,
+    owner_gen: int | None = None,
+    owner_harness: str | None = None,
     acked_spec_rev: int = 1,
     interfaces: dict | None = None,
     cwd: Path | None = None,
@@ -1478,6 +1480,8 @@ def write_local_claim_state(
             "claim_token": str(claim_token),
             "claimed_at": claimed_at,
             "owner_thread": owner_thread,
+            "owner_gen": owner_gen,
+            "owner_harness": owner_harness,
             "acked_spec_rev": max(1, int(acked_spec_rev)),
             "updated_at": _utc_now_iso(),
         }
@@ -1487,8 +1491,8 @@ def write_local_claim_state(
             except ValueError:
                 current = {}
             if _claim_identity(current) == _claim_identity(payload):
-                for key in ("last_notified_review_fingerprint", "interface_snapshot"):
-                    if current.get(key):
+                for key in ("last_notified_review_fingerprint", "interface_snapshot", "owner_gen", "owner_harness"):
+                    if current.get(key) and not payload.get(key):
                         payload[key] = current[key]
             if interfaces and "interface_snapshot" not in payload:
                 payload["interface_snapshot"] = interface_snapshot(interfaces)
@@ -1554,6 +1558,8 @@ def bind_task_claim(
         project_id, tid, token, cwd=repo, interfaces=task.get("interface_contracts"),
         claimed_at=task.get("claimed_at", notes.get("claimed_at")),
         owner_thread=task.get("owner_thread") or notes.get("last_owner_thread"),
+        owner_gen=task.get("owner_gen", notes.get("owner_gen")),
+        owner_harness=task.get("owner_harness", notes.get("last_owner_harness")),
         acked_spec_rev=task.get("acked_spec_rev") or notes.get("claim_spec_rev") or notes.get("spec_rev") or 1,
     )
 

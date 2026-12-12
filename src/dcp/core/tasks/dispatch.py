@@ -21,7 +21,7 @@ def dispatch_workers(board, project_id, host, candidates, *, request, workdir, t
             return None
         address = dict(task_id=task_id, claim_token=task.claim_token, owner_thread=owner)
         try:
-            packet = read_author_packet(request, project_id, task_id)
+            packet = read_author_packet(request, project_id, task_id, binding=task.to_dict())
             if packet.get("claim_token") != task.claim_token:
                 raise StaleClaimError("dispatch claim changed before worker launch")
             cwd = workdir(task) if callable(workdir) else workdir

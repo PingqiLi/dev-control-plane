@@ -1,9 +1,13 @@
 """A single path projection for the CLI, unattended workers and HTTP authors."""
 import csv
+import hmac
 import io
+import math
 import shlex
+import time
 from urllib.parse import quote
 
+from ..schema import canonical_bytes
 from .models import paths_overlap
 from .path_reservations import _PathReservations
 
@@ -68,10 +72,51 @@ def lean_author_packet(packet, *, db=None):
     return result
 
 
-def read_author_packet(request, project_id, task_id, *, full=False):
+def _read_fingerprint(binding, *, legacy=False):
+    """Scope a non-authorizing presentation hint to one task, claim and owner."""
+    notes = binding.get("context") if isinstance(binding.get("context"), dict) else {}
+    token, owner = binding.get("claim_token"), binding.get("owner_thread")
+    epoch = binding.get("claimed_at", notes.get("claimed_at"))
+    generation = binding.get("owner_gen", notes.get("owner_gen"))
+    if (not isinstance(token, str) or not token or not isinstance(owner, str) or not owner
+            or (type(epoch) is not int and (type(epoch) is not float or not math.isfinite(epoch)))):
+        return None
+    # A pre-generation pointer still has the token, epoch and exact owner.
+    # Never retry a mismatched modern fingerprint as a legacy one.
+    if legacy or generation is None:
+        generation = None
+    elif type(generation) is not int or generation < 1:
+        return None
+    fields = ["dcp.author-read", binding["project_id"], binding["task_id"], owner, epoch, generation]
+    digest = hmac.digest(token.encode(), canonical_bytes(fields), "sha256").hex()
+    return ("v0." if generation is None else "v1.") + digest
+
+
+def author_read_status(query, task, ctx):
+    """Negotiate read intent outside the prompt. Omitted intent retains the original raw API."""
+    if "read_intent" not in query and "binding" not in query:
+        return None
+    supplied = query.get("binding", "")
+    active = (task.state == "claimed" and task.claim_token and task.claim_token == ctx.get("claim_token")
+              and task.owner_thread == ctx.get("owner_thread") and task.context.get("claimed_at") == ctx.get("claimed_at")
+              and (task.claim_lease_until is None or task.claim_lease_until > time.time()))
+    matched = False
+    if active and query.get("read_intent") == "author" and isinstance(supplied, str) and supplied.isascii():
+        expected = _read_fingerprint(task.to_dict(), legacy=supplied.startswith("v0."))
+        matched = bool(expected and hmac.compare_digest(expected, supplied))
+    return {"matched": matched, "owner_gen": task.context.get("owner_gen"),
+            "owner_harness": task.context.get("last_owner_harness")}
+
+
+def read_author_packet(request, project_id, task_id, *, full=False, binding=None):
     """Negotiate the lean author view in one read, including with a legacy Core."""
     path = f"/v1/projects/{quote(project_id, safe='')}/tasks/{quote(task_id, safe='')}/context"
     query = "full=true" if full else "view=author&paths=lean"
+    if not full:
+        proof = None
+        if binding and (binding.get("project_id"), binding.get("task_id")) == (project_id, task_id):
+            proof = _read_fingerprint(binding)
+        query += f"&read_intent=author&binding={proof}" if proof else "&read_intent=preview"
     packet = request("GET", f"{path}?{query}")["context"]
     if full or ("paths" in packet and "owned_paths" not in packet):
         return packet

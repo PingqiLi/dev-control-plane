@@ -701,7 +701,17 @@ def project_task_compound_context(
     held = old.get("holdout") or (old.get("first_assignment") or {}).get("holdout")
     if incremental and held:
         return _empty_match("holdout")
-    used = session.get("cards", {}) if session.get("owner_gen") == task.context.get("owner_gen") else {}
+    # Headless launch replaces the temporary thread with the worker's session
+    # and advances owner_gen on the same claim. Keep only this handoff's budget.
+    generation = task.context.get("owner_gen")
+    dispatching = (getattr(task, "owner_thread", None) or "").startswith(f"dispatch-{task.task_id}-")
+    handoff = None
+    if (dispatching or session.get("dispatch_claim")) and getattr(task, "claim_token", None):
+        handoff = sha256_json(["compound-dispatch", spec.project_id, task.task_id, task.claim_token])
+    same_claim = session.get("owner_gen") == generation or (
+        handoff and session.get("dispatch_claim") == handoff and type(generation) is int
+        and session.get("owner_gen") == generation - 1)
+    used = session.get("cards", {}) if same_claim else {}
     loaded = load_compound_cards(spec, repo_dir=repo_dir, now=now)
     if held:
         result = _empty_match("holdout")
@@ -733,7 +743,9 @@ def project_task_compound_context(
         for lesson in result["lessons"]:
             cid = lesson["id"]
             charged[cid] = {"check_ref": refs[cid], "bytes": _json_size([lesson])}
-        result["session"] = {"owner_gen": task.context.get("owner_gen"), "cards": charged}
+        result["session"] = {"owner_gen": generation, "cards": charged}
+        if dispatching and handoff:
+            result["session"]["dispatch_claim"] = handoff
     return result
 
 

@@ -37,10 +37,28 @@ The command is a suggestion. Receiving a release notification still
 requires checking availability. Deliberately released paths remain in
 the plan without generating requests to reclaim them.
 
-Older clients can continue using `?view=author`. Older servers ignore the
-extra query parameter and the new client compacts their response in one
-read. In that case conflict hints are limited to the exclusive leases
-reported by that server. Use `dcp task context --id <TASK_ID> --full`
+New clients add `read_intent=preview` for ordinary queries outside a
+matching claim. These show relevant checks without writing Compound
+receipts, spending the author's budget or offering worktree reporting.
+The CLI only refreshes a matching local pointer. A branch name alone
+cannot bind a checkout. Explicit `--bind` remains available for recovery.
+
+A bound author, a successful worktree claim and the unattended dispatcher
+send `read_intent=author&binding=<fingerprint>` on the same GET. The
+fingerprint covers project, task, claim epoch, owner thread and generation
+using the claim token as an HMAC key. Never send the token in the URL.
+Core verifies the current claim and returns `author_read.matched` outside
+the prompt. A mismatch becomes a preview. Older pointers without a
+generation also have to match the token, epoch and thread, then refresh
+their generation on this read. The fingerprint grants no permissions
+and never acknowledges a revision or approves delivery.
+
+Older clients can continue using `?view=author` without either parameter.
+Such requests retain historical author-presentation behavior. Older
+servers ignore the new parameters, so they can still record previews
+as presentations. Upgrade Core first for attribution isolation. New clients
+compact older responses in one read, with conflict hints limited to the
+exclusive leases reported by that server. Use `dcp task context --id <TASK_ID> --full`
 or `?full=true` for the original fields and diagnostic details. A worktree
 claim returns binding metadata in `task` and the author packet in `context`.
 The raw HTTP claim retains the original task record.
