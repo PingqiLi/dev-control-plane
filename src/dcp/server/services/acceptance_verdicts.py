@@ -12,10 +12,11 @@ from dcp.executors import acceptance_batch_policy, merge_batch_verdicts
 from dcp.executors.acceptance_reviewer import extract_task_rereview_meta
 from dcp.pipeline import compute_goal_alignment, linked_issue_number, load_project_goal_catalog
 from dcp.pipeline.github_policy import resolve_github_sync_policy
+from dcp.pipeline.review_paths import receipt_identity
 from dcp.pipeline.review_policy import (
     pre_land_config,
     pre_land_repo_path,
-    resolve_landed_review_profile,
+    prepare_landed_review,
 )
 from dcp.server.services.acceptance_service import (
     _acceptance_cooldown_runs, record_reviewer_cooldowns_from_runs, verify_regression_claims,
@@ -176,10 +177,7 @@ class VerdictBatch:
                     self.catalog_nodes_by_code[_node.display_code] = _node
 
     def landed_meta(self, task):
-        packet = task.to_dict()
-        packet["review_profile"], packet["review_profile_spec"] = resolve_landed_review_profile(
-            self.pre_cfg, packet, pre_land_repo_path(self.proj.spec),
-        )
+        packet = prepare_landed_review(self.pre_cfg, task.to_dict(), pre_land_repo_path(self.proj.spec))
         return extract_task_rereview_meta(packet)
 
     def prepare_entries(self):
@@ -220,6 +218,9 @@ class VerdictBatch:
             )
             if c_snap and "review_profile_sha256" in c_snap:
                 snap_drifted |= c_snap["review_profile_sha256"] != sha256_json([meta["review_profile"], meta["review_profile_spec"]])
+            snap_drifted |= meta["review_path_evidence"]["receipt_sha256"] != receipt_identity(task.to_dict())
+            if c_snap and "review_paths_sha256" in c_snap:
+                snap_drifted |= c_snap["review_paths_sha256"] != sha256_json(meta["review_path_evidence"])
             reviewed_ids = set(unacc_ids)
             if snap_complete:
                 for x in active_snaps:

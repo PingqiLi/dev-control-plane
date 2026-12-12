@@ -232,16 +232,18 @@ def test_small_scoped_candidate_routes_and_finishes(gated, monkeypatch):
 
 @pytest.mark.parametrize("git_fallback", [False, True])
 def test_post_land_cli_and_server_use_same_policy(candidate, monkeypatch, git_fallback):
-    app, spec, _, work, _, head = candidate
+    app, spec, _, work, base, head = candidate
     cfg = spec.config["review"]["pre_land"]
     cfg.update(POLICY, exempt_labels=["skip"])
     app.projects.update_config(spec)
     app.tasks.add_task("demo", TaskSpec("D", "Rerun", depends_on=("T",)))
     app.tasks.add_task("demo", TaskSpec("E", "Archive"))
     app.tasks.update_task_context("demo", "E", {"labels": ["skip"]})
-    app.tasks.mark_awaiting_acceptance("demo", "E", summary={"changed_files": ["doc.md"]})
-    app.tasks.mark_awaiting_acceptance("demo", "T", summary={
-        "commit_sha": head, **({} if git_fallback else {"changed_files": ["first.txt", "last.txt"]}),
+    app.tasks.mark_awaiting_acceptance("demo", "E", operation_id="land:E", summary={
+        "commit_sha": head, "changed_files": ["doc.md"], "changed_files_complete": True})
+    app.tasks.mark_awaiting_acceptance("demo", "T", operation_id="land:T", summary={
+        "commit_sha": head, "base_sha": base, "path_operation_id": "land:T",
+        **({} if git_fallback else {"changed_files": ["first.txt", "last.txt"], "changed_files_complete": True}),
     })
     assert app._acceptance_status_dict("demo")["trigger"]["task_ids"] == ["T"]
     expected = pre_land_config(spec)["custom_review_profiles"]["counts"]

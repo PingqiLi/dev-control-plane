@@ -11,7 +11,7 @@ from dcp.executors import ReviewerCooldownStore
 from dcp.pipeline import load_project_goal_catalog
 from dcp.server import ControlPlaneApp, WorkerPool
 from test_batch2_p1_reliability import request
-from test_land_fencing import _init_bare_and_work, _make_project, _push_branch_commit
+from test_land_fencing import _git, _init_bare_and_work, _make_project, _push_branch_commit
 from test_reviewer_token_efficiency import FINDING, install_reviewer, result
 from test_rework_arbitration_ui import _make_app
 
@@ -261,16 +261,41 @@ def test_task_note_cli_file_and_http_preserve_live_contract(tmp_path, capsys):
     assert landed.status == 202, landed.body
 
 
+def _review_project(tmp_path, **options):
+    bare, work, _ = _init_bare_and_work(tmp_path)
+    spec = _make_project(bare, review_scope="all")
+    spec.config["review"]["post_land"].update(options)
+    app = ControlPlaneApp(StateDB(tmp_path / "review.db"))
+    app.projects.register(spec)
+    return app, work
+
+
+def _settled_small_change(app, work, tid, path):
+    _git(work, "fetch", "origin", "main")
+    head = _push_branch_commit(work, "FETCH_HEAD", tid, {path: f"label = '{tid}'\n"}, "small change")
+    app.tasks.add_task("demo", TaskSpec(tid, tid, owned_paths=(path,)))
+    task = app.tasks.claim_task("demo", tid, owner_thread="worker", harness="human")
+    response = request(app, "POST", "land", {"commit_sha": head, "task_id": tid, "claim_token": task.claim_token})
+    assert response.status == 202, response.body
+    assert WorkerPool(app).run_once("worker", run_maintenance=False)
+    op = app.ops.get("demo", response.body["operation"]["operation_id"])
+    assert op.state == "succeeded", op.error
+    landed = app.tasks.get("demo", tid)
+    assert landed.state == "awaiting_acceptance"
+    assert landed.context["last_settled_operation_id"] == op.operation_id
+    assert landed.context["completion_summary"]["changed_files"] == [path]
+    _git(work, "fetch", "origin", "main")
+
+
 def test_review_cli_escalating_reject_and_fallback_cohort(tmp_path, monkeypatch, capsys):
-    app = _make_app(tmp_path, config={"review": {"post_land": {"coalesce_fallback_pack": True}}})
+    app, work = _review_project(tmp_path, coalesce_fallback_pack=True)
     for tid in ("A", "B"):
-        app.tasks.add_task("demo", TaskSpec(tid, tid))
-        app.tasks.mark_awaiting_acceptance("demo", tid, summary={"changed_files": [f"{tid}/main.py"]})
+        _settled_small_change(app, work, tid, f"{tid}/main.py")
     def review(profile, tids, prompt):
         return [result(tid, "reject", [FINDING]) if tid == "A" else result(tid) for tid in tids]
     calls = install_reviewer(monkeypatch, review)
     out = cli(app, capsys, "acceptance", "review-batch", "--tasks", "A,B", "--execution-mode", "escalating",
-              "--precompute-diff-chars", "0", "--workdir", str(tmp_path), "--dry-run")
+              "--precompute-diff-chars", "0", "--workdir", str(work), "--dry-run")
     assert calls == [("claude_opus_high", ["A", "B"]), ("gemini_neon_high", ["B"])]
     assert [(p["profile_id"], p["task_ids"]) for p in out["cohorts"]] == calls
     assert out["merged"]["results"]["A"]["verdict"] == "reject"
@@ -278,7 +303,7 @@ def test_review_cli_escalating_reject_and_fallback_cohort(tmp_path, monkeypatch,
 
 
 def test_review_cli_lightweight_cooldown_across_batches(tmp_path, monkeypatch, capsys):
-    app = _make_app(tmp_path, config={"review": {"post_land": {"quota_cooldown_sec": 600, "enable_failover": False}}})
+    app, work = _review_project(tmp_path, quota_cooldown_sec=600, enable_failover=False)
     store_dir = tmp_path / "checkpoints"
     store = ReviewerCooldownStore(store_dir)
     store.record_cooldown("expired", "quota_exhausted", now=1)
@@ -288,10 +313,9 @@ def test_review_cli_lightweight_cooldown_across_batches(tmp_path, monkeypatch, c
         return [result(tid) for tid in tids]
     calls = install_reviewer(monkeypatch, review)
     def batch(tid):
-        app.tasks.add_task("demo", TaskSpec(tid, tid))
-        app.tasks.mark_awaiting_acceptance("demo", tid, summary={"changed_files": ["pkg/main.py"]})
+        _settled_small_change(app, work, tid, "pkg/main.py")
         return cli(app, capsys, "acceptance", "review-batch", "--tasks", tid, "--single-reviewer-lightweight",
-                   "--checkpoint-dir", str(store_dir), "--no-resume", "--workdir", str(tmp_path))
+                   "--checkpoint-dir", str(store_dir), "--no-resume", "--workdir", str(work))
     first = batch("first")
     assert set(first["active_cooldowns"]) == {"claude_opus_high"}
     assert 0 < store.active_cooldowns()["claude_opus_high"]["remaining_sec"] <= 600

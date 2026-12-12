@@ -177,6 +177,7 @@ def review_route(cfg, changed_files, task, *, owned_scope=False):
     packet = task if isinstance(task, dict) else {}
     ctx = getattr(task, "context", None) or packet.get("context") or {}
     labels = {str(label).casefold() for label in (ctx.get("labels") or packet.get("labels") or ())}
+    locked = ctx.get("locked_rework_findings") or packet.get("locked_rework_findings")
     for rule in cfg.get("profile_routing_rules", ()):
         profile = rule["profile"]
         # An exemption always requires positive evidence, even for an opted-out rule.
@@ -191,8 +192,10 @@ def review_route(cfg, changed_files, task, *, owned_scope=False):
             and (not globs or _matches_globs(path, globs)) for path in files
         )):
             continue
+        if locked and profile == "exempt":
+            return "code_strict", None, None
         return profile, cfg.get("custom_review_profiles", {}).get(profile), rule
-    if safe and any(label.casefold() in labels for label in cfg.get("exempt_labels", ())):
+    if safe and not locked and any(label.casefold() in labels for label in cfg.get("exempt_labels", ())):
         return "exempt", None, None
     if (safe and "artifact_integrity" in cfg.get("review_profiles", _REVIEW_PROFILES)
             and all(_matches_globs(path, cfg.get("non_code_globs", ())) for path in files)):
@@ -337,7 +340,7 @@ def gated_review_route(cfg, files, task, lock_key, *, verified=True, owned_scope
         return "policy_exempt", False
     if lock_key and cfg.get("skip_on_lock_key", True) is True:
         return "serial_lock", high_risk
-    if impact:
+    if impact or ctx.get("locked_rework_findings"):
         return None, True
     if profile != "code_strict" and rule:
         if rule.get("route_in_pre_land", spec.get("route_in_pre_land", True) if spec else True):

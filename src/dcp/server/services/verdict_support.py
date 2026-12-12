@@ -18,6 +18,8 @@ from dcp.executors.acceptance_reviewer import (
     scope_lock_proposal,
 )
 from dcp.pipeline.goal_catalog import catalog_write
+from dcp.pipeline.milestone_views import evaluate_task_acceptance_rule
+from dcp.pipeline.review_paths import receipt_identity
 from dcp.server.services.acceptance_snapshots import review_inputs
 from dcp.server.services.task_decisions import submit_decision
 from dcp.server.services.task_workflow import project_prefix_rules, transaction_tasks
@@ -204,6 +206,7 @@ def check_rework_snapshot(app, before: TaskRecord, current: TaskRecord) -> None:
     keys = ("review_reject_count", "locked_rework_findings", "locked_rework_version", "spec_rev",
             "review_feedback", "last_acceptance_review", "prior_review_sha")
     if (current.state != before.state
+            or receipt_identity(before.to_dict()) != receipt_identity(current.to_dict())
             or review_inputs(before, {})[0] != review_inputs(current, {})[0]
             or any(before.context.get(k) != current.context.get(k) for k in keys)):
         raise ConflictError(f"task {before.task_id} changed during review")
@@ -473,22 +476,31 @@ def synthesize_in_progress_kv(
     }
 
 
-def complete_reviewed_task(app, pid, tid, review, award, *, sync_github, sync_explicit, now):
+def complete_reviewed_task(app, pid, tid, review, award, *, sync_github, sync_explicit, now, scope=None):
     with catalog_write(app.projects, pid) as (conn, snapshot):
         task = app.tasks.get(pid, tid, conn=conn)
         if task.state == "done":
             return task, []
         if task.state != "awaiting_acceptance" or task.context.get("last_acceptance_review") != review:
             return task, ["review_changed"]
-        decision = evaluate_task_completion(
-            conn, app.tasks, pid, tid, resolve=snapshot.resolver(app.plugins),
-        )
+        if scope and scope["review_path_evidence"]["receipt_sha256"] != receipt_identity(task.to_dict()):
+            return task, ["review_changed"]
+        resolver = snapshot.resolver(app.plugins)
+
+        def resolve(conn, board, spec, live):
+            # The batch reconstructed truncated receipts outside this transaction.
+            def rule(project, record):
+                return evaluate_task_acceptance_rule(project, {**record.to_dict(), **(scope or {})})
+            return resolver(conn, board, spec, live, rule_evaluator=rule)
+
+        decision = evaluate_task_completion(conn, app.tasks, pid, tid, resolve=resolve)
         if decision.blockers:
             return task, decision.blockers
         summary = task.context.get("completion_summary") or {}
         task, _ = app.tasks.complete_task(
             pid, tid, summary={
-                **({"changed_files": summary["changed_files"]} if "changed_files" in summary else {}),
+                **{k: summary[k] for k in ("changed_files", "changed_files_complete", "base_sha", "path_operation_id")
+                   if k in summary},
                 **({"commit_sha": review["commit_sha"]} if review["commit_sha"] else {}),
                 "independent_review": review, "award": award,
             },

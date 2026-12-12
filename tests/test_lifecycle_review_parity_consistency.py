@@ -120,10 +120,8 @@ def test_explicit_forced_batch_reviews_exempt_task(candidate, monkeypatch, reque
     app.projects.update_config(spec)
     app.tasks.add_task("demo", TaskSpec("E", "Archived record", labels=("archive",)))
     for tid in ("T", "E"):
-        summary = {"changed_files": ["first.txt"]}
-        if tid == "T" or requested == "E,T":
-            summary["commit_sha"] = head
-        app.tasks.mark_awaiting_acceptance("demo", tid, summary=summary)
+        summary = {"changed_files": ["first.txt", "last.txt"], "commit_sha": head, "changed_files_complete": True}
+        app.tasks.mark_awaiting_acceptance("demo", tid, summary=summary, operation_id="land:" + tid)
     trigger = app._acceptance_status_dict("demo")["trigger"]
     assert trigger["task_ids"] == ["T"]
     assert trigger["policy_exempt_task_ids"] == ["E"]

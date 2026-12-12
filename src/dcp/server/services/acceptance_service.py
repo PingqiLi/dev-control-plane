@@ -42,6 +42,7 @@ from dcp.pipeline.review_policy import (
     pre_land_config,
     pre_land_repo_path,
 )
+from dcp.pipeline.review_paths import candidate_evidence, review_inputs
 from dcp.pipeline.wake import build_rework_wake_event
 from dcp.server.services.repair_budget import consume_repair, repair_inputs
 from dcp.server.services.task_notifications import enqueue_task_operator_notification
@@ -105,7 +106,10 @@ def _pre_land_fingerprint(
         **({"remote_review_authors": _candidate_authors(task, op)} if review_cfg.get("executor") == "remote_pull" else {}),
         "review_profile": profile,
         **({"review_profile_spec": profile_spec} if profile_spec is not None else {}),
-        "policy_version": [5, review_cfg, review_post_land_cfg(spec.config)],
+        "policy_version": [6, review_cfg, review_post_land_cfg(spec.config)],
+        # Exact base, head and tree above bind the change set. Disjoint reuse
+        # deliberately compares an earlier base whose diff may be a superset.
+        "path_input": [snapshot.get("changed_files_verified"), snapshot.get("changed_files_complete", True)],
         **({"delivery_contract": [spec.adapter, spec.default_branch, spec.config.get("merge"),
                                   spec.config.get("verify"), review_signoff_cfg(spec.config)]}
            if review_cfg.get("mode") == "gated" else {}),
@@ -354,14 +358,21 @@ def _remaining_rework_findings(meta, frozen, findings, res, threshold):
     return remaining, closed_ids
 
 
+def _rework_meta(task, review):
+    return extract_task_rereview_meta({
+        **task.to_dict(), "review_profile": review.get("review_profile", "code_strict"),
+        "review_profile_spec": review.get("review_profile_spec"),
+        **{k: review[k] for k in ("changed_files", "changed_files_verified", "review_path_evidence") if k in review},
+    })
+
+
 def pre_land_rework_updates(
     task: TaskRecord, review: dict[str, Any], fingerprint: str, threshold: float,
     *,
     now: float | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else now
-    meta = extract_task_rereview_meta({**task.to_dict(), "review_profile": review.get("review_profile", "code_strict"),
-                                      "review_profile_spec": review.get("review_profile_spec")})
+    meta = _rework_meta(task, review)
     frozen = {f["finding_id"]: f for f in meta["locked_rework_findings"]}
     findings = review_findings(review, finding_fingerprint)
     remaining, _ = _remaining_rework_findings(meta, frozen, findings, review, threshold)
@@ -382,13 +393,14 @@ def pre_land_rework_updates(
             "at": ts,
             "verdict": "reject", "commit_sha": review["commit_sha"], "review_fingerprint": fingerprint,
             "open_finding_ids": sorted(remaining), "findings": remaining_values,
+            **{key: review[key] for key in ("review_profile", "review_path_evidence") if key in review},
             "blocker_count": blocker_cnt, "major_count": major_cnt,
             "summaries": review.get("summaries") or [],
         },
     }
 
 
-def _reject_requires_signoff(spec, task, alignment, manual_tasks, signoff_items, plugin):
+def _reject_requires_signoff(spec, task, alignment, manual_tasks, signoff_items, plugin, *, scope=None):
     ctx = task.context
     alignment = alignment if isinstance(alignment, dict) else {}
     bound = set(alignment.get("all_bound_ids") or ()) | set(alignment.get("all_bound_codes") or ())
@@ -397,7 +409,8 @@ def _reject_requires_signoff(spec, task, alignment, manual_tasks, signoff_items,
             bound.update(str(item[key]) for key in ("id", "code") if item.get(key))
     if (ctx.get("requires_human_signoff") or isinstance(ctx.get("human_signoff_pending"), dict)
             or is_manual_acceptance_task(task.to_dict(), manual_tasks) or bound & signoff_items
-            or (has_acceptance_rules(spec.config) and evaluate_task_acceptance_rule(spec, task)["requires_human_signoff"])):
+            or (has_acceptance_rules(spec.config) and evaluate_task_acceptance_rule(
+                spec, {**task.to_dict(), **(scope or {})})["requires_human_signoff"])):
         return True
     acceptance = getattr(plugin, "acceptance", None)
     if acceptance is None:
@@ -429,15 +442,14 @@ def evaluate_pre_land_reject_settlement(
     manual_tasks_set = set(policy.get("manual_acceptance_tasks") or ())
     signoff_set = set(policy.get("human_signoff_items") or ())
 
-    meta = extract_task_rereview_meta({**task.to_dict(), "review_profile": review.get("review_profile", "code_strict"),
-                                      "review_profile_spec": review.get("review_profile_spec")})
+    meta = _rework_meta(task, review)
     frozen = {f["finding_id"]: f for f in meta["locked_rework_findings"]}
     remaining_list = updates["review_feedback"]["findings"]
     remaining_ids = {f["finding_id"] for f in remaining_list if isinstance(f, dict) and f.get("finding_id")}
     findings = remaining_list or [f for f in (review.get("findings") or []) if isinstance(f, dict)]
     rej_count = int(updates["review_reject_count"])
     needs_signoff = rej_count >= max_rejects and _reject_requires_signoff(
-        spec, task, ctx.get("goal_alignment") or {}, manual_tasks_set, signoff_set, plugin,
+        spec, task, ctx.get("goal_alignment") or {}, manual_tasks_set, signoff_set, plugin, scope=meta,
     )
     # Candidate review historically locks the first rejection unless explicitly disabled.
     decision = decide_rework(
@@ -564,7 +576,9 @@ def candidate_review_report(app, spec, snapshot, review, *, fingerprint, mode, e
         review = dict(review)
         verify_regression_claims(review, extract_task_rereview_meta(packet), spec, snapshot["commit_sha"],
                                  base=snapshot["authoritative_base_sha"])
+    scope = review_inputs(candidate_evidence(snapshot, packet))
     metadata = {"task_id": snapshot["task_id"], "commit_sha": snapshot["commit_sha"],
+                "review_path_evidence": scope["review_path_evidence"],
                 "authoritative_base_sha": snapshot["authoritative_base_sha"], "executor": executor}
     metadata.update(review_profile=snapshot.get("review_profile", "code_strict"),
                     review_profile_spec=snapshot.get("review_profile_spec"),
@@ -572,7 +586,7 @@ def candidate_review_report(app, spec, snapshot, review, *, fingerprint, mode, e
     if worker_id is not None:
         metadata.update(worker_id=worker_id, reviewer_principal=reviewer_principal)
     evidence = app.db.cas.put_json({
-        **review, "fingerprint": fingerprint, "project_id": spec.project_id,
+        **review, **scope, "fingerprint": fingerprint, "project_id": spec.project_id,
         **{k: snapshot[k] for k in CANDIDATE_FIELDS}, **metadata,
     })
     findings = review.get("findings") or []
@@ -606,7 +620,7 @@ def apply_pre_land_reject(app, conn, spec, task, op, report, now, *, allow_auto_
     settlement = evaluate_pre_land_reject_settlement(
         spec, task, evidence, updates, policy=policy, plugin=plugin, allow_auto_split=allow_auto_split,
         repair=repair_inputs(app, conn, spec, task, evidence, policy, head=evidence["commit_sha"],
-                             runs=evidence.get("reviewer_runs"), profile=evidence.get("review_profile")),
+                             runs=evidence.get("reviewer_runs"), profile=evidence.get("review_profile"), scope=evidence),
     )
     consume_repair(app, conn, task, updates["review_feedback"])
     updates.update(settlement.get("extra_updates", {}))

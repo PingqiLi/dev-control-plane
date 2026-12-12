@@ -48,7 +48,7 @@ from ..executors.acceptance_reviewer import (
 from ..executors.reviewer_profiles import resolve_reviewer_profiles, select_fixed_post_land_reviewers
 from ..harnesses import HarnessRegistry
 from ..pipeline.wake import rework_wake_id
-from ..pipeline.review_policy import resolve_landed_review_profile
+from ..pipeline.review_policy import prepare_landed_review
 from .errors import NETWORK_ERRORS
 from .client import CliClient, _q
 
@@ -353,11 +353,10 @@ def _run_single_acceptance_batch(
         except Exception:
             pass
         b_ctx = base_t.get("context") if isinstance(base_t.get("context"), dict) else {}
-        profile, profile_spec = resolve_landed_review_profile(pre_cfg, base_t, workdir)
+        base_t = prepare_landed_review(pre_cfg, base_t, workdir)
+        profile, profile_spec = base_t["review_profile"], base_t["review_profile_spec"]
         if profile == "exempt" and not (include_exempt and base_t.get("state") == "awaiting_acceptance"):
             continue
-        base_t["review_profile"] = profile
-        base_t["review_profile_spec"] = profile_spec
         base_t["downstream_tasks"] = (status.get("downstream_tasks") or {}).get(tid, [])
         rereview_meta = extract_task_rereview_meta(base_t)
         base_t["review_reject_count"] = rereview_meta["review_reject_count"]
@@ -380,10 +379,11 @@ def _run_single_acceptance_batch(
                 snap_entry[f"{field}_cas_sha256"] = base_t[f"{field}_cas_sha256"]
         snap_entry["acceptance_sha256"] = contract_sha
         snap_entry["review_profile_sha256"] = sha256_json([profile, profile_spec])
+        snap_entry["review_paths_sha256"] = sha256_json(base_t["review_path_evidence"])
         reviewed_snapshots[tid] = snap_entry
         task_fingerprints[tid] = compute_review_snapshot_fingerprint(snap_entry)
-        if pre_cfg:
-            task_fingerprints[tid] = sha256_json([task_fingerprints[tid], profile, profile_spec])
+        task_fingerprints[tid] = sha256_json([task_fingerprints[tid], profile, profile_spec,
+                                              snap_entry["review_paths_sha256"]])
         packets.append(base_t)
 
     task_ids = [pkt["task_id"] for pkt in packets]

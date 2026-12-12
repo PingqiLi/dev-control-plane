@@ -21,6 +21,7 @@ from typing import Any
 from ..core.review_policy import review_signoff_cfg
 from ..core import ProjectSpec, TaskRecord, ValidationError
 from ..core.tasks.models import paths_overlap
+from .review_paths import signoff_scope
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
 _ALLOWED_VIEW_KEYS = frozenset(
@@ -580,7 +581,10 @@ def evaluate_task_acceptance_rule(
     reasons: list[str] = []
     requires_human_signoff = False
 
-    owned_paths = task.owned_paths if isinstance(task, TaskRecord) else task.get("owned_paths", ())
+    owned_paths, incomplete = signoff_scope(task)
+    if incomplete and rules.human_signoff_paths:
+        requires_human_signoff = True
+        reasons.append("unverified_delivery_paths")
     for prefix in rules.human_signoff_paths:
         if any(paths_overlap(prefix, path) or fnmatchcase(path, prefix) for path in owned_paths):
             requires_human_signoff = True

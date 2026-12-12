@@ -89,6 +89,16 @@ def complete_task_impl(
         task = app.tasks.get(pid, tid, conn=conn)
         if from_decision and not can_transition("submit_decision", task.state):
             raise ConflictError(f"cannot submit decision for {tid} in state '{task.state}'; requeue first")
+        # A caller-supplied summary may contain useful notes, but it cannot
+        # attest Git changes or inherit a previous worker's settlement identity.
+        supplied = body.get("summary")
+        prior = task.context.get("last_settled_operation_id")
+        if supplied is None and prior and task.state in ("ready", "claimed", "verifying"):
+            supplied = {}
+        if isinstance(supplied, dict) and (
+            prior or {"path_operation_id", "changed_files", "changed_files_complete", "base_sha"} & supplied.keys()
+        ):
+            supplied = {**supplied, "path_operation_id": None, "changed_files_complete": False}
         decision = evaluate_task_completion(
             conn, app.tasks, pid, tid, resolve=catalog_snapshot.resolver(app.plugins),
             decision_id=expected_decision_id, source="task" if from_decision else "manual_complete",
@@ -107,7 +117,7 @@ def complete_task_impl(
                 raise ConflictError(f"task {tid} awaits acceptance ({reasons}); explicit bypass_acceptance requires projects:write")
         if decision and decision.blockers and not awaiting:
             rec = app.tasks.mark_awaiting_acceptance(
-                pid, tid, summary={**(body["summary"] if isinstance(body.get("summary"), dict) else {}), **decision.summary()},
+                pid, tid, summary={**(supplied if isinstance(supplied, dict) else {}), **decision.summary()},
                 expected_claim_token=expected_ct, conn=conn,
                 sync_github_on_complete=(
                     bool(auto_sync and want_close) if "sync_github" in body or not want_close else None
@@ -116,7 +126,7 @@ def complete_task_impl(
             unblocked = []
         else:
             rec, unblocked = app.tasks.complete_task(
-                pid, tid, actor=actor, summary=body.get("summary"), expected_claim_token=expected_ct,
+                pid, tid, actor=actor, summary=supplied, expected_claim_token=expected_ct,
                 expected_decision_id=expected_decision_id, expected_updated_at=expected_updated_at,
                 queue_github_close=(want_close if auto_sync else None),
                 github_sync_explicit=body.get("sync_github") is True, conn=conn,

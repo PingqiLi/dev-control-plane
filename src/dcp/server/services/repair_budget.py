@@ -48,7 +48,7 @@ def _confirmed_regressions(task, review, runs, policy, config):
     return {fid for fid, models in support.items() if len(models) >= 2}
 
 
-def repair_inputs(app, conn, spec, task, review, policy, *, head, runs, profile):
+def repair_inputs(app, conn, spec, task, review, policy, *, head, runs, profile, scope=None):
     """Read the family allowance under the settlement writer using authoritative task identity."""
     mode = policy.get("bounded_repair", "off")
     if mode == "off":
@@ -65,15 +65,18 @@ def repair_inputs(app, conn, spec, task, review, policy, *, head, runs, profile)
     reproduced = {item["finding_id"] for item in checks if isinstance(item, dict) and item.get("finding_id")
                   and item.get("status") == "reproducible" and str(item.get("evidence") or "").strip()}
     protected = resolve_protected_paths(spec.config)
+    evidence = scope or {}
+    files = set(task.owned_paths).union(evidence.get("changed_files") or ())
     risk = (profile != "code_strict" or review.get("questions") or review.get("infra_retryable")
             or ctx.get("requires_authorization") or review.get("requires_authorization")
-            or any(paths_overlap(path, p) for path in task.owned_paths for p in protected)
+            or (protected and evidence.get("changed_files_verified") is not True)
+            or any(paths_overlap(path, p) for path in files for p in protected)
             or any(f.get("requires_authorization") or f.get("severity") == "blocker"
                    or f.get("scope") in ("data_integrity", "authorization", "security")
                    for f in review.get("findings") or [] if isinstance(f, dict)))
-    scope = sha256_json([get_task_spec_rev(ctx), task.owned_paths, task.acceptance, task.exploratory_acceptance,
-                         ctx.get("description_cas_sha256"), ctx.get("issue_body_cas_sha256")])
-    return {"mode": mode, "root_task_id": root, "family_key": family_key, "scope_sha256": scope, "head": head, "spent": spent,
+    contract = sha256_json([get_task_spec_rev(ctx), task.owned_paths, task.acceptance, task.exploratory_acceptance,
+                            ctx.get("description_cas_sha256"), ctx.get("issue_body_cas_sha256")])
+    return {"mode": mode, "root_task_id": root, "family_key": family_key, "scope_sha256": contract, "head": head, "spent": spent,
             "risk": bool(risk), "reproduced": reproduced,
             "confirmed_regressions": _confirmed_regressions(task, review, runs, policy,
                 candidate_reviewer_config(spec.config) if task.state != "awaiting_acceptance" else spec.config)}

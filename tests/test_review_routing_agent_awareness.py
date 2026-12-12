@@ -142,8 +142,8 @@ def test_context_prefers_delivered_paths_when_available(app, state, changed):
     settle = app.tasks.complete_task if state == "done" else app.tasks.mark_awaiting_acceptance
     settle("demo", "T", summary={"changed_files": changed})
     estimate = app.dispatch("GET", f"{TASKS}/T/context").body["context"]["expected_review_profile"]
-    assert estimate["basis"] == ("delivered_changed_files" if changed else "owned_paths_and_labels")
-    assert estimate["profile"] == ("code_strict" if changed else "exempt")
+    assert estimate["basis"] == "unverified_delivery"
+    assert estimate["profile"] == "code_strict" and "available_exempt_labels" not in estimate
 
 
 def test_warnings_for_effective_paths_and_labels(app):

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import re
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,11 +18,11 @@ from dcp.core.review_policy import (
 from dcp.executors import acceptance_batch_policy
 from dcp.executors.acceptance_reviewer import (
     COMPLEMENTARY_FAMILIES,
-    _landed_commit_sha,
     resolve_reviewer_profiles,
     select_failover_candidates,
     select_reviewers_for_author_family,
 )
+from .review_paths import candidate_evidence, landed_evidence, receipt_identity, review_inputs
 
 
 def ordered_exempt_labels(cfg: dict[str, Any]) -> list[str]:
@@ -66,10 +64,10 @@ def estimate_task_review_profile(cfg: dict[str, Any], task: TaskRecord | dict[st
     packet = task.to_dict() if isinstance(task, TaskRecord) else task
     ctx = packet.get("context") or {}
     labels = ctx.get("labels") or packet.get("labels") or ()
-    summary = ctx.get("completion_summary") or packet.get("completion_summary")
-    delivered = summary.get("changed_files") if isinstance(summary, dict) else None
-    if packet.get("state") in ("awaiting_acceptance", "done") and isinstance(delivered, list) and delivered:
-        paths, basis = delivered, "delivered_changed_files"
+    if packet.get("state") in ("awaiting_acceptance", "done"):
+        evidence = landed_evidence(packet)
+        paths = evidence.paths if evidence.verified else ()
+        basis = "delivered_changed_files" if paths else "unverified_delivery"
     else:
         paths = [p for raw in packet.get("owned_paths") or () if (p := raw.strip().strip("/"))]
         basis = "owned_paths_and_labels" if paths else "no_paths_declared"
@@ -87,7 +85,8 @@ def estimate_task_review_profile(cfg: dict[str, Any], task: TaskRecord | dict[st
             result["explicitly_out_of_scope"] = spec["explicitly_out_of_scope"]
     if warning := check_exempt_label_paths_warning(cfg, paths, labels):
         result["warning"] = warning
-    if profile != "exempt" and (available := ordered_exempt_labels(cfg)) and all(_safe_scope_path(cfg, p) for p in paths):
+    if (basis != "unverified_delivery" and profile != "exempt" and (available := ordered_exempt_labels(cfg))
+            and all(_safe_scope_path(cfg, p) for p in paths)):
         result["available_exempt_labels"] = available
         if "exempt_guidance" in cfg:
             result["exempt_guidance"] = cfg["exempt_guidance"]
@@ -98,31 +97,27 @@ def resolve_pre_land_review_profile(cfg, changed_files, task=None) -> str:
     return resolve_review_profile_and_spec(cfg, changed_files, task)[0]
 
 
+def prepare_landed_review(cfg, packet, workdir=None):
+    """Use identical evidence for the CLI prompt, verdict merger and server settlement."""
+    evidence = landed_evidence(packet, workdir)
+    profile, spec = (resolve_review_profile_and_spec(cfg, evidence.paths, packet)
+                     if evidence.verified and evidence.paths else ("code_strict", None))
+    inputs = review_inputs(evidence)
+    inputs["review_path_evidence"]["receipt_sha256"] = receipt_identity(packet)
+    return {**packet, **inputs, "review_profile": profile, "review_profile_spec": spec,
+            **({"base_sha": evidence.base_sha} if evidence.verified and evidence.base_sha else {})}
+
+
 def resolve_landed_review_profile(cfg, packet, workdir=None):
-    """Route on delivered paths only. Older summaries could truncate at 64 paths."""
-    ctx = packet.get("context") or {}
-    summary = ctx.get("completion_summary") or {}
-    files = summary.get("changed_files")
-    if not isinstance(files, list) or not files or not summary.get("changed_files_complete", len(files) != 64):
-        files = []
-        sha = _landed_commit_sha(packet)
-        if (workdir and re.fullmatch(r"[0-9a-f]{40}", sha)
-                and any(cfg.get(k) for k in ("profile_routing_rules", "exempt_labels", "non_code_globs"))):
-            try:
-                diff = subprocess.run(
-                    ["git", "-C", str(workdir), "diff-tree", "--root", "--first-parent", "-m", "-r",
-                     "--no-renames", "--no-commit-id", "--name-only", "-z", sha, "--"],
-                    capture_output=True, check=True, timeout=5,
-                )
-                files = [path for path in diff.stdout.decode().split("\0") if path]
-            except (OSError, UnicodeError, subprocess.SubprocessError):
-                pass  # A missing commit cannot establish a non-code exemption.
-    return resolve_review_profile_and_spec(cfg, files, packet)
+    projected = prepare_landed_review(cfg, packet, workdir)
+    return projected["review_profile"], projected["review_profile_spec"]
 
 
 def _candidate_route(cfg, payload, task):
-    files = payload.get("changed_files") if payload.get("changed_files_verified") is True else ()
-    return _review_route(cfg, files, task)
+    evidence = candidate_evidence(payload)
+    if not evidence.verified or not evidence.paths:
+        return "code_strict", None, None
+    return _review_route(cfg, evidence.paths, task)
 
 
 def _candidate_profile(cfg, payload, task):

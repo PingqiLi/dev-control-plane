@@ -39,6 +39,7 @@ from ..harnesses.headless import (
 
 from ..core.reviewer_defaults import COMPLEMENTARY_FAMILIES, DEFAULT_BATCH_REVIEWERS, DEFAULT_REVIEWER_PROFILES
 from .review_delta import _delta_baseline_issue
+from .review_scope import finding_scope, review_file_scope
 from .rework_diagnosis import DIAGNOSIS_SCHEMA, with_diagnostic_role
 from .review_plan import DeadlineCancelEvent, FirstPassPlan, attempt_profile, merge_first_pass_findings
 from .reviewer_profiles import (
@@ -706,6 +707,7 @@ def select_reviewers_for_task(
     ctx = task_packet.get("context") or {}
     if (
         any((p.get("goal_alignment") or {}).get("unaccepted_items") for p in (task_packet, ctx))
+        or task_packet.get("changed_files_verified") is False
         or extract_task_rereview_meta(task_packet)["review_reject_count"]
         or int(task_packet.get("priority", 100)) < int(policy.get("single_reviewer_min_priority", 25))
     ):
@@ -1462,6 +1464,8 @@ def resolve_effective_task_paths(pkt: dict[str, Any], *, workdir: Path | None = 
     ctx = pkt.get("context") if isinstance(pkt.get("context"), dict) else {}
     summary = ctx.get("completion_summary") if isinstance(ctx.get("completion_summary"), dict) else {}
     paths: dict[str, None] = {}
+    if "changed_files_verified" in pkt:
+        return list(finding_scope(pkt))
     sources = (pkt.get("effective_paths"), pkt.get("owned_paths"), pkt.get("changed_files"), summary.get("changed_files"))
     for source in sources:
         if isinstance(source, str):
@@ -1705,6 +1709,8 @@ def plan_review_cohorts(
 
     cohorts: list[dict[str, Any]] = []
     for pkt in task_packets:
+        # Batch packing may use the plan as a locality hint even when a
+        # delivery is unverified. It cannot narrow review or grant a waiver.
         raw_paths = pkt.get("effective_paths") or pkt.get("owned_paths") or []
         norm_paths = {_normalize_rel_path(str(p)) for p in raw_paths if _normalize_rel_path(str(p))}
         clusters = {_cohort_path_cluster(p) for p in norm_paths}
@@ -2842,7 +2848,7 @@ def extract_task_rereview_meta(pkt: dict[str, Any]) -> dict[str, Any]:
     meta = {
         "review_profile": profile or "code_strict",
         "review_profile_spec": pkt.get("review_profile_spec", ctx.get("review_profile_spec")),
-        "owned_paths": pkt.get("owned_paths") or [],
+        **review_file_scope(pkt),
         "closed_finding_ids": sorted(closed),
         "prior_review_sha": _prior_review_sha(pkt),
         "rereview_full_fallback_reason": fallback or "",
@@ -2852,9 +2858,7 @@ def extract_task_rereview_meta(pkt: dict[str, Any]) -> dict[str, Any]:
         "locked_rework_findings": [f for f in locked_findings if f["finding_id"] not in closed],
         "previous_findings": [f for f in previous_findings if f["finding_id"] not in closed],
     }
-    meta["locked_rework_findings"] = [
-        f for f in meta["locked_rework_findings"] if not _profile_nonblocking(f, meta)
-    ]
+    # A different diff or review route cannot silently close a frozen defect.
     return meta
 
 
@@ -2864,14 +2868,20 @@ def _scoped_spec(meta):
 
 
 def _profile_nonblocking(finding, meta):
+    if _matches_locked_finding(finding, meta.get("locked_rework_findings") or ()):
+        return False
     spec = _scoped_spec(meta)
     severity = str(finding.get("severity") or "").strip().lower()
     if spec and not spec.get("allow_reject_on_major", False) and severity != "blocker":
         return True
     if meta.get("review_profile") == "artifact_integrity" or (spec and spec.get("non_blocking_outside_owned_paths", True)):
         path = _normalize_rel_path(finding.get("location") or "")
-        if path and meta.get("owned_paths"):
-            return bool(find_paths_outside_owned([path], meta["owned_paths"]))
+        if path and (paths := finding_scope(meta)):
+            if finding.get("scope") == "direct_regression" and is_scope_locked(meta):
+                anchor = _DELTA_ANCHOR_RE.search(str(finding.get("regression_cause") or ""))
+                if anchor and not find_paths_outside_owned([_normalize_rel_path(anchor.group())], paths):
+                    return False  # The actual delta is independently verified at settlement.
+            return bool(find_paths_outside_owned([path], paths))
     return False
 
 
@@ -3887,8 +3897,8 @@ def prof_short(tag: str) -> str:
     return "".join(ch if ch.isalnum() else "_" for ch in tag.split()[0].lower()).strip("_") or "rev"
 
 
-_UPSTREAM_RULE = ("- If a gap originates in upstream code or runtime outside task.owned_paths, NEVER reject "
-                  "this task. Record it in out_of_scope_proposals. Use needs_human only for a genuine operator decision.")
+_UPSTREAM_RULE = ("- Use verified changed files for scope, even outside task.owned_paths. Keep all frozen checks. "
+                  "NEVER reject for unrelated upstream code or runtime issues. Record them in out_of_scope_proposals.")
 
 _REVIEW_RUBRICS = {
     "code_strict": (
@@ -4013,7 +4023,12 @@ def _format_task_context_markdown(
                    if isinstance(task, dict) and all(task.get(key) for key in ("task_id", "state", "title"))]
         if entries:
             lines.extend(["- Downstream / follow-up tasks:", *entries])
-    if owned:
+    if "changed_files_verified" in pkt:
+        files = finding_scope(pkt)
+        scope = ", ".join(f"`{path}`" for path in files[:64])
+        lines.append(f"- Verified changed files ({len(files)}, first 64 shown): {scope}" if files else
+                     "- Changed files unverified. Inspect the full diff before excluding any finding.")
+    elif owned:
         lines.append(f"- Owned paths: {', '.join(f'`{p}`' for p in owned)}")
     if goal_items:
         lines.append("- Bound unaccepted capability items:")

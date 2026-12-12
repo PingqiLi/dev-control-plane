@@ -102,6 +102,8 @@ class ReviewedTask:
             "at": batch.ts,
             "commit_sha": self.head_sha,
             "review_fingerprint": self.entry["reviewed_fp"],
+            "review_profile": batch.task_review_meta[tid]["review_profile"],
+            "review_path_evidence": batch.task_review_meta[tid]["review_path_evidence"],
             "node_ids": sorted(self.reviewed_ids),
             "node_target_hashes": {k: v for k, v in self.entry["targets"].items() if k in self.reviewed_ids},
             "spec_rev": get_task_spec_rev(task.context),
@@ -213,7 +215,9 @@ class ReviewedTask:
                         if any(
                             key in batch.manual_tasks_set or (rec is not None and (
                                 is_manual_acceptance_task(rec.to_dict(), batch.manual_tasks_set)
-                                or evaluate_task_acceptance_rule(batch.proj.spec, rec)["requires_human_signoff"]
+                                or evaluate_task_acceptance_rule(
+                                    batch.proj.spec, {**rec.to_dict(), **batch.task_review_meta.get(rec.task_id, {})}
+                                )["requires_human_signoff"]
                             ))
                             for key, rec in node_bindings
                         ):
@@ -279,7 +283,9 @@ class ReviewedTask:
                         self.task.context.get("requires_human_signoff")
                         or is_manual_acceptance_task(self.task.to_dict(), batch.manual_tasks_set)
                         or (has_acceptance_rules(batch.proj.spec.config)
-                            and evaluate_task_acceptance_rule(batch.proj.spec, self.task)["requires_human_signoff"])
+                            and evaluate_task_acceptance_rule(
+                                batch.proj.spec, {**self.task.to_dict(), **batch.task_review_meta[tid]}
+                            )["requires_human_signoff"])
                         or (signoff_codes & batch.signoff_set)
                         or (set(ready_ids) & manual_protected_nodes)
                     )
@@ -453,7 +459,7 @@ class ReviewedTask:
             ):
                 cur_t, blockers = complete_reviewed_task(app,
                     pid, tid, self.review_record, award, sync_github=want_gh,
-                    sync_explicit=sync_pref is True, now=batch.ts,
+                    sync_explicit=sync_pref is True, now=batch.ts, scope=batch.task_review_meta[tid],
                 )
             gh_sync = None
             if (
@@ -513,7 +519,7 @@ class ReviewedTask:
             self.review_record["open_finding_ids"] = sorted(remaining)
             needs_signoff = self.rej_count >= batch.max_rejects and _reject_requires_signoff(
                 batch.proj.spec, task, completion_alignment(task, batch.all_tasks_by_id, batch.live_al_map),
-                batch.manual_tasks_set, batch.signoff_set, batch.plugin,
+                batch.manual_tasks_set, batch.signoff_set, batch.plugin, scope=meta,
             )
             with app.db.write() as conn:
                 board = transaction_tasks(app, conn)
@@ -526,7 +532,8 @@ class ReviewedTask:
                     allow_split=batch.auto_split_on_non_blocking_max_rejects, needs_signoff=needs_signoff,
                     legacy_blockers=self.finding_blocker_cnt,
                     repair=repair_inputs(app, conn, batch.proj.spec, task, self.res, batch.policy,
-                                         head=self.head_sha, runs=batch.body.get("reviewer_runs"), profile=meta["review_profile"]),
+                                         head=self.head_sha, runs=batch.body.get("reviewer_runs"),
+                                         profile=meta["review_profile"], scope=meta),
                 )
                 self.review_record["rework_decision"] = decision.record
                 consume_repair(app, conn, task, self.review_record)
