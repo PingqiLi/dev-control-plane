@@ -653,6 +653,8 @@
       el.onerror = reject;
       document.head.appendChild(el);
     });
+    const root = document.documentElement;
+    if (root.dataset.bootSplit) root.dataset.graphPending = "1";
     dagLoading = Promise.all([load(style), load(script)]).then(() => {
       dagAssetsReady = true;
       if (effectiveLayoutMode() === "dag") {
@@ -667,7 +669,16 @@
       dagLoading = null;
       style.remove();
       script.remove();
+      if (effectiveLayoutMode() === "dag") {
+        urlLayoutOverride = "list";
+        applyFilters();
+      }
       showToast("依赖图加载失败，请刷新页面后重试。", true);
+    }).finally(() => {
+      if (root.dataset.graphPending) {
+        delete root.dataset.graphPending;
+        delete root.dataset.bootSplit;
+      }
     });
     return dagLoading;
   }
@@ -1017,7 +1028,7 @@
     kc.dataset.taskId = tid;
     if (plStatus && plLabel) kc.dataset.prelandStatus = plStatus;
 
-    // Row 1: Priority glyph + Monospace ID on left, concise sub-status tag on right
+    // Row 1: Priority label + Monospace ID on left, concise sub-status tag on right
     const top = document.createElement("div");
     top.className = "kanban-card-top";
     const topLeft = document.createElement("div");
@@ -1027,16 +1038,9 @@
       const prioCls = (src.dataset.prioCls || "prio-p2").trim();
       if (prioTxt) {
         const pCell = document.createElement("span");
-        pCell.className = "prio-cell " + prioCls;
+        pCell.className = "prio-cell badge " + prioCls;
         pCell.title = "优先级 " + prioTxt;
-        const glyph = document.createElement("span");
-        glyph.className = "prio-glyph";
-        glyph.setAttribute("aria-hidden", "true");
-        glyph.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
-        const pLbl = document.createElement("span");
-        pLbl.className = "badge " + prioCls + " prio-label";
-        pLbl.textContent = prioTxt;
-        pCell.append(glyph, pLbl);
+        pCell.textContent = prioTxt;
         topLeft.append(pCell);
       } else {
         const prioSrc = src.querySelector?.(".prio-cell");
@@ -1309,6 +1313,10 @@
       }
     }
 
+    // SSR and live patches both carry updated_at in taskVersion. Keep
+    // the source order for equal timestamps and cards with no timestamp.
+    const recent = doneCards.map(card => ({ card, time: Number(card.dataset.taskVersion) || 0 }));
+    recent.sort((a, b) => b.time - a.time);
     const stages = [
       {
         key: "todo",
@@ -1335,7 +1343,7 @@
         key: "done",
         title: "已完成",
         dot: "group-dot-done",
-        main: doneCards,
+        main: recent.map(item => item.card),
         emptyText: "暂无已完成任务",
       },
     ];
@@ -1465,9 +1473,13 @@
     const emptyProject = Number(document.body.dataset.projectTaskCount ?? cards.length) === 0;
     syncMobileDag(m === "dag" && !emptyProject && !isDesktopShell());
     for (const btn of layoutBtns) {
-      btn.classList.toggle("is-active", btn.dataset.layoutMode === m);
+      const active = btn.dataset.layoutMode === m;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
     }
     listBoardEl?.classList.toggle("hidden", m !== "list");
+    // Restore visibility before deep-link scrolling measures the selected row.
+    if (document.documentElement.dataset?.bootLayout) delete document.documentElement.dataset.bootLayout;
     if (m === "board") {
       dagBoardEl?.classList.add("hidden");
       renderKanbanBoard(!!isSubFiltering);
@@ -1542,7 +1554,8 @@
       q.length > 0;
     document.body.dataset.subFiltering = isSubFiltering ? "1" : "0";
     const isNarrowView = view !== "tasks";
-    const isDagLayout = effectiveLayoutMode() === "dag";
+    const layout = effectiveLayoutMode();
+    const isDagLayout = layout === "dag";
 
     updateFilterPopoverBadge();
     saveCurrentViewFilters(view);
@@ -1558,7 +1571,7 @@
     for (const card of cards) {
       const bucket = card.dataset.statusBucket || "";
       const scope = card.dataset.scope || "";
-      const hay = (
+      const hay = !terms.length ? "" : (
         card.dataset.search ||
         [card.dataset.taskId, card.dataset.idText, card.dataset.aliases, card.dataset.title]
           .filter(Boolean)
@@ -1599,7 +1612,9 @@
       item.classList.toggle("hidden", inInbox && !matches);
       if (inInbox && matches && !item.classList.contains("is-resolved")) shown++;
     }
-    if (!isDagLayout) {
+    // Group counts and folds are list-only. Recompute them on entry, not on
+    // every board refresh. The card visibility flags still drive the board.
+    if (layout === "list") {
       suppressGroupPersist = true;
       for (const grp of allGroups) {
         const visCount = grp.querySelectorAll(".task-card:not(.hidden)").length;
@@ -1652,7 +1667,7 @@
     // Close Inspector cleanly if the currently selected task was filtered out (list/board only;
     // in DAG mode, search/filter dims non-matches and Inspector stays open while task remains in graph scope)
     if (!isDagLayout && selectedTaskId && document.body.dataset.inspectorOpen === "1") {
-      const selCard = cards.find((c) => c.dataset.taskId === selectedTaskId);
+      const selCard = cardById.get(selectedTaskId);
       if ((!selCard || selCard.classList.contains("hidden")) && selCard?.dataset.liveRemoved !== "1" && !inspectorHasDraft()) {
         closeInspector({ restoreFocus: false });
       }
@@ -1752,6 +1767,12 @@
       if (view === "scorecard" && link.classList.contains("milestone-pill")) dest.searchParams.set("view", "scorecard");
       if (link.href !== dest.href) link.href = dest.href;
     }
+    const back = document.getElementById?.("group-return");
+    if (back) {
+      const link = layout !== "dag" && buildBackGroupLinkFromUrl();
+      back.classList.toggle("hidden", !link);
+      if (link) { back.href = link.href; back.textContent = link.label; }
+    }
     if (url.href !== window.location.href) window.history[method](window.history.state, "", url);
     lastSyncedUrlSearch = window.location.search || "";
   }
@@ -1778,7 +1799,14 @@
   }
 
   for (const btn of layoutBtns) {
-    btn.addEventListener("click", () => setLayoutMode(btn.dataset.layoutMode || "board"));
+    const mode = btn.dataset.layoutMode || "board";
+    if (activeGroupBy !== "status" && mode !== "list") {
+      btn.title = "切换至全项目" + (mode === "board" ? "看板" : "依赖图") + "，保留当前筛选";
+    }
+    btn.addEventListener("click", () => {
+      if (activeGroupBy === "status") setLayoutMode(mode);
+      else if (mode !== "list") jumpToProjectLayout(mode);
+    });
   }
 
   const compoundPanel = document.getElementById("compound-panel");
@@ -1935,7 +1963,7 @@
       if (searchInput) searchInput.value = savedF ? savedF.query : "";
     }
     groupSnapshot = null;
-    if (target === "tasks") {
+    if (target === "tasks" || options.skipPersistView) {
       restoreDefaultGroupStates();
     }
 
@@ -2610,7 +2638,7 @@
     for (const key of ["group_by", "group", "milestone", "task", "operation_id"]) params.delete(key);
     params.set("view", "tasks");
     params.set("layout", targetLayout);
-    if (targetLayout === "dag" && activeGroupBy !== "status") {
+    if (activeGroupBy !== "status") {
       params.set("from_group_by", activeGroupBy);
       const curMs = (new URLSearchParams(window.location?.search || "").get("milestone") || "").trim();
       if (curMs) params.set("milestone", curMs);
@@ -2829,9 +2857,10 @@
           openInspectorForCard(card, curLayout === "dag" ? (dagController?.getNodeElement(selectedTaskId) || card) : card);
         }
       }
-    } else if (lowerKey === "b" && isDesktopShell() && supportsBoardView(activeView)) {
+    } else if (lowerKey === "b" && isDesktopShell() && ["tasks", "goal"].includes(activeView)) {
       e.preventDefault();
-      setLayoutMode(curLayout === "board" ? "list" : "board");
+      if (activeGroupBy !== "status") jumpToProjectLayout("board");
+      else setLayoutMode(curLayout === "board" ? "list" : "board");
     }
   });
 
@@ -3066,7 +3095,6 @@
 
   // Initialize dock, saved group fold states, URL deep links (?view=&layout=&task=), and desktop layout/view
   syncViewportMode(true);
-  restoreDefaultGroupStates();
   let savedView = "";
   try {
     const savedLayout = localStorage.getItem(LAYOUT_STORAGE_KEY) || "board";
@@ -4141,7 +4169,7 @@
     for (const card of cards) {
       const bucket = card.dataset.statusBucket || "";
       const scope = card.dataset.scope || "";
-      const hay = (
+      const hay = !terms.length ? "" : (
         card.dataset.search ||
         [card.dataset.taskId, card.dataset.idText, card.dataset.aliases, card.dataset.title]
           .filter(Boolean)
@@ -4201,7 +4229,7 @@
       const nextDs = incomingById.get(tid);
       if (nextDs) {
         incomingById.delete(tid);
-        const updates = Object.entries(nextDs).filter(([key, value]) => card.dataset[key] !== String(value));
+        const updates = Object.entries(nextDs).filter(([key, value]) => (card.dataset[key] ?? "") !== String(value));
         if (!updates.length && !card.dataset.liveRemoved) continue;
         if (card.dataset.liveRemoved) delete card.dataset.liveRemoved;
         for (const [key, value] of updates) card.dataset[key] = value;

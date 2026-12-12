@@ -109,12 +109,14 @@ def _render_group_by_bar(
             )
         ms_sub_html = f'<div class="group-bar-milestones" aria-label="里程碑切换">{"".join(ms_pills)}</div>'
 
-    dag_jump_html = ""
+    dag_jump_html = '<a class="group-return hidden" id="group-return"></a>' if group_by == "status" else (
+        '<span class="group-layout-hint desktop-only">当前分组使用列表。切换到看板或依赖图会显示全项目。</span>'
+    )
     if group_by != "status" and has_dep_edges:
         base_dag_url = _build_board_url(active_pid, milestone=preserve_ms)
         sep = "&" if "?" in base_dag_url else "?"
         dag_href = f"{base_dag_url}{sep}layout=dag&from_group_by={group_by}"
-        dag_jump_html = (
+        dag_jump_html += (
             f'<a class="group-bar-dag-link" href="{_esc(dag_href)}" '
             f'title="切换到全项目交互式任务依赖图">查看全项目依赖图 →</a>'
         )
@@ -997,7 +999,7 @@ def render_board_page(
     scorecard_head_views = "scorecard tasks" if has_milestone_panel else "scorecard"
 
     return f"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-workspace="{_esc(active_pid)}" data-grouping="{_esc(eff_group_by)}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -1005,6 +1007,7 @@ def render_board_page(
   <meta name="apple-mobile-web-app-title" content="TaskBoard">
   <title>{_esc(active_pid)} · DCP TaskBoard</title>
   {render_head_assets()}
+  <script src="{asset_url('app.js')}" defer></script>
 </head>
 <body data-active-project="{_esc(active_pid)}" data-view="{board_view}" data-layout="list" data-project-task-count="{len(tasks)}" data-group-by="{_esc(eff_group_by)}"{milestone_panel_attr}{board_rev_attr} data-attention-count="{att_cnt}" data-blocked-heads-count="{blocked_heads_cnt}" data-manual-count="{manual_cnt}" data-other-attention-count="{other_attn_total}" data-rendered-at="{int(ts_now)}">
   <a class="skip-link" href="#main-content">跳至主要内容</a>
@@ -1048,12 +1051,6 @@ def render_board_page(
             </div>
           </div>
 
-          <div class="view-slot" data-views="tasks">
-            <nav class="phone-board-links" aria-label="看板快捷导航">
-              <a href="#task-search">搜索任务</a>
-              <a href="#board-group-bar">任务分组</a>
-            </nav>
-          </div>
           <div class="view-slot" data-views="inbox" id="board-health">{render_bottlenecks((effective_patrol_state or {}).get("findings", []))}</div>
           <div class="view-slot slot-nudge" data-views="tasks">
             {inbox_nudge_html}
@@ -1191,7 +1188,6 @@ def render_board_page(
   </div>
   {modals_html}
 
-  <script src="{asset_url('app.js')}" defer></script>
 </body>
 </html>
 """

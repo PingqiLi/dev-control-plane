@@ -1,0 +1,75 @@
+/* Keep the real list as the fallback without laying it out under a pending board. */
+@media (min-width: 960px) {
+  :root[data-boot-layout] #task-workspace,
+  :root[data-boot-layout]:not([data-boot-layout="list"]) #list-board,
+  :root[data-boot-layout="dag"] :is(.slot-overview, .slot-nudge, .board-view-intro) {
+    display: none;
+  }
+  :root[data-boot-layout] .layout-switch { visibility: hidden; }
+  :root[data-boot-split] .app-shell {
+    grid-template-columns: var(--sidebar-w, 224px) minmax(0, 1fr) var(--inspector-w, clamp(380px, 30vw, 464px));
+  }
+  :root:is([data-boot-layout="board"], [data-boot-layout="dag"], [data-boot-layout="filtered"]) .slot-tasks::after {
+    content: "正在加载任务…";
+    display: block;
+    padding: 20px 24px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+}
+
+/* Anchor to the header instead of the trigger when a wide inspector leaves little room. */
+@container app-main (max-width: 520px) {
+  .main-header { position: relative; z-index: 43; }
+  .main-header .filter-popover { position: static; }
+  .header-task-controls .search-kbd { display: none; }
+  .header-task-controls .search-input { padding-inline: 6px; }
+  .main-header .filter-popover-body {
+    inset: calc(100% - 2px) auto auto 10px;
+    max-width: calc(100% - 20px);
+  }
+}
+
+/* Keep the four workflow stages in order. Empty stages yield space to real tasks. */
+@container app-main (min-width: 840px) {
+  .kanban-board:not(.hidden) { display: flex; }
+  .kanban-col { flex: 1 1 0; }
+  .kanban-col:has(.kanban-empty) { flex-grow: .46; min-width: 132px; }
+  .kanban-empty { padding-inline: 4px; }
+}
+@container app-main (max-width: 839px) {
+  .kanban-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container app-main (max-width: 520px) {
+  .kanban-board { grid-template-columns: minmax(0, 1fr); padding-inline: 10px; }
+}
+
+/* One search row, one filter row and the actual grouping controls on phones. */
+@media (max-width: 959px) {
+  body[data-view="tasks"] .board-view-intro,
+  .slot-nudge:empty, .slot-overview:not(:has(> *)) { display: none; }
+  body[data-view="tasks"] .main-scroll > .container { gap: 6px; }
+  #task-workspace { padding: 0; background: transparent; border: 0; }
+  #task-toolbar { gap: 6px; }
+  #task-toolbar .search-wrap { min-width: 0; }
+  #task-toolbar .toolbar-controls {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  #task-toolbar .filter-field { flex: 1 1 112px; }
+  #task-toolbar .toolbar-count { font-size: 12px; white-space: nowrap; }
+  #task-toolbar .filter-popover-foot { padding: 0; margin: 4px 0 0; border: 0; }
+  .board-group-bar { padding-block: 6px; }
+  .group-by-switch .group-by-tab { min-height: 44px; white-space: nowrap; }
+  .task-card { padding: 9px 12px; }
+  .task-details { margin-top: 5px; }
+}
+
+.group-layout-hint, .group-return { font-size: 12px; line-height: 1.5; }
+.group-layout-hint { color: var(--muted); }
+.group-return { font-weight: 600; }
+@media (min-width: 960px) {
+  .js-ready .group-bar-dag-link { display: none; }
+}

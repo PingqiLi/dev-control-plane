@@ -2149,7 +2149,10 @@ const initialCards = [
   makeCard({ taskId: "K-REJ", idText: "K-REJ", title: "合入前打回待修", state: "ready", statusBucket: "ready", bucketLabel: "待开发", bucketCls: "st-ready", rework: "1", isRework: "1", isTerminal: "0", prio: "P1", prioCls: "prio-p1", prioNum: "15", depends: "[]", prelandStatus: "reject", prelandLabel: "合入前打回", prelandTip: "最近一次合入前预审未通过（11112222）" }),
   makeCard({ taskId: "K-HUMAN", idText: "K-HUMAN", title: "合入前需人工确认", state: "escalated", statusBucket: "escalated", bucketLabel: "需决策", bucketCls: "st-escalated", rework: "0", isRework: "0", isTerminal: "0", prio: "P1", prioCls: "prio-p1", prioNum: "18", depends: "[]", prelandStatus: "needs_human", prelandLabel: "合入前需人工", prelandTip: "最近一次合入前预审建议人工确认（33334444）" }),
   makeCard({ taskId: "K-PASS", idText: "K-PASS", title: "合入前通过待验收", state: "awaiting_acceptance", statusBucket: "review_queued", bucketLabel: "待复审", bucketCls: "st-review_queued", rework: "0", isRework: "0", isTerminal: "0", prio: "P2", prioCls: "prio-p2", prioNum: "25", depends: "[]", prelandStatus: "pass", prelandLabel: "合入前通过", prelandTip: "最近一次合入前预审已通过（55556666）" }),
-  makeCard({ taskId: "K-DONE", idText: "K-DONE", title: "已完成任务", state: "done", statusBucket: "done", bucketLabel: "已完成", bucketCls: "st-done", rework: "0", isRework: "0", isTerminal: "1", prio: "P2", prioCls: "prio-p2", prioNum: "30", depends: "[]", prelandStatus: "pending", prelandLabel: "合入前排队", prelandTip: "不应展示" }),
+  ...[1, 5, 3, 6, 2, 4].map(time => makeCard({
+    taskId: "D-" + time, state: "done", statusBucket: "done", taskVersion: String(time),
+  })),
+  makeCard({ taskId: "K-DONE", taskVersion: "7", idText: "K-DONE", title: "已完成任务", state: "done", statusBucket: "done", bucketLabel: "已完成", bucketCls: "st-done", rework: "0", isRework: "0", isTerminal: "1", prio: "P2", prioCls: "prio-p2", prioNum: "30", depends: "[]", prelandStatus: "pending", prelandLabel: "合入前排队", prelandTip: "不应展示" }),
   makeCard({ taskId: "K-DROP", idText: "K-DROP", title: "即将取消任务", state: "ready", statusBucket: "ready", bucketLabel: "待开发", bucketCls: "st-ready", rework: "0", isRework: "0", isTerminal: "0", prio: "P2", prioCls: "prio-p2", prioNum: "40", depends: "[]" }),
 ];
 
@@ -2296,6 +2299,7 @@ global.fetch = async (url) => {
   assert(kcPend.querySelector(".prio-cell.prio-p1"), "Kanban card must build priority cell from dataset");
 
   const kcClaim = findKc("K-CLAIM");
+  assert.equal(kcClaim.querySelector(".prio-cell").textContent, "P0");
   const claimChip = findChip(kcClaim, "claimed");
   assert(claimChip && claimChip.textContent === "合入前复审中" && claimChip.classList.contains("chip-preland"));
   assert(kcClaim.textContent.includes("返工高优"), "Active rework card must retain 返工高优 alongside pre-land chip");
@@ -2309,6 +2313,8 @@ global.fetch = async (url) => {
   const passChip = findChip(findKc("K-PASS"), "pass");
   assert(passChip && passChip.textContent === "合入前通过" && passChip.classList.contains("chip-go"));
 
+  const preview = () => Array.from(kanbanBoard.querySelectorAll(".kanban-card-done"), c => c.dataset.taskId);
+  assert.deepEqual(preview(), ["K-DONE", "D-6", "D-5", "D-4", "D-3"]);
   const kcDone = findKc("K-DONE");
   assert(kcDone && !findChip(kcDone, "pending"), "Terminal done Kanban card must NOT render pre-land chip");
 
@@ -2341,14 +2347,15 @@ global.fetch = async (url) => {
     project_id: "demo",
     revision: "rev-2",
     server_time: 1800000200,
-    counts: { total: 7, inbox: 4, review: 1, escalated: 1, rework: 1, active: 3, ready: 1, done: 1 },
+    counts: { total: 8, inbox: 4, review: 1, escalated: 1, rework: 1, active: 3, ready: 1, done: 2 },
     tasks: [
       { taskId: "K-PEND", idText: "K-PEND", title: "合入前排队任务", state: "claimed", statusBucket: "active", bucketLabel: "执行中", bucketCls: "st-active", rework: "0", isRework: "0", isTerminal: "0", assignee: "Codex · w1", prio: "P1", prioCls: "prio-p1", prioNum: "10", depends: "[]", prelandStatus: "pass", prelandLabel: "合入前通过", prelandTip: "最近一次合入前预审已通过（43c9782f）" },
       { taskId: "K-CLAIM", idText: "K-CLAIM", title: "返工合入前复审中", state: "claimed", statusBucket: "active", bucketLabel: "执行中", bucketCls: "st-active", rework: "1", isRework: "1", isTerminal: "0", assignee: "Codex · w2", prio: "P0", prioCls: "prio-p0", prioNum: "5", depends: "[]", prelandStatus: "claimed", prelandLabel: "合入前复审中", prelandTip: "合入前预审进行中（a5ee9acb · macbook）" },
       { taskId: "K-REJ", idText: "K-REJ", title: "合入前打回待修", state: "ready", statusBucket: "ready", bucketLabel: "待开发", bucketCls: "st-ready", rework: "0", isRework: "0", isTerminal: "0", prio: "P1", prioCls: "prio-p1", prioNum: "15", depends: "[]", prelandStatus: "", prelandLabel: "", prelandTip: "" },
       { taskId: "K-HUMAN", idText: "K-HUMAN", title: "合入前需人工确认", state: "escalated", statusBucket: "escalated", bucketLabel: "需决策", bucketCls: "st-escalated", rework: "0", isRework: "0", isTerminal: "0", prio: "P1", prioCls: "prio-p1", prioNum: "18", depends: "[]", prelandStatus: "needs_human", prelandLabel: "合入前需人工", prelandTip: "最近一次合入前预审建议人工确认（33334444）" },
       { taskId: "K-PASS", idText: "K-PASS", title: "合入前通过待验收", state: "awaiting_acceptance", statusBucket: "review_queued", bucketLabel: "待复审", bucketCls: "st-review_queued", rework: "0", isRework: "0", isTerminal: "0", prio: "P2", prioCls: "prio-p2", prioNum: "25", depends: "[]", prelandStatus: "pass", prelandLabel: "合入前通过", prelandTip: "最近一次合入前预审已通过（55556666）" },
-      { taskId: "K-DONE", idText: "K-DONE", title: "已完成任务", state: "done", statusBucket: "done", bucketLabel: "已完成", bucketCls: "st-done", rework: "0", isRework: "0", isTerminal: "1", prio: "P2", prioCls: "prio-p2", prioNum: "30", depends: "[]", prelandStatus: "", prelandLabel: "", prelandTip: "" },
+      { taskId: "D-1", taskVersion: "8", state: "done", statusBucket: "done" },
+      { taskId: "K-DONE", taskVersion: "7", idText: "K-DONE", title: "已完成任务", state: "done", statusBucket: "done", bucketLabel: "已完成", bucketCls: "st-done", rework: "0", isRework: "0", isTerminal: "1", prio: "P2", prioCls: "prio-p2", prioNum: "30", depends: "[]", prelandStatus: "", prelandLabel: "", prelandTip: "" },
       { taskId: "K-NEW", idText: "K-NEW", title: "新入队预审任务", state: "claimed", statusBucket: "active", bucketLabel: "执行中", bucketCls: "st-active", rework: "0", isRework: "0", isTerminal: "0", assignee: "Codex · w3", prio: "P1", prioCls: "prio-p1", prioNum: "12", depends: "[]", prelandStatus: "pending", prelandLabel: "合入前排队", prelandTip: "合入前预审排队中（9999aaaa）" },
     ],
   };
@@ -2371,6 +2378,7 @@ global.fetch = async (url) => {
   const kcNew = findKc("K-NEW");
   assert(kcNew && kcNew.querySelector(".prio-cell.prio-p1"), "Synthetic card K-NEW must appear in Kanban with priority glyph");
   assert(findChip(kcNew, "pending")?.textContent === "合入前排队", "Synthetic card K-NEW must render 合入前排队 chip");
+  assert.deepEqual(preview(), ["D-1", "K-DONE"]);
   assert.equal(findKc("K-DROP"), null, "Cancelled/removed task K-DROP must not render in Kanban");
   assert.equal(kanbanBoard.querySelector('.kanban-col[data-stage="active"]')?.querySelector(".kanban-col-body")?.scrollTop, 180,
     "Kanban column scroll position must be preserved across live re-render");

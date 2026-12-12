@@ -471,6 +471,32 @@ def _extract_dag_highlight(task: dict[str, Any]) -> tuple[bool, str]:
 # `_resolve_domain_group` is imported from `.category_progress` (single source of truth).
 
 
+# Keep the browser projection explicit. Optional empty strings are read as
+# absent by the filters and DAG. Live patches still send blanks to clear old values.
+_CARD_FIELDS = (
+    "taskId", "state", "blockKind", "aliases", "statusBucket",
+    "bucketLabel", "bucketCls", "scope", "search", "title",
+    "prio", "prioCls", "prioNum", "idText", "issueNumber",
+    "issueUrl", "age", "escalatedKind", "harness", "owner",
+    "activeHarness", "assignee", "leaseExpired", "claimedAt", "elapsed",
+    "elapsedApprox", "depends", "readyNext", "blockedReason", "escReason",
+    "rework", "isRework", "isTerminal", "env", "goalTip",
+    "dagHighlight", "dagHighlightLabel", "patrolTip", "prelandStatus", "prelandLabel",
+    "prelandTip", "taskVersion",
+)
+_CARD_ATTRIBUTES = tuple((key, "data-" + re.sub(r"[A-Z]", lambda m: "-" + m[0].lower(), key))
+                         for key in _CARD_FIELDS)
+_REQUIRED_EMPTY = {"issueUrl", "owner", "assignee", "claimedAt", "elapsed", "prelandStatus",
+                   "prelandLabel", "prelandTip", "dagHighlightLabel"}
+
+
+def _card_attributes(dataset: dict[str, str]) -> str:
+    return " ".join(
+        f'{name}="{_esc(dataset[key])}"' for key, name in _CARD_ATTRIBUTES
+        if dataset[key] != "" or key in _REQUIRED_EMPTY
+    )
+
+
 def _compute_task_card_meta(
     t: dict[str, Any],
     *,
@@ -1065,7 +1091,7 @@ def render_task_groups(
             "</summary>"
         )
         if lazy_details:
-            inner_details = '<p class="muted">展开加载详情…</p>'
+            inner_details = ""
         else:
             with frontmatter_issue_task_map(issue_task_map):
                 inner_details = render_task_details_html(
@@ -1135,13 +1161,9 @@ def render_task_groups(
         )
 
         return f"""
-<article class="task-card" tabindex="0" data-task-id="{_esc(ds["taskId"])}" data-state="{_esc(ds["state"])}" data-block-kind="{_esc(ds["blockKind"])}" data-aliases="{_esc(ds["aliases"])}" data-status-bucket="{_esc(ds["statusBucket"])}" data-bucket-label="{_esc(ds["bucketLabel"])}" data-bucket-cls="{_esc(ds["bucketCls"])}" data-scope="{_esc(ds["scope"])}" data-search="{_esc(ds["search"])}" data-title="{_esc(ds["title"])}" data-prio="{_esc(ds["prio"])}" data-prio-cls="{_esc(ds["prioCls"])}" data-prio-num="{_esc(ds["prioNum"])}" data-id-text="{_esc(ds["idText"])}" data-issue-number="{_esc(ds["issueNumber"])}" data-issue-url="{_esc(ds["issueUrl"])}" data-age="{_esc(ds["age"])}" data-escalated-kind="{_esc(ds["escalatedKind"])}" data-harness="{_esc(ds["harness"])}" data-owner="{_esc(ds["owner"])}" data-active-harness="{_esc(ds["activeHarness"])}" data-assignee="{_esc(ds["assignee"])}" data-lease-expired="{_esc(ds["leaseExpired"])}" data-claimed-at="{_esc(ds["claimedAt"])}" data-elapsed="{_esc(ds["elapsed"])}" data-elapsed-approx="{_esc(ds["elapsedApprox"])}" data-depends="{_esc(ds["depends"])}" data-ready-next="{_esc(ds["readyNext"])}" data-blocked-reason="{_esc(ds["blockedReason"])}" data-esc-reason="{_esc(ds["escReason"])}" data-rework="{_esc(ds["rework"])}" data-is-rework="{_esc(ds["isRework"])}" data-is-terminal="{_esc(ds["isTerminal"])}" data-env="{_esc(ds["env"])}" data-goal-tip="{_esc(ds["goalTip"])}" data-dag-highlight="{_esc(ds["dagHighlight"])}" data-dag-highlight-label="{_esc(ds["dagHighlightLabel"])}" data-patrol-tip="{_esc(ds["patrolTip"])}" data-preland-status="{_esc(ds["prelandStatus"])}" data-preland-label="{_esc(ds["prelandLabel"])}" data-preland-tip="{_esc(ds["prelandTip"])}" data-task-version="{_esc(ds["taskVersion"])}">
+<article class="task-card" tabindex="0" {_card_attributes(ds)}>
   <div class="task-row-grid">
-    <span class="prio-cell {p_cls}" title="优先级 {_esc(p_lbl)}">
-      <span class="prio-glyph" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span class="badge {p_cls} prio-label">{_esc(p_lbl)}</span>
-    </span>
-    <span class="row-status-dot row-dot-{_esc(b_key)}" title="{_esc(b_lbl)}" aria-hidden="true"></span>
+    <span class="prio-cell badge {p_cls}" title="优先级 {_esc(p_lbl)}">{_esc(p_lbl)}</span>
     <div class="row-id-col">{single_id_html}</div>
     <div class="row-main-col">
       <h3 class="task-title">{_esc(disp_title)}</h3>
@@ -1150,7 +1172,7 @@ def render_task_groups(
     </div>
     <div class="task-meta-row">
       {assignee_row_html}
-      <div class="task-meta-left">{"".join(surface_chips)}</div>
+      {f'<div class="task-meta-left">{"".join(surface_chips)}</div>' if surface_chips else ""}
       {age_html}
     </div>
   </div>

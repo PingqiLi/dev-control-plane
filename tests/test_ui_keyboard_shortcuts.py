@@ -796,8 +796,11 @@ function runScenario({ urlStr, groupBy = "status", hasScoreDetail = false, inner
   assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=dag&from_group_by=milestone&milestone=M2"]);
 
   s.assignedUrls.length = 0;
+  s.layouts.find(btn => btn.dataset.layoutMode === "board").dispatchEvent(new Event("click"));
+  assert.equal(s.assignedUrls[0], "/ui/projects/alpha?view=tasks&layout=board&from_group_by=milestone&milestone=M2");
+  s.assignedUrls.length = 0;
   assert.equal(s.press("k"), true);
-  assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=board"]);
+  assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=board&from_group_by=milestone&milestone=M2"]);
 }
 
 // Scenario B2: group_by=domain -> G preserves from_group_by=domain, K goes to tasks+board
@@ -809,8 +812,11 @@ function runScenario({ urlStr, groupBy = "status", hasScoreDetail = false, inner
   assert.equal(s.press("g"), true);
   assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=dag&from_group_by=domain"]);
   s.assignedUrls.length = 0;
+  s.layouts.find(btn => btn.dataset.layoutMode === "board").dispatchEvent(new Event("click"));
+  assert.equal(s.assignedUrls[0], "/ui/projects/alpha?view=tasks&layout=board&from_group_by=domain");
+  s.assignedUrls.length = 0;
   assert.equal(s.press("k"), true);
-  assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=board"]);
+  assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=board&from_group_by=domain"]);
 }
 
 // Scenario C: mobile viewport -> G opens #mobile-dag from compound, K leaves #mobile-dag back to tasks, Cmd+2 uses .proj-tab fallback
