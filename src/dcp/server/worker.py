@@ -817,9 +817,9 @@ def _pre_land_review(
             if mode == "gated" and reviewed_fingerprint is not None and fingerprint != reviewed_fingerprint:
                 raise ConflictError("candidate contract changed during pre-land review")
             high_risk = False
-            if mode == "gated" or profile == "exempt":
+            if mode == "gated" or profile == "exempt" or cfg.get("parallel_first_pass"):
                 skip, high_risk = _gated_review_route(cfg, op, task)
-                if skip:
+                if skip and (mode == "gated" or profile == "exempt"):
                     return {"pre_land_review": {**routing, "mode": mode, "verdict": "skipped", "reason": skip,
                                                 **({"fingerprint": fingerprint} if profile == "exempt" else {})}}
             key = (pid, "pre_land_review", fingerprint)
@@ -919,6 +919,7 @@ def _pre_land_review(
                     packet = _candidate_task_packet(app, task)
                     if packet is None:
                         continue  # Refresh the fingerprint if the text changed during hydration.
+                    packet["high_risk"] = high_risk
                 except Exception as exc:
                     packet = exc.with_traceback(None)  # Report the snapshot failure through shadow review.
                 app.shadow_reviews.submit(pid, fingerprint, cfg, partial(
@@ -956,8 +957,7 @@ def _pre_land_review(
                 packet = _candidate_task_packet(app, task)
                 if packet is None:
                     continue
-                packet["review_profile_spec"] = profile_spec
-                packet["review_profile"] = profile
+                packet.update(review_profile_spec=profile_spec, review_profile=profile, high_risk=high_risk)
                 packet["changed_files"] = payload.get("changed_files") or []
                 if executor == "remote_pull":
                     packet_sha = app.db.cas.put_json(packet).sha256

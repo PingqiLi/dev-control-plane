@@ -23,7 +23,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +38,7 @@ from ..harnesses.headless import (
 )
 
 from ..core.reviewer_defaults import COMPLEMENTARY_FAMILIES, DEFAULT_BATCH_REVIEWERS, DEFAULT_REVIEWER_PROFILES
+from .review_plan import DeadlineCancelEvent, FirstPassPlan, attempt_profile, merge_first_pass_findings
 from .reviewer_profiles import (
     ReviewerProfile, canonical_family, infer_task_author_family, infer_task_author_model, normalize_model_family,
     resolve_author_model_review_prompt, resolve_reviewer_profiles, select_fixed_post_land_reviewers,
@@ -1973,6 +1973,7 @@ def run_per_task_reviewers_parallel(
     author_model_review_prompts: dict[str, str] | None = None,
     deadline_monotonic: float | None = None,
     per_attempt_timeout_cap_sec: float | None = None,
+    first_pass: FirstPassPlan | None = None,
 ) -> list[dict[str, Any]]:
     """Run event-driven concurrent read-only reviews with optional smart cohort coalescing,
     checkpoint resume, zero-barrier immediate failover, in-run circuit breaker, transient retry,
@@ -2635,25 +2636,14 @@ def run_per_task_reviewers_parallel(
         for tid in coh_tids:
             _record_task_failure(job, tid, run, err_info, allow_failover=True)
 
-    def _effective_profile_for_attempt(prof: ReviewerProfile) -> ReviewerProfile:
-        eff_timeout = prof.timeout_sec
-        if (
-            per_attempt_timeout_cap_sec is not None
-            and math.isfinite(per_attempt_timeout_cap_sec)
-            and per_attempt_timeout_cap_sec > 0
-        ):
-            eff_timeout = max(1, math.ceil(per_attempt_timeout_cap_sec))
-        if deadline_monotonic is not None and math.isfinite(deadline_monotonic):
-            remaining = deadline_monotonic - time.monotonic()
-            eff_timeout = min(eff_timeout, max(1, int(math.ceil(remaining))))
-        return prof if eff_timeout == prof.timeout_sec else replace(prof, timeout_sec=eff_timeout)
-
     def _start_job(prof: ReviewerProfile, prompt: str, started: threading.Event) -> dict[str, Any]:
         started.set()
         return _invoke_reviewer_profile(
-            _effective_profile_for_attempt(prof), prompt=prompt, workdir=workdir, cancel_event=cancel_event,
+            attempt_profile(prof, per_attempt_timeout_cap_sec, deadline_monotonic),
+            prompt=prompt, workdir=workdir, cancel_event=cancel_event,
         )
 
+    attempts_by_profile: dict[str, int] = {}
     workers = max(1, min(int(max_workers), max(len(ready_queue), len(enriched_packets) * 2)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         while ready_queue or delayed_queue or in_flight or released_by_task:
@@ -2699,6 +2689,10 @@ def run_per_task_reviewers_parallel(
                     _handle_completed_job(job, fast_fail)
                     continue
                 job_prompt = _build_job_prompt(job["task_ids"])
+                if first_pass:
+                    origin = job["origins"][job["task_ids"][0]]
+                    job_prompt = first_pass.prompt(origin, job_prompt)
+                    attempts_by_profile[pid_key] = attempts_by_profile.get(pid_key, 0) + 1
                 # Hand off jobs in queue order before a fast failure can launch a standby.
                 started = threading.Event()
                 fut = pool.submit(_start_job, job["profile"], job_prompt, started)
@@ -2737,13 +2731,17 @@ def run_per_task_reviewers_parallel(
                     else:
                         time.sleep(min(sleep_s, 0.25))
 
-    return _aggregate_profile_runs(
+    runs = _aggregate_profile_runs(
         used_profiles,
         raw_by_profile,
         primary_tasks_by_profile,
         failover_events_by_profile,
         task_failover_map_by_profile,
     )
+    if first_pass:
+        for run in runs:
+            run["first_pass_attempts"] = attempts_by_profile.get(run["profile"]["id"], 0)
+    return runs
 
 
 def finding_fingerprint(item: dict[str, Any]) -> str:
@@ -3622,7 +3620,13 @@ def configured_reviewers(packet, policy, available, *, pre_land=True):
     return family, reviewers
 
 
-def _merge_candidate_runs(packet, policy, reviewers, runs):
+def _first_pass_plan(config, packet, reviewers, policy):
+    meta = extract_task_rereview_meta(packet)
+    return FirstPassPlan.for_candidate(review_pre_land_cfg(config), packet, _review_round(meta) == "R1",
+                                       reviewers, policy["max_workers"])
+
+
+def _merge_candidate_runs(packet, policy, reviewers, runs, first_pass=None):
     tid = packet["task_id"]
     expected = resolve_effective_expected_reviewers({tid: [p.profile_id for p in reviewers]}, runs)
     merged = merge_batch_verdicts(
@@ -3632,6 +3636,9 @@ def _merge_candidate_runs(packet, policy, reviewers, runs):
         min_valid_reviewers=policy["min_valid_reviewers"],
     )
     result = merged["results"][tid]
+    if first_pass:
+        merge_first_pass_findings(result)
+        result["first_pass"] = first_pass.summarize(runs)
     locked = {f["finding_id"] for f in extract_task_rereview_meta(packet)["locked_rework_findings"]}
     if result["verdict"] == "pass" and locked - closed_finding_ids(result["locked_finding_statuses"]):
         result.update(verdict="needs_human", error="candidate has unresolved frozen findings")
@@ -3784,7 +3791,8 @@ def validate_candidate_pass(
     runs = review.get("reviewer_runs")
     _check_candidate_pass_runs(runs, packet, policy, profiles, family, reviewers)
     try:
-        merged = _merge_candidate_runs(packet, policy, reviewers, runs)
+        merged = _merge_candidate_runs(packet, policy, reviewers, runs,
+                                       _first_pass_plan(project_config, packet, reviewers, policy))
     except (TypeError, KeyError, ValueError, AttributeError) as exc:
         raise ValidationError("malformed reviewer run metadata") from exc
     if merged["verdict"] != "pass":
@@ -3792,31 +3800,6 @@ def validate_candidate_pass(
     if any(review[key] != value for key, value in merged.items() if key in review):
         raise ValidationError("candidate report contradicts reviewer evidence")
     return merged
-
-
-class _DeadlineCancelEvent(threading.Event):
-    """Cancel event that fires when either a parent event is set or a monotonic deadline expires."""
-
-    def __init__(self, parent: threading.Event | None, deadline: float):
-        super().__init__()
-        self._parent = parent
-        self._deadline = deadline
-
-    @property
-    def deadline_expired(self) -> bool:
-        return time.monotonic() >= self._deadline
-
-    def is_set(self) -> bool:
-        return (self._parent is not None and self._parent.is_set()) or time.monotonic() >= self._deadline
-
-    def wait(self, timeout: float | None = None) -> bool:
-        remaining = max(0.0, self._deadline - time.monotonic())
-        wait_for = remaining if timeout is None else min(timeout, remaining)
-        if self._parent is not None:
-            self._parent.wait(wait_for)
-        elif wait_for > 0:
-            super().wait(wait_for)
-        return self.is_set()
 
 
 def run_pre_land_candidate_review(
@@ -3847,6 +3830,7 @@ def run_pre_land_candidate_review(
     routing_packet = _candidate_routing_packet(task_packet)
     available = resolve_reviewer_profiles(project_config)
     family, reviewers = configured_reviewers(routing_packet, policy, available)
+    first_pass = _first_pass_plan(project_config, routing_packet, reviewers, policy)
     diff_budget = policy["precompute_diff_max_chars"] or 12000
     packet = {**routing_packet, "author_family": family, "commit_sha": head_sha, "candidate_base_sha": diff_base}
     author_model, _ = infer_task_author_model(routing_packet, profiles=available)
@@ -3865,11 +3849,11 @@ def run_pre_land_candidate_review(
     raw_total = pre_cfg.get("timeout_seconds")
     raw_rev_cap = pre_cfg.get("reviewer_timeout_seconds")
     deadline: float | None = None
-    deadline_event: _DeadlineCancelEvent | None = None
+    deadline_event: DeadlineCancelEvent | None = None
     effective_cancel = cancel_event
     if type(raw_total) in (int, float) and math.isfinite(raw_total) and raw_total > 0:
         deadline = time.monotonic() + float(raw_total)
-        deadline_event = _DeadlineCancelEvent(cancel_event, deadline)
+        deadline_event = DeadlineCancelEvent(cancel_event, deadline)
         effective_cancel = deadline_event
     per_attempt_cap: float | None = (
         float(raw_rev_cap)
@@ -3883,14 +3867,15 @@ def run_pre_land_candidate_review(
         available_profiles=available, disabled_profiles=policy["disabled_reviewers"], cancel_event=effective_cancel,
         enable_failover=policy["enable_failover"], allow_same_family_failover=policy["allow_same_family_failover"],
         max_failover_attempts=policy["max_failover_attempts"], max_workers=policy["max_workers"],
-        execution_mode=policy["execution_mode"], escalating_preferred_order=policy["escalating_preferred_order"],
+        execution_mode="parallel" if first_pass else policy["execution_mode"], first_pass=first_pass,
+        escalating_preferred_order=policy["escalating_preferred_order"],
         rubric_file_content=rubric_text, project_rubric_notes=policy["rubric_notes"],
         author_model_review_prompts=policy["author_model_review_prompts"],
         max_transient_retries=policy["max_transient_retries"], transient_retry_delay_sec=policy["transient_retry_delay_sec"],
         deadline_monotonic=deadline, per_attempt_timeout_cap_sec=per_attempt_cap, precompute_diff_max_chars=diff_budget,
         **quorum,
     )
-    review = _merge_candidate_runs(packet, policy, reviewers, runs)
+    review = _merge_candidate_runs(packet, policy, reviewers, runs, first_pass)
     if review["verdict"] == "pass":
         try:
             _check_candidate_pass_runs(runs, routing_packet, policy, available, family, reviewers)
@@ -3906,6 +3891,7 @@ def run_pre_land_candidate_review(
             "infra_reason": "timeout",
             "infra_retryable": True,
             "error": "pre-land review deadline expired",
+            **({"first_pass": review["first_pass"]} if first_pass else {}),
             "findings": [],
             "reviewer_runs": runs,
         }

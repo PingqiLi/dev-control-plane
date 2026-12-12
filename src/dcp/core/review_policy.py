@@ -19,7 +19,7 @@ _ALLOWED_REVIEW_KEYS = frozenset({
 })
 _ROUTING_FIELDS = ("review_profiles", "non_code_globs", "production_input_globs", "executable_globs",
                    "high_impact_path_prefixes", "exempt_labels", "min_changed_files", "skip_on_lock_key",
-                   "route_on_rework", "custom_review_profiles", "profile_routing_rules")
+                   "route_on_rework", "custom_review_profiles", "profile_routing_rules", "parallel_first_pass")
 _CODE_EXTENSIONS = frozenset(
     ".py .pyi .sh .bash .zsh .fish .ps1 .bat .cmd .js .cjs .mjs .ts .mts .cts .tsx .jsx .swift .go "
     ".rs .sql .dockerfile .c .cc .cpp .cxx .h .hpp .java .kt .scala .rb .php .pl .lua .cs .m .mm "
@@ -300,6 +300,8 @@ def resolve_pre_land(config) -> dict[str, Any]:
         rev_timeout = _seconds(cfg["reviewer_timeout_seconds"], "review.pre_land.reviewer_timeout_seconds")
         if rev_timeout > total_timeout:
             raise ValidationError("review.pre_land.reviewer_timeout_seconds cannot exceed timeout_seconds")
+    if "parallel_first_pass" in cfg and type(cfg["parallel_first_pass"]) is not bool:
+        raise ValidationError("review.pre_land.parallel_first_pass must be a boolean")
     for key in ("allow_skip_ci_direct_done", "allow_skip_ci_auto_split", "route_on_rework", "skip_on_lock_key"):
         if cfg.get(key) is not None and type(cfg[key]) is not bool:
             raise ValidationError(f"review.pre_land.{key} must be a boolean")
