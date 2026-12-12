@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .coordination_schema import DEPENDENCY_SENDER, LIVE_TASK_TARGET, coordination_v2_ready, ensure_coordination_v2_schema
 from .db import StateDB
-from . import dependency_notifications
+from . import dependency_notifications, merge_recovery
 from .tasks.models import TaskRecord, normalize_owned_paths, paths_overlap
 from .errors import CapacityError, ConflictError, NotFoundError, StaleClaimError, ValidationError
 from .harness_policy import SESSION_ADDRESS, canonical_name
@@ -317,6 +317,9 @@ class CoordinationStore:
                 conn.execute("UPDATE task_messages SET target_owner_thread = ?, target_harness = ? WHERE message_id = ?",
                              (req["from_thread"], req["from_harness"], msg["message_id"]))
 
+    def merge_notice_callback(self, op, recovery, previous=None):
+        return merge_recovery.notice_callback(self.db, self._send_in_tx, op, recovery, previous)
+
     @classmethod
     def notify_ready(cls, board, conn, pid, tid, now, prior_gen):
         dependency_notifications.notify_ready(board, conn, pid, tid, now, prior_gen, cls._enqueue_resume)
@@ -531,7 +534,8 @@ class CoordinationStore:
         filters.append(f"(target_task_id IS NULL OR state IN ('acked','acknowledged') OR {LIVE_TASK_TARGET})")
         with self.db.read() as conn:
             ts = _clock(now)
-            params: list[Any] = [project_id, ts]
+            params: list[Any] = [project_id, ts, ts]
+            filters.append(merge_recovery.LIVE_NOTICE)
             if not include_read:
                 filters.append("state NOT IN ('acked','acknowledged')")
             for col, value in (("target_task_id", task_id), ("target_harness", target_harness),
@@ -598,6 +602,8 @@ class CoordinationStore:
         message = _public(_get(conn, project_id, message_id), ts)
         if message["from_principal"] == DEPENDENCY_SENDER:
             message["metadata"] = dependency_notifications.resume_metadata(conn, message, ts)
+        if message["from_principal"] == merge_recovery.SENDER:
+            message["metadata"] = merge_recovery.metadata(conn, message, ts)
         return message
 
     def _ack_in_tx(self, conn, project_id, message_id, actor, ts):
@@ -784,7 +790,7 @@ class CoordinationStore:
             conn.execute(
                 f"UPDATE task_messages SET state = 'suppressed', delivery_state = 'suppressed', {_CLEAR_CLAIM}, "
                 "updated_at = ? WHERE state = 'pending' AND expires_at > ? AND target_task_id IS NOT NULL "
-                f"AND NOT {LIVE_TASK_TARGET}", (ts, ts),
+                f"AND NOT ({LIVE_TASK_TARGET} AND {merge_recovery.LIVE_NOTICE})", (ts, ts, ts),
             )
             filters = ["target_owner_thread IS NOT NULL", "target_harness IS NOT NULL",
                        "state = 'pending'", "expires_at > ?", "(delivery_state = 'unclaimed' OR "
@@ -815,7 +821,8 @@ class CoordinationStore:
                 filters.append("target_harness = ?")
                 params.append(_validate_harness_name(harness))
             rows = conn.execute(
-                f"SELECT {_REFERENCE}, kind, from_task_id, from_harness, seq, expires_at FROM task_messages WHERE {' AND '.join(filters)} "
+                f"SELECT {_REFERENCE}, kind, from_task_id, from_harness, seq, expires_at, "
+                f"from_principal='{merge_recovery.SENDER}' AS conflict_notice FROM task_messages WHERE {' AND '.join(filters)} "
                 "ORDER BY seq LIMIT ?", (*params, max(0, min(limit, MAX_ACTIVE_MESSAGES_PER_PROJECT))),
             ).fetchall()
             claimed = []
@@ -826,7 +833,10 @@ class CoordinationStore:
                     "delivery_claimed_by = ?, delivery_lease_until = ?, delivery_attempts = delivery_attempts + 1, "
                     "updated_at = ? WHERE seq = ?", (token, relay_id, min(row["expires_at"], ts + lease), ts, row["seq"]),
                 )
-                claimed.append(dict(row, delivery_claim_token=token))
+                delivery = dict(row, delivery_claim_token=token)
+                if delivery.pop("conflict_notice"):
+                    delivery["conflict_notice"] = True
+                claimed.append(delivery)
             return claimed
 
     def settle_delivery(

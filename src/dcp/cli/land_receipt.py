@@ -23,6 +23,19 @@ def describe_operation(args, pid, receipt):
         for key in ("task_completion", "pre_land_review"):
             if key in result:
                 receipt[key] = result[key]
+        if op.get("kind") == "deliver" and op["state"] == "failed" and result.get("delivered") is False:
+            recovery = result.get("recovery")
+            if (result.get("error_code") == "merge_conflict" and isinstance(recovery, dict)
+                    and recovery.get("kind") == "resolve_merge_conflict" and recovery.get("task_id")):
+                receipt["recovery"] = recovery
+                receipt["next_action"] = command(args, "task", "context", "--project", pid,
+                                                  "--id", recovery["task_id"])
+            elif result.get("error_code") == "requires_rebase" and result.get("task_id"):
+                receipt["recovery"] = {"kind": "refresh_candidate", "task_id": result["task_id"],
+                                       "next_action": "Preserve local work, update the candidate against the current "
+                                                      "target, rerun checks and submit a new commit."}
+                receipt["next_action"] = command(args, "task", "context", "--project", pid,
+                                                  "--id", result["task_id"])
     if op["state"] == "uncertain":
         receipt["resolve_command"] = command(args, "recover", "resolve", "--project", pid, "--operation",
                                              op["operation_id"], "--version", op.get("version", "<version>"),
@@ -63,6 +76,8 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
         return emit_error(state, "Read the operation receipt, verify external side effects, then use resolve_command.",
                           next_action=status, details=receipt)
     if state in ("failed", "cancelled"):
-        return emit_error(state, f"Delivery {state}", next_action=status, details=receipt)
+        recovery = receipt.get("recovery") or {}
+        return emit_error(state, recovery.get("next_action") or f"Delivery {state}",
+                          next_action=receipt.get("next_action") or status, details=receipt)
     emit(receipt)
     return 0

@@ -43,6 +43,7 @@ from ..core import (
     ValidationError,
 )
 from .services import merge_preview, path_delivery
+from ..core import merge_recovery
 from ..core.errors import DetailedConflictError
 from .services.candidate_precheck import before_review, finish_verification
 from .services.scheduled_verify import advance_cursor, unchanged_head
@@ -2211,6 +2212,9 @@ class WorkerPool(WorkerMaintenance):
             remote_timeout = review.get("executor") == "remote_pull" and review.get("infra_reason") == "timeout"
             if remote_timeout or outcome == "cancelled":
                 on_finish = settle_unconsumed_reject
+        if recovery := merge_recovery.recovery_for(op, outcome, result):
+            result = {**result, "recovery": recovery}
+            on_finish = self.app.coordination.merge_notice_callback(op, recovery, on_finish)
         self.app.ops.finish(
             op.project_id, op.operation_id, op.claim_token or "",
             outcome=outcome, result=result, error=error, on_finish=on_finish,

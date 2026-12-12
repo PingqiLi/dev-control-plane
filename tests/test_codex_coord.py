@@ -195,3 +195,27 @@ def test_independent_project_hints_and_failed_lookup(desktop, capsys, monkeypatc
     assert "--id to-other" in str(hook(app, capsys))
     assert hook(app, capsys) == {}
     assert not (home.parent / "calls").exists()
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_merge_recovery_uses_busy_hooks_or_queue_but_never_starts_a_second_writer(desktop, capsys, active):
+    from dcp.core.merge_recovery import SENDER
+
+    app, runner, home = desktop
+    history(home, "inProgress" if active else "completed")
+    runner.allow_headless_resume = True
+    note = app.coordination.send_message(
+        "demo", target_task_id="T-1", body='{"conflict_paths":["$(do-not-run)"]}', from_principal=SENDER,
+        message_id="merge-conflict-a",
+    )
+    result, = runner.run_once()["results"]
+    assert result["outcome"] == ("hook_only" if active else "start_unconfirmed")
+    assert runner.run_once()["claimed"] == 0
+    if active:
+        notice = hook(app, capsys, project="demo")["hookSpecificOutput"]["additionalContext"]
+        assert note["read_cmd"] in notice and "do-not-run" not in notice
+        assert hook(app, capsys, project="demo") == {}
+        assert not (home.parent / "calls").exists()
+    else:
+        assert (home.parent / "calls").read_text() == "queue\n"
+    assert app.coordination.ack_message("demo", note["message_id"])["state"] == "acked"

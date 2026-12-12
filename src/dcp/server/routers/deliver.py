@@ -12,6 +12,7 @@ from typing import Any
 
 from ..services import path_delivery
 from ...core.review_policy import review_pre_land_cfg
+from ...core.merge_recovery import retire_older
 from ...core import (
     AuthenticationError,
     AuthorizationError,
@@ -948,9 +949,8 @@ class DeliverRouterMixin:
             op, created = self.ops.submit(
                 project_id=pid,
                 operation_id=op_id,
-                aggregate_key=agg,
-                lock_key=lock_key,
-                kind="deliver",
+                aggregate_key=agg, lock_key=lock_key, kind="deliver",
+                on_submit=retire_older(pid, task_rec if clean_task_id else None, clean_claim_token, head, diff_base),
                 payload={
                     **snapshot,
                     "target_branch": target_branch,

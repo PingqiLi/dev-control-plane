@@ -363,6 +363,13 @@ def _messages(args: argparse.Namespace, client: CliClient, path: str, registry) 
     message = result["message"]
     if args.action != "read":
         result["next_action"] = command(args, *shlex.split(message["read_cmd"])[1:])
+    elif (message.get("metadata") or {}).get("kind") == "merge_conflict":
+        action = "context" if message["metadata"]["status"] == "recheck" else "show"
+        result["next_action"] = command(args, "task", action, "--project", message["project_id"],
+                                        "--id", message["target_task_id"])
+        if message["state"] in ("pending", "delivered"):
+            result["ack_command"] = command(args, "msg", "ack", "--project", message["project_id"],
+                                             "--id", message["message_id"])
     elif (message.get("metadata") or {}).get("kind") == "dependency_ready":
         result["next_action"] = command(args, "task", "context", "--project", message["project_id"],
                                         "--id", message["target_task_id"])

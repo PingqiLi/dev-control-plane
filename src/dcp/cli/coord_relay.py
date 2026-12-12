@@ -90,7 +90,8 @@ class CoordRelayRunner:
         after = time.time()
         try:
             result = adapter.deliver_wake(
-                ref.target_owner_thread, ref, allow_headless_resume=self.allow_headless_resume
+                ref.target_owner_thread, ref,
+                allow_headless_resume=self.allow_headless_resume and not row.get("conflict_notice"),
             )
         except Exception as exc:
             # The adapter may already have handed the prompt to the host.

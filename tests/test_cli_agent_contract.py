@@ -367,3 +367,27 @@ def test_ui_decision_uses_only_the_action_supplied_or_selected(app, monkeypatch)
                             raw_body=b'{"answers":[{"action":"keep_current_plan"}]}')
     authorize.assert_called_once_with({}, "tasks:write", "demo")
     assert response.status == 200, response.body
+
+
+@pytest.mark.parametrize("code, kind", [("merge_conflict", "resolve_merge_conflict"),
+                                         ("requires_rebase", "refresh_candidate")])
+def test_failed_land_offers_safe_bound_context_instead_of_replaying_the_commit(tmp_path, monkeypatch, capsys, code, kind):
+    monkeypatch.setenv("DCP_NO_AUTO_MIRROR_SYNC", "1")
+    profile = tmp_path / "core profile.toml"
+    profile.write_text('core_url = "http://example.test"')
+    calls = []
+    def receipt(client, method, path, payload=None, **kw):
+        calls.append(method)
+        result = {"error_code": code, "delivered": False, "task_id": "T-1"}
+        if code == "merge_conflict":
+            result["recovery"] = {"kind": kind, "task_id": "T-1", "next_action": "Recheck both versions",
+                                  "conflict_paths": ["$(touch unsafe)"], "commit_sha": "a"*40, "base_sha": "b"*40}
+        return {"operation": {"kind": "deliver", "operation_id": "op", "state": "failed", "result": result}}
+    monkeypatch.setattr(CoreHttpClient, "request", receipt)
+    args = ["--config", str(profile), "land", "--project", "demo", "--commit", "a"*40, "--no-preflight"]
+    failed = failure(capsys, args, 1)
+    assert not failed["retryable"] and failed["recovery"]["kind"] == kind
+    command = shlex.split(failed["next_action"])[1:]
+    assert command == ["--config", str(profile), "task", "context", "--project", "demo", "--id", "T-1"]
+    assert calls == ["POST"]
+    assert "resolve_command" not in failed
