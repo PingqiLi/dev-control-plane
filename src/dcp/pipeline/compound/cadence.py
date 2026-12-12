@@ -17,6 +17,7 @@ from dcp.core.projects import (
 from dcp.core.schema import check_exact_keys, require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
 from dcp.pipeline.patrol_signals import extract_historical_patterns
+from dcp.pipeline.rework_evidence import read_rework_facts
 from .cards import (
     COMPOUND_CARD_STATUSES, CompoundCard, _DAY, _iso_timestamp, _parent_id,
     is_narrow_compound_path, load_compound_cards, scan_compound_card_drift,
@@ -121,6 +122,8 @@ def _context_signals(task: TaskRecord) -> dict[str, tuple[str, float]]:
 
 def _audit_signals(entry: dict) -> list[str]:
     action = entry["action"].casefold()
+    if action == "task.requeue" and entry.get("actor") == "dependency_discovered":
+        return []
     diff = entry["diff"] if isinstance(entry["diff"], dict) else {}
     signals = []
     if "reject" in action or ("review" in action and diff.get("verdict") in _REJECTED):
@@ -297,7 +300,8 @@ def _roi_evaluation(totals: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _roi_summary(cards: Sequence[CompoundCard], tasks: dict, rejected_ids: set[str], rework_times: dict, receipts: dict, ts: float) -> dict:
+def _roi_summary(cards: Sequence[CompoundCard], tasks: dict, rejected_ids: set[str], rework_times: dict,
+                 receipts: dict, ts: float, *, facts: dict) -> dict:
     metrics = {card.card_id: dict.fromkeys(("hit_tasks_30d", "done_tasks_30d", "first_pass_done_30d",
                                             "rework_after_inject_30d"), 0) for card in cards}
     cohorts = _cohort_totals([])
@@ -312,14 +316,24 @@ def _roi_summary(cards: Sequence[CompoundCard], tasks: dict, rejected_ids: set[s
         rework = bool(task.context.get("review_reject_count") or tid in rejected_ids or at is not None)
         first_pass = done and not rework
         cohort = "injected" if exposures else "holdout" if receipt.get("holdout") else "unmatched"
-        cohorts[f"{cohort}_done_30d"] += int(done)
-        cohorts[f"{cohort}_first_pass_30d"] += int(first_pass)
+        fact = facts[tid]
+        # Preserve old unlinked activity counters for existing consumers. Only
+        # the dated cohort projection below is usable for a prevention study.
+        linked = fact.first_submit is not None or fact.completed is not None or task.context.get("first_reject_at") is not None
+        if linked:
+            cohort = fact.cohort
+            done = fact.completed is not None and fact.completed >= ts - 30 * _DAY
+            first_pass = done and fact.first_pass is True
+        if cohort in _COHORTS:
+            cohorts[f"{cohort}_done_30d"] += int(done)
+            cohorts[f"{cohort}_first_pass_30d"] += int(first_pass)
         for card_id, exposure in exposures.items():
             if card_id in metrics:
                 counts = metrics[card_id]
                 counts["hit_tasks_30d"] += 1
-                counts["done_tasks_30d"] += int(done)
-                counts["first_pass_done_30d"] += int(first_pass)
+                eligible = not linked or (cohort == "injected" and card_id in fact.versions)
+                counts["done_tasks_30d"] += int(done and eligible)
+                counts["first_pass_done_30d"] += int(first_pass and eligible)
                 counts["rework_after_inject_30d"] += int(at is not None and at > exposure["first_injected_at"])
     for card in cards:
         counts = metrics[card.card_id]
@@ -448,7 +462,11 @@ def collect_compound_evidence(
     rejected_ids = set(rejected).union(tid for tid, signals in fingerprints.items() if "review_rejected" in signals or "rework" in signals)
     rework_times = {tid: at for tid, at in rework_times.items() if tid in tasks and ts - 30 * _DAY <= at <= ts}
     state["last_dated_rework_at"] = rework_times
-    roi = _roi_summary(loaded["cards"], tasks, rejected_ids, rework_times, load_task_receipts(db, pid, tasks), ts)
+    receipts = load_task_receipts(db, pid, tasks)
+    facts = read_rework_facts(db, pid, tasks, receipts, now=ts, roots=roots)
+    roi = _roi_summary(loaded["cards"], tasks, rejected_ids, rework_times, receipts, ts, facts=facts)
+    roi["timing"] = {group: sum(f.cohort == group for f in facts.values())
+                     for group in (*_COHORTS, "late", "unknown")}
     if state["first_seen_at"] is None:
         state["first_seen_at"] = ts
     pending = _group_evidence(members, roots) | _historical_families(patterns, state, tasks, ts)

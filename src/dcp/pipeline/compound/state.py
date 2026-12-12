@@ -98,12 +98,27 @@ def record_compound_injection_receipt(
             if previous is None:
                 archived = db.kv_get_in_tx(conn, project_id, _ARCHIVED_RECEIPTS, task_id)
                 previous = archived[1] if archived else {}
-            if not previous and not ids and not holdout:
-                return False
             exposures = card_exposures(previous)
-            for cid in ids:
-                exposures.setdefault(cid, {"first_injected_at": ts, "card_version": (card_versions or {}).get(cid)})
+            refs = {m.get("id"): m["check_ref"] for m in mounts
+                    if isinstance(m, dict) and isinstance(m.get("check_ref"), str)}
             current = {"card_ids": ids, "holdout": holdout, "exposures": exposures, "mounts": list(mounts)}
+            # Keep assignment independent from the latest presentation. For an
+            # injected first read the immutable exposure already records its time.
+            if previous.get("first_assignment"):
+                current["first_assignment"] = previous["first_assignment"]
+            elif previous.get("holdout") and not exposures:
+                current["first_assignment"] = {"at": previous.get("recorded_at"), "holdout": True}
+            elif holdout and not exposures:
+                current["first_assignment"] = {"at": ts, "holdout": True}
+            elif exposures and holdout:
+                current["first_assignment"] = {"holdout": False}
+            if "first_unmatched_at" in previous or (not holdout and not ids):
+                current["first_unmatched_at"] = previous.get("first_unmatched_at", ts)
+            for cid in ids:
+                exposure = {"first_injected_at": ts, "card_version": (card_versions or {}).get(cid)}
+                if cid in refs:
+                    exposure["check_ref"] = refs[cid]
+                exposures.setdefault(cid, exposure)
             if previous and all(previous.get(k) == v for k, v in current.items()):
                 return False
             receipts[task_id] = {**current, "recorded_at": ts}
