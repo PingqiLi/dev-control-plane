@@ -13,7 +13,7 @@ class PublicAsset:
 
 
 ASSETS: dict[str, PublicAsset] = {}
-_root = files("dcp.server.ui.assets")
+_root = files(__package__ + ".assets")
 CLOCK_JS = (_root / "time.js").read_bytes()
 
 
