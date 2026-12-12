@@ -1,6 +1,7 @@
 """Isolated snapshots exercise the same reads used after a release."""
 from datetime import UTC, datetime
 from pathlib import Path
+import json
 import runpy
 import subprocess
 
@@ -9,6 +10,8 @@ import pytest
 from dcp.core import StateDB, TaskSpec
 from dcp.core.projects import ProjectSpec
 from dcp.server import ControlPlaneApp
+from dcp.pipeline.compound import load_task_receipts
+from test_compound_path_changes import ENTRY, ROUTE, SECOND, example, read, receipt
 
 verify = runpy.run_path(str(Path(__file__).parents[1] / "scripts/compound_domain_smoke.py"))["verify"]
 
@@ -66,3 +69,40 @@ def test_project_isolation_ownership_and_budget(tmp_path):
                 verify(good, good, excluded=["one"])
     finally:
         db.close()
+
+
+def test_empty_plan_cross_domain_deltas_follow_author_not_reservations(example):
+    app, spec, task, _ = example
+    spec.config["tasks"] = {"path_mode": "adaptive"}
+    app.projects.update_config(spec)
+    assert task.owned_paths == () and not app.tasks.active_leases("demo")
+    opening = read(app, view="author", paths="lean")
+    assert opening["paths"] == []
+    assert [c["id"] for c in opening["compound_lessons"]] == ["demo"]
+    initial = receipt(app.db)
+    assert set(initial["exposures"]) == {"demo"}
+
+    def report(rev, **fields):
+        payload = dict(claim_token=task.claim_token, expected_owner_gen=task.context["owner_gen"],
+                       expected_revision=rev, **fields)
+        reply = app.dispatch("POST", ROUTE.removesuffix("context") + "path-observations",
+                             raw_body=json.dumps(payload).encode())
+        assert reply.status == 200, reply.body
+        return reply.body
+
+    passive = report(0, complete=True, paths=[ENTRY, SECOND], added_paths=[], present=False)
+    assert passive["accepted"] and "compound_lessons" not in passive
+    preview = read(app, view="candidate", files=json.dumps([SECOND]))
+    assert {c["id"] for c in preview["compound_lessons"]} == {"alias", "web"}
+    assert receipt(app.db) == initial
+
+    delta = report(passive["revision"], present=True)
+    assert [c["id"] for c in delta["compound_lessons"]] == ["web"]
+    assert "compound_lessons" not in report(passive["revision"], present=True)
+    after = receipt(app.db)
+    assert after["exposures"]["demo"] == initial["exposures"]["demo"]
+    assert after["exposures"]["web"]["presentation"]["verified"] is False
+    assert after["exposures"]["web"]["presentation"]["source"] == "observation"
+    assert app.tasks.get("demo", task.task_id).owned_paths == ()
+    assert not app.tasks.active_leases("demo")
+    assert load_task_receipts(app.db, "other", [task.task_id]) == {}
