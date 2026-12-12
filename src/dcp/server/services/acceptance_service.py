@@ -19,6 +19,7 @@ from dcp.core.review_policy import (
 from dcp.core.schema import check_git_sha, check_sha256, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, has_active_delivery_fence
 from dcp.executors import acceptance_batch_policy
+from dcp.executors.rework_diagnosis import attach_diagnosis, review_findings
 from dcp.executors.review_delta import review_delta_evidence
 from dcp.executors.acceptance_reviewer import (
     blocking_finding_reason,
@@ -103,7 +104,7 @@ def _pre_land_fingerprint(
         **({"remote_review_authors": _candidate_authors(task, op)} if review_cfg.get("executor") == "remote_pull" else {}),
         "review_profile": profile,
         **({"review_profile_spec": profile_spec} if profile_spec is not None else {}),
-        "policy_version": [4, review_cfg, review_post_land_cfg(spec.config)],
+        "policy_version": [5, review_cfg, review_post_land_cfg(spec.config)],
         **({"delivery_contract": [spec.adapter, spec.default_branch, spec.config.get("merge"),
                                   spec.config.get("verify"), review_signoff_cfg(spec.config)]}
            if review_cfg.get("mode") == "gated" else {}),
@@ -361,8 +362,7 @@ def pre_land_rework_updates(
     meta = extract_task_rereview_meta({**task.to_dict(), "review_profile": review.get("review_profile", "code_strict"),
                                       "review_profile_spec": review.get("review_profile_spec")})
     frozen = {f["finding_id"]: f for f in meta["locked_rework_findings"]}
-    findings = [{**f, "finding_id": f.get("finding_id") or finding_fingerprint(f)}
-                for f in review.get("findings") or []]
+    findings = review_findings(review, finding_fingerprint)
     remaining, _ = _remaining_rework_findings(meta, frozen, findings, review, threshold)
     remaining_values = list(remaining.values())
     blocker_cnt = sum(
@@ -445,7 +445,9 @@ def evaluate_pre_land_reject_settlement(
         auto_lock=review_post_land_cfg(spec.config).get("auto_lock_on_first_reject", True),
         allow_split=auto_split_enabled, needs_signoff=needs_signoff,
     )
-    updates["review_feedback"]["rework_decision"] = decision.record
+    feedback = updates["review_feedback"]
+    feedback["rework_decision"] = decision.record
+    attach_diagnosis(task, feedback, review, decision.record, finding_fingerprint)
     blocker_cnt, major_cnt = decision.blockers, decision.majors
     lock_updates = decision.updates
     if decision.action != "arbitrate":

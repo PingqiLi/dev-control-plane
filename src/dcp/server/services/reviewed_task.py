@@ -6,6 +6,7 @@ from dcp.core import ConflictError
 from dcp.core.acceptance_runs import active_child_ids, completion_alignment
 from dcp.core.schema import sha256_json
 from dcp.core.tasks import get_task_spec_rev
+from dcp.executors.rework_diagnosis import attach_diagnosis, review_findings
 from dcp.executors.acceptance_reviewer import (
     compute_infra_retry_backoff_seconds,
     finding_fingerprint,
@@ -64,10 +65,7 @@ class ReviewedTask:
             return
 
         self.summaries = list(self.res.get("summaries") or [])
-        self.findings = [
-            {**f, "finding_id": f.get("finding_id") or finding_fingerprint(f)}
-            for f in self.res.get("findings") or [] if isinstance(f, dict)
-        ]
+        self.findings = review_findings(self.res, finding_fingerprint)
         self.questions = list(self.res.get("questions") or [])
 
         # Strictly require task to still be in `awaiting_acceptance` for ALL verdict types (pass/reject/needs_human).
@@ -525,6 +523,8 @@ class ReviewedTask:
                 legacy_blockers=self.finding_blocker_cnt,
             )
             self.review_record["rework_decision"] = decision.record
+            if meta["review_profile"] == "code_strict":
+                attach_diagnosis(task, self.review_record, self.res, decision.record, finding_fingerprint)
             blocker_cnt, major_cnt = decision.blockers, decision.majors
             lock_updates = decision.updates
             reject_updates = {

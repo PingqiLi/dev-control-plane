@@ -9,7 +9,8 @@ from ..projects import ProjectRegistry
 from ..schema import loads_strict_json, sha256_json
 from .interface_contracts import interface_view
 from .fsm import get_blocked_since, get_effective_block_kind, get_escalation_kind, get_escalation_source
-from .models import TASK_CONTEXT_TEXT_LIMIT, TaskRecord, build_spec_status, spec_thin_warning
+from .models import (TASK_CONTEXT_TEXT_LIMIT, TaskRecord, build_spec_status, spec_thin_warning,
+                     acceptance_contract_sha256, get_task_spec_rev)
 
 
 _SYMMETRY_REWORK_PROMPT = (
@@ -143,6 +144,10 @@ def _matched_path_rubrics(config: dict[str, Any], paths: tuple[str, ...]) -> lis
 def _author_open_findings(task: TaskRecord) -> list[dict[str, Any]]:
     ctx = task.context
     review = ctx.get("last_acceptance_review") or ctx.get("review_feedback") or {}
+    feedback = ctx.get("review_feedback")
+    if isinstance(feedback, dict) and feedback.get("diagnosis") and isinstance(review, dict):
+        if (feedback.get("at") or 0) > (review.get("at") or 0):
+            review = feedback
     if not isinstance(review, dict):
         review = {}
     if review.get("verdict") == "pass" or review.get("infra_retryable"):
@@ -180,6 +185,23 @@ def _author_open_findings(task: TaskRecord) -> list[dict[str, Any]]:
     if isinstance(open_ids, list):
         return [by_id.get(fid, {"finding_id": fid}) for fid in dict.fromkeys(open_ids)]
     return list(by_id.values())
+
+
+def _active_diagnosis(task: TaskRecord, open_findings: list[dict]) -> dict | None:
+    ctx = task.context
+    feedback = ctx.get("review_feedback") or {}
+    dx = feedback.get("diagnosis") if isinstance(feedback, dict) else None
+    if not isinstance(dx, dict) or feedback.get("verdict") != "reject" or feedback.get("infra_retryable"):
+        return None
+    if (dx.get("commit_sha") != feedback.get("commit_sha") or dx.get("spec_rev") != get_task_spec_rev(ctx)
+            or dx.get("reject_count") != _review_reject_count(ctx)
+            or dx.get("acceptance_sha256") != acceptance_contract_sha256(task.acceptance, task.exploratory_acceptance)
+            or dx.get("finding_id") not in {f["finding_id"] for f in open_findings}):
+        return None
+    landed = (ctx.get("completion_summary") or {}).get("commit_sha")
+    if task.state == "awaiting_acceptance" and landed != dx.get("commit_sha"):
+        return None
+    return dx
 
 
 def _collect_prior_reject_summaries(
@@ -265,7 +287,7 @@ def _build_rework_guidance(ctx: dict[str, Any]) -> tuple[dict[str, Any] | None, 
                 if len(locked_findings) >= _MAX_REWORK_FINDINGS:
                     break
 
-    requires_deep_refactor = bool(reject_count >= 2)
+    requires_deep_refactor = bool(reject_count >= 2 and not (rev_fb or {}).get("diagnosis"))
     try:
         lock_rounds = max(0, int(ctx.get("lock_rework_rounds") or 0))
     except (TypeError, ValueError):
@@ -458,6 +480,8 @@ class TaskBoardViewsMixin:
                 findings = _author_open_findings(task)
                 if findings:
                     packet["open_findings"] = findings
+                    if diagnosis := _active_diagnosis(task, findings):
+                        packet["rework_diagnosis"] = diagnosis
                     packet["rebuttal_endpoint"] = f"POST /v1/projects/{project_id}/tasks/{task_id}/rebuttals"
                     packet["recheck_hint"] = "Recheck each open finding against its acceptance criterion at the submitted commit."
         return packet

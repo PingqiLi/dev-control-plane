@@ -39,6 +39,7 @@ from ..harnesses.headless import (
 
 from ..core.reviewer_defaults import COMPLEMENTARY_FAMILIES, DEFAULT_BATCH_REVIEWERS, DEFAULT_REVIEWER_PROFILES
 from .review_delta import _delta_baseline_issue
+from .rework_diagnosis import DIAGNOSIS_SCHEMA, with_diagnostic_role
 from .review_plan import DeadlineCancelEvent, FirstPassPlan, attempt_profile, merge_first_pass_findings
 from .reviewer_profiles import (
     ReviewerProfile, canonical_family, infer_task_author_family, infer_task_author_model, normalize_model_family,
@@ -551,9 +552,10 @@ BATCH_VERDICT_SCHEMA: dict[str, Any] = {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "required": ["severity", "confidence", "location", "evidence_quote", "detail", "scope", "finding_id", "regression_cause"],
+                            "required": ["severity", "confidence", "location", "evidence_quote", "detail", "scope", "finding_id", "regression_cause", "diagnosis"],
                             "additionalProperties": False,
                             "properties": {
+                                "diagnosis": DIAGNOSIS_SCHEMA,
                                 "finding_id": {"type": "string", "description": "Copy the frozen ID for the same defect. Use an empty string for a new finding."},
                                 "regression_cause": {"type": "string", "description": "For direct_regression name the delta path:line and explain the introduced or newly reachable failure, otherwise empty."},
                                 "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
@@ -2667,7 +2669,8 @@ def run_per_task_reviewers_parallel(
                     }
                     _handle_completed_job(job, fast_fail)
                     continue
-                job_prompt = _build_job_prompt(job["task_ids"])
+                job_prompt = with_diagnostic_role(_build_job_prompt(job["task_ids"]), job, packet_by_id,
+                                                  expected_primary_by_task, escalating_preferred_order if execution_mode == "escalating" else ())
                 if first_pass:
                     origin = job["origins"][job["task_ids"][0]]
                     job_prompt = first_pass.prompt(origin, job_prompt)
@@ -3640,7 +3643,9 @@ def _matches_verdict_schema(value, schema):
     if kind not in allowed:
         return False
     if isinstance(value, dict):
-        return (all(key in value for key in schema["required"])
+        # Stored reviewer runs before diagnosis omit only this nullable advisory field.
+        return (all(key in value or (key == "diagnosis" and schema["properties"][key] is DIAGNOSIS_SCHEMA)
+                    for key in schema["required"])
                 and all(key in schema["properties"] and _matches_verdict_schema(v, schema["properties"][key])
                         for key, v in value.items()))
     if isinstance(value, list):
