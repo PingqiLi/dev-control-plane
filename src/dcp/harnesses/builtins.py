@@ -170,6 +170,33 @@ def _binary_report(
     }
 
 
+def _codex_queue_check(binary: str) -> dict[str, Any]:
+    """Probe only the relay's selected command, without queuing a message."""
+    try:
+        proc = subprocess.run(
+            [binary, "queue", "--help"],
+            env=_env_for_executable(binary),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=2,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "unverified", "reason": "timed out"}
+    except OSError:
+        return {"status": "unverified", "reason": "could not launch"}
+    if proc.returncode:
+        return {"status": "unverified", "reason": f"exit {proc.returncode}"}
+    flags = set(re.findall(r"(?<![\w-])--[\w-]+", proc.stdout))
+    missing = sorted({"--thread", "--message"} - flags)
+    if missing:
+        return {"status": "unsupported", "missing_flags": missing}
+    return {"status": "supported"}
+
+
 def _invoke(argv: list[str], timeout: float, *, env=None) -> tuple[WakeAttemptResult, str]:
     try:
         proc = subprocess.run(
@@ -547,10 +574,17 @@ class CodexAdapter:
             prefer_path=True,
             user_fallbacks=_codex_user_fallbacks(),
         )
+        binary = resolve_codex_binary()
+        selected_version = next(
+            (c["version"] for c in report["candidates"] if str(Path(c["path"]).absolute()) == binary),
+            None,
+        )
         return {
             "name": self.name,
             "capability": self.capability,
-            "binary": resolve_codex_binary(),
+            "binary": binary,
+            "selected_version": selected_version,
+            "queue_check": _codex_queue_check(binary) if binary else None,
             **report,
         }
 

@@ -75,6 +75,22 @@ To answer review requests using a configured read-only harness, start a consumer
 dcp coord consume --project <PROJECT_ID> --harness http_llm --model <MODEL> --kinds review_request --once
 ```
 
+## Reading the local coordination check
+
+Run `dcp coord doctor` in the environment that starts the relay. In
+`adapters.codex`, `binary` and `selected_version` identify the executable DCP
+would use there. Different versions in `candidates` are informational.
+`queue_check` checks the selected executable's `queue --help` output for
+`--thread` and `--message`. It never sends a message or resumes a thread.
+If the check fails, update that CLI or set `DCP_CODEX_BIN` to a compatible
+executable in the relay environment.
+
+Claude Code is optional. An installed CLI alone leaves
+`hooks.claude-code.status` at `inactive` and does not require coordination hooks.
+A Claude Code session, an explicitly selected Claude relay, or even one
+configured DCP coordination hook enables the checks for both events.
+Use `DCP_HARNESS=claude-code dcp coord doctor` to check a new setup before use.
+
 ## Codex delivery during an active turn
 
 Install the coordination hooks with `dcp coord install-hooks --host codex` and approve

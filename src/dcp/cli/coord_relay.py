@@ -415,6 +415,18 @@ def install_coord_hooks(*, hosts=None, dcp_bin=None,
     return result
 
 
+def _claude_coord_requested(adapter: AgentHarness, report: dict, scope: str | None) -> bool:
+    """Installing Claude alone does not opt in. A disabled or partial hook still does."""
+    names = (adapter.name, *getattr(adapter, "aliases", ()))
+    return bool(
+        adapter.identity.resolve_session_from_env(os.environ)
+        or os.getenv("CLAUDECODE") == "1"
+        or os.getenv("DCP_HARNESS", "").strip().casefold() in names
+        or scope in names
+        or any(report[event].get("index") is not None for event in adapter.hooks.coord_events)
+    )
+
+
 def diagnose_local_coord(
     *,
     registry: HarnessRegistry | None = None,
@@ -427,12 +439,6 @@ def diagnose_local_coord(
     registry = registry or default_harness_registry()
     adapters = {name: registry.resolve(name).wake.diagnose() for name in registry.list_harnesses()}
     warnings = []
-    for name, info in adapters.items():
-        if "binary" in info and not info["binary"]:
-            warnings.append(f"{name} executable missing")
-        if info.get("version_split"):
-            warnings.append(f"{name} executables have different versions")
-        warnings.extend(f"Broken link: {path}" for path in info.get("broken_links", []))
     if os.getenv("CODEX_THREAD_ID") and os.getenv("ANTIGRAVITY_CONVERSATION_ID"):
         warnings.append("Both session variables are present. Specify --harness.")
     config = agy_config_path or Path.home() / ".gemini/config/config.json"
@@ -482,16 +488,37 @@ def diagnose_local_coord(
         try:
             report = host.inspect(path, ("coord-watch",), codex_config=codex_toml_path)
             hooks[name] = report
-            for event in host.coord_events:
-                if not report[event]["installed"]:
-                    warnings.append(f"{name} {event} coordination hook missing or disabled")
-                elif report[event].get("requires_interactive_trust"):
-                    warnings.append(f"{name} {event} coordination hook needs interactive trust")
+            if name == "claude-code" and claude_hooks_path is None and not _claude_coord_requested(
+                adapter, report, sidecar.get("scope")
+            ):
+                report["status"] = "inactive"
+            else:
+                for event in host.coord_events:
+                    if not report[event]["installed"]:
+                        warnings.append(f"{name} {event} coordination hook missing or disabled")
+                    elif report[event].get("requires_interactive_trust"):
+                        warnings.append(f"{name} {event} coordination hook needs interactive trust")
         except (OSError, ValueError, AttributeError, TypeError) as exc:
             hooks[name] = {"path": str(path), "error": str(exc)}
             warnings.append(f"Invalid {name} hook configuration")
         if "hooks" in adapters[name]:
             adapters[name]["hooks"] = hooks[name]
+    for name, info in adapters.items():
+        if hooks.get(name, {}).get("status") == "inactive":
+            continue
+        if "binary" in info and not info["binary"]:
+            warnings.append(f"{name} executable missing")
+        if name != "codex" and info.get("version_split"):
+            warnings.append(f"{name} executables have different versions")
+        warnings.extend(f"Broken link: {path}" for path in info.get("broken_links", []))
+    queue = adapters.get("codex", {}).get("queue_check")
+    if queue and queue["status"] == "unsupported":
+        missing = ", ".join(queue["missing_flags"])
+        warnings.append(f"Selected codex queue lacks {missing}. Update Codex or set DCP_CODEX_BIN.")
+    elif queue and queue["status"] == "unverified":
+        warnings.append(
+            f"Cannot verify selected codex queue --help ({queue['reason']}). Check DCP_CODEX_BIN."
+        )
     return {
         "adapters": adapters,
         "sidecar": sidecar,
