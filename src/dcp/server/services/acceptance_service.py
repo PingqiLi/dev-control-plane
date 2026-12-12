@@ -30,6 +30,7 @@ from dcp.executors.acceptance_reviewer import (
     parse_quota_reset_seconds,
 )
 from dcp.pipeline import GoalCatalog
+from dcp.pipeline.rework_policy import decide_rework
 from dcp.pipeline.goal_catalog import build_task_lookup_maps, resolve_catalog_item_bindings
 from dcp.pipeline.milestone_views import evaluate_task_acceptance_rule, has_acceptance_rules
 from dcp.pipeline.review_policy import (
@@ -425,106 +426,35 @@ def evaluate_pre_land_reject_settlement(
     manual_tasks_set = set(policy.get("manual_acceptance_tasks") or ())
     signoff_set = set(policy.get("human_signoff_items") or ())
 
-    prev_rev = ctx.get("review_feedback") or ctx.get("last_acceptance_review")
-    if not isinstance(prev_rev, dict):
-        prev_rev = {}
-    prev_blocker_cnt = 0
-    raw_prev_b = prev_rev.get("blocker_count")
-    if isinstance(raw_prev_b, int) and not isinstance(raw_prev_b, bool):
-        prev_blocker_cnt = max(0, raw_prev_b)
-    elif isinstance(prev_rev.get("findings"), list):
-        prev_blocker_cnt = sum(
-            1 for pf in prev_rev["findings"]
-            if isinstance(pf, dict) and str(pf.get("severity") or "").strip().lower() == "blocker"
-        )
-    try:
-        auto_converge_used = max(0, int(ctx.get("auto_converge_rounds_used") or 0))
-    except (TypeError, ValueError):
-        auto_converge_used = 0
-    try:
-        chain_depth = max(0, int(ctx.get("rework_chain_depth") or 0))
-    except (TypeError, ValueError):
-        chain_depth = 0
-
     meta = extract_task_rereview_meta({**task.to_dict(), "review_profile": review.get("review_profile", "code_strict"),
                                       "review_profile_spec": review.get("review_profile_spec")})
     frozen = {f["finding_id"]: f for f in meta["locked_rework_findings"]}
     remaining_list = updates["review_feedback"]["findings"]
     remaining_ids = {f["finding_id"] for f in remaining_list if isinstance(f, dict) and f.get("finding_id")}
     findings = remaining_list or [f for f in (review.get("findings") or []) if isinstance(f, dict)]
-    blocker_cnt = sum(
-        1 for f in findings
-        if isinstance(f, dict) and str(f.get("severity") or "").strip().lower() == "blocker"
-    )
-    major_cnt = sum(
-        1 for f in findings
-        if isinstance(f, dict) and str(f.get("severity") or "").strip().lower() == "major"
-    )
     rej_count = int(updates["review_reject_count"])
-
-    closed_ids = closed_finding_ids(review.get("locked_finding_statuses") or []) - remaining_ids
-    had_stable_ids = all(
-        isinstance(f, dict) and f.get("finding_id") for f in ctx.get("locked_rework_findings") or []
+    needs_signoff = rej_count >= max_rejects and _reject_requires_signoff(
+        spec, task, ctx.get("goal_alignment") or {}, manual_tasks_set, signoff_set, plugin,
     )
-    prior_ids = set(frozen) if had_stable_ids or closed_ids else set()
-    prior_ids = prior_ids or set(prev_rev.get("open_finding_ids") or [])
-    if not prior_ids:
-        prior_ids = {
-            f["finding_id"]
-            for f in prev_rev.get("findings") or []
-            if isinstance(f, dict) and f.get("finding_id") and f.get("severity") in ("major", "blocker")
+    # Candidate review historically locks the first rejection unless explicitly disabled.
+    decision = decide_rework(
+        ctx, prior=set(frozen), closed=closed_finding_ids(review.get("locked_finding_statuses") or []) - remaining_ids,
+        remaining=remaining_list, reported=findings, count=rej_count, limit=max_rejects,
+        extra_rounds=auto_converge_extra_rounds,
+        auto_lock=review_post_land_cfg(spec.config).get("auto_lock_on_first_reject", True),
+        allow_split=auto_split_enabled, needs_signoff=needs_signoff,
+    )
+    updates["review_feedback"]["rework_decision"] = decision.record
+    blocker_cnt, major_cnt = decision.blockers, decision.majors
+    lock_updates = decision.updates
+    if decision.action != "arbitrate":
+        result = {
+            "decision": decision.action, "reject_count": rej_count, "blocker_count": blocker_cnt,
+            "major_count": major_cnt, "extra_updates": lock_updates,
         }
-    if prior_ids:
-        progressing = bool(remaining_ids) and remaining_ids < prior_ids
-    else:
-        progressing = 0 < blocker_cnt < prev_blocker_cnt
-    extra_round = progressing and auto_converge_used < auto_converge_extra_rounds
-
-    reject_needs_signoff = False
-    if rej_count >= max_rejects:
-        reject_needs_signoff = _reject_requires_signoff(
-            spec, task, ctx.get("goal_alignment") or {}, manual_tasks_set, signoff_set, plugin,
-        )
-
-    # Pre-land historically froze the first rejection when the setting was omitted.
-    acc_cfg = review_post_land_cfg(spec.config)
-    lock_updates = {}
-    if frozen or acc_cfg.get("auto_lock_on_first_reject", True) or (extra_round and rej_count >= max_rejects):
-        lock_updates = {
-            "locked_rework_findings": remaining_list,
-            "locked_rework_version": int(ctx.get("locked_rework_version") or 0) + 1,
-        }
-
-    if rej_count < max_rejects:
-        return {
-            "decision": "rework",
-            "reject_count": rej_count,
-            "blocker_count": blocker_cnt,
-            "major_count": major_cnt,
-            "extra_updates": lock_updates,
-        }
-    if extra_round and not reject_needs_signoff:
-        return {
-            "decision": "converging_rework",
-            "reject_count": rej_count,
-            "blocker_count": blocker_cnt,
-            "major_count": major_cnt,
-            "extra_updates": {
-                **lock_updates,
-                "lock_rework_rounds": int(ctx.get("lock_rework_rounds") or 0) + 1,
-                "auto_converge_rounds_used": auto_converge_used + 1,
-            },
-        }
-    can_split = blocker_cnt == 0 and not reject_needs_signoff and chain_depth < 2
-    if auto_split_enabled and can_split and findings:
-        return {
-            "decision": "auto_split_after_ci",
-            "reject_count": rej_count,
-            "blocker_count": 0,
-            "major_count": major_cnt,
-            "split_findings": findings,
-            "extra_updates": lock_updates,
-        }
+        if decision.action == "split":
+            result.update(decision="auto_split_after_ci", split_findings=findings)
+        return result
 
     summaries = [str(s) for s in (review.get("summaries") or ()) if str(s).strip()]
     note_lines = [
@@ -532,7 +462,7 @@ def evaluate_pre_land_reject_settlement(
         for f in findings[:8]
     ] or summaries[:3]
     fb_text = " | ".join(note_lines)[:900]
-    recommend_split = can_split and major_cnt > 0
+    recommend_split = decision.can_split and major_cnt > 0
     recommended_action = "allow_land_and_split_followup" if recommend_split else "lock_rework_checklist"
     arb_meta = {
         "reject_count": rej_count,

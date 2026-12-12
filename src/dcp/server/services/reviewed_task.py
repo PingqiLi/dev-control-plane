@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from typing import Any
 
 from dcp.core import ConflictError
@@ -13,6 +12,7 @@ from dcp.executors.acceptance_reviewer import (
     is_manual_acceptance_task,
 )
 from dcp.pipeline import award_catalog_nodes_commit, reconcile_goal_alignment, sync_task_completion_best_effort
+from dcp.pipeline.rework_policy import decide_rework
 from dcp.pipeline.goal_catalog import resolve_catalog_item_bindings
 from dcp.pipeline.milestone_views import evaluate_task_acceptance_rule, has_acceptance_rules
 from dcp.server.services.acceptance_service import _reject_requires_signoff, _remaining_rework_findings
@@ -497,27 +497,6 @@ class ReviewedTask:
                 "reason": self.entry["stale_reason"],
             }
         else:
-            prev_rev = task.context.get("review_feedback") or task.context.get("last_acceptance_review")
-            if not isinstance(prev_rev, dict):
-                prev_rev = {}
-            prev_blocker_cnt = 0
-            raw_prev_b = prev_rev.get("blocker_count")
-            if isinstance(raw_prev_b, int) and not isinstance(raw_prev_b, bool):
-                prev_blocker_cnt = max(0, raw_prev_b)
-            elif isinstance(prev_rev.get("findings"), list):
-                prev_blocker_cnt = sum(
-                    1 for pf in prev_rev["findings"]
-                    if isinstance(pf, dict) and str(pf.get("severity") or "").strip().lower() == "blocker"
-                )
-            try:
-                auto_converge_used = max(0, int(task.context.get("auto_converge_rounds_used") or 0))
-            except (TypeError, ValueError):
-                auto_converge_used = 0
-            try:
-                chain_depth = max(0, int(task.context.get("rework_chain_depth") or 0))
-            except (TypeError, ValueError):
-                chain_depth = 0
-
             self.rej_count = int(task.context.get("review_reject_count", 0)) + 1
             meta = batch.task_review_meta[tid]
             frozen = {f["finding_id"]: f for f in meta["locked_rework_findings"]}
@@ -531,26 +510,21 @@ class ReviewedTask:
             ] or self.summaries[:3]
             fb_text = " | ".join(note_lines)[:900]
             self.review_record["open_finding_ids"] = sorted(remaining)
-            # An old checklist acquires IDs during this settlement. Until the reviewer
-            # returns dispositions for it, the preceding round has only count history.
-            had_stable_ids = all(isinstance(f, dict) and f.get("finding_id")
-                                 for f in task.context.get("locked_rework_findings") or [])
-            prior_ids = set(frozen) if had_stable_ids or closed_ids else set()
-            prior_ids = prior_ids or set(prev_rev.get("open_finding_ids") or [])
-            if not prior_ids:
-                prior_ids = {f["finding_id"] for f in prev_rev.get("findings") or []
-                             if isinstance(f, dict) and f.get("finding_id") and f.get("severity") in ("major", "blocker")}
-            if prior_ids:
-                progressing = bool(remaining) and set(remaining) < prior_ids
-            else:
-                progressing = 0 < self.finding_blocker_cnt < prev_blocker_cnt
-            extra_round = progressing and auto_converge_used < batch.auto_converge_extra_rounds
-            lock_updates = {}
-            if frozen or (batch.auto_lock_on_first_reject and remaining) or (extra_round and self.rej_count >= batch.max_rejects):
-                lock_updates = {
-                    "locked_rework_findings": list(remaining.values()),
-                    "locked_rework_version": int(task.context.get("locked_rework_version") or 0) + 1,
-                }
+            needs_signoff = self.rej_count >= batch.max_rejects and _reject_requires_signoff(
+                batch.proj.spec, task, completion_alignment(task, batch.all_tasks_by_id, batch.live_al_map),
+                batch.manual_tasks_set, batch.signoff_set, batch.plugin,
+            )
+            decision = decide_rework(
+                task.context, prior=set(frozen), closed=closed_ids, remaining=list(remaining.values()),
+                reported=self.findings, count=self.rej_count, limit=batch.max_rejects,
+                extra_rounds=batch.auto_converge_extra_rounds,
+                auto_lock=batch.auto_lock_on_first_reject and bool(remaining),
+                allow_split=batch.auto_split_on_non_blocking_max_rejects, needs_signoff=needs_signoff,
+                legacy_blockers=self.finding_blocker_cnt,
+            )
+            self.review_record["rework_decision"] = decision.record
+            blocker_cnt, major_cnt = decision.blockers, decision.majors
+            lock_updates = decision.updates
             reject_updates = {
                 "last_acceptance_review": self.review_record,
                 "review_feedback": self.review_record,
@@ -559,23 +533,7 @@ class ReviewedTask:
                 "rework_priority": True,
                 "acceptance_infra_backoff": None,
             }
-            reject_needs_signoff = False
-            if self.rej_count >= batch.max_rejects:
-                counts = Counter(str(f.get("severity") or "").strip().lower() for f in open_findings)
-                blocker_cnt, major_cnt = counts["blocker"], counts["major"]
-                reject_needs_signoff = _reject_requires_signoff(
-                    batch.proj.spec, task, completion_alignment(task, batch.all_tasks_by_id, batch.live_al_map),
-                    batch.manual_tasks_set, batch.signoff_set, batch.plugin,
-                )
-                can_split = blocker_cnt == 0 and not reject_needs_signoff and chain_depth < 2
-
-            if self.rej_count < batch.max_rejects or (extra_round and not reject_needs_signoff):
-                converging = self.rej_count >= batch.max_rejects
-                if converging:
-                    lock_updates.update(
-                        lock_rework_rounds=int(task.context.get("lock_rework_rounds") or 0) + 1,
-                        auto_converge_rounds_used=auto_converge_used + 1,
-                    )
+            if decision.action in ("rework", "converging_rework"):
                 with app.db.write() as conn:
                     board = transaction_tasks(app, conn)
                     check_rework_snapshot(app, task, board.get(pid, tid))
@@ -587,13 +545,13 @@ class ReviewedTask:
                 batch.settlements[tid] = {"action": "requeued_for_rework", "reject_count": self.rej_count}
                 if lock_updates:
                     batch.settlements[tid]["auto_locked_findings_count"] = len(remaining)
-                if converging:
+                if decision.action == "converging_rework":
                     batch.settlements[tid].update(
-                        action="requeued_for_converging_rework", prev_blocker_count=prev_blocker_cnt,
-                        blocker_count=self.finding_blocker_cnt, auto_converge_rounds_used=auto_converge_used + 1,
+                        action="requeued_for_converging_rework", prev_blocker_count=decision.previous_blockers,
+                        blocker_count=self.finding_blocker_cnt, auto_converge_rounds_used=lock_updates["auto_converge_rounds_used"],
                         locked_findings_count=len(remaining),
                     )
-            elif batch.auto_split_on_non_blocking_max_rejects and can_split and open_findings:
+            elif decision.action == "split":
                 if task.context.get("pending_split_settlement"):
                     raise ConflictError(f"task {tid} has a different pending split settlement")
                 self.review_record.update(
@@ -604,7 +562,7 @@ class ReviewedTask:
                     app.tasks.update_task_context(pid, tid, reject_updates, now=batch.ts, conn=conn)
                 self.split_review = self.review_record
             else:
-                recommend_accept_split = can_split and major_cnt > 0
+                recommend_accept_split = decision.can_split and major_cnt > 0
                 recommend_lock_rework = not recommend_accept_split
                 recommended_action = (
                     "accept_and_split_followup" if recommend_accept_split else "lock_rework_checklist"
