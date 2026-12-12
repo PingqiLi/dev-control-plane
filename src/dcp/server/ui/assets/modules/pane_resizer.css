@@ -120,3 +120,112 @@
     width: var(--inspector-w, min(456px, 34vw));
   }
 }
+
+/* Keep .main-header single-line and unclipped when users widen sidebars in split mode */
+@media (min-width: 960px) {
+  .app-main {
+    container-type: inline-size;
+    container-name: app-main;
+  }
+  .main-header-left {
+    flex: 0 1 auto;
+    overflow: hidden;
+  }
+  .main-header-right {
+    flex: 0 1 auto;
+  }
+  .main-view-title,
+  .header-count,
+  .layout-btn,
+  .main-header .js-trigger-new-task {
+    white-space: nowrap;
+  }
+  .main-view-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .layout-switch,
+  .main-header .js-trigger-new-task {
+    flex-shrink: 0;
+  }
+  .header-task-controls {
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .header-task-controls .toolbar {
+    min-width: 0;
+  }
+  .header-task-controls .search-wrap {
+    flex: 1 1 156px;
+    min-width: 72px;
+  }
+}
+
+@container app-main (max-width: 740px) {
+  .main-header {
+    padding: 0 14px;
+    gap: 8px;
+  }
+  .main-header .crumb-project-btn,
+  .main-header .crumb-sep {
+    display: none;
+  }
+  body[data-inspector-open="1"] .header-task-controls .search-wrap,
+  .header-task-controls .search-wrap {
+    width: 120px;
+    min-width: 84px;
+  }
+}
+
+@container app-main (max-width: 580px) {
+  .main-header {
+    padding: 0 12px;
+    gap: 6px;
+  }
+  .main-header-left,
+  .main-header-right {
+    gap: 6px;
+  }
+  .main-header .header-count {
+    display: none;
+  }
+  body[data-inspector-open="1"] .header-task-controls .search-wrap,
+  .header-task-controls .search-wrap {
+    width: 96px;
+    min-width: 72px;
+  }
+  .layout-btn {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .filter-trigger {
+    padding: 0 7px;
+  }
+  .main-header .js-trigger-new-task {
+    padding: 0 8px;
+  }
+}
+
+@container app-main (max-width: 450px) {
+  .main-header {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .main-header-left {
+    display: none;
+  }
+  .main-header-right {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 5px;
+  }
+  body[data-inspector-open="1"] .header-task-controls .search-wrap,
+  .header-task-controls .search-wrap {
+    width: 84px;
+    min-width: 64px;
+  }
+  .layout-btn {
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
+}

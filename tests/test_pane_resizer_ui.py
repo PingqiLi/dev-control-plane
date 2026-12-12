@@ -27,6 +27,12 @@ def test_pane_resizer_assets_bundled_and_csp_clean() -> None:
     assert "top: var(--topbar-height, 50px);" in css
     assert 'html body[data-layout="dag"][data-inspector-open="1"] .dag-minimap' in css
     assert 'html body[data-inspector-open="1"] .board-stale-banner' in css
+    # Container-query .main-header compaction when user widens inspector in split mode
+    assert "container-name: app-main;" in css
+    assert "@container app-main (max-width: 740px)" in css
+    assert "@container app-main (max-width: 580px)" in css
+    assert "@container app-main (max-width: 450px)" in css
+    assert ".main-header .js-trigger-new-task" in css
 
     # JS module bundled & no inline style attributes / CDN links
     assert "__dcpPaneResizerCore" in js
