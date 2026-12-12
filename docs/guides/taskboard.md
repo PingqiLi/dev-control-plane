@@ -18,6 +18,21 @@ Open the UI URL printed by `dcp up` or `dcp demo --serve`. The Web UI uses the *
 | Delivery | 验证与合入 | Real-time verification/merge queue, active path leases held by workers, and recent delivery receipts. | `dcp operations list --limit 10` |
 | Compound | 知识沉淀 | Distilled solution cards, pending proposals, signal collection and 30-day empirical ROI (shown when Compound is enabled). | `dcp compound status` |
 
+## Choose work for a goal
+
+Use `dcp task next --milestone release-v1 --limit 4` with an ID from
+`dcp task progress`. To select a goal directly, run
+`dcp task next --anchor REL-1,REL-2 --limit 4`. Each anchor includes its
+transitive prerequisites. Add `--scope-label area:docs` to include other
+tasks by label. `--scope-exclude-label deferred` removes only supplemental
+matches and leaves prerequisites in scope.
+
+Selection applies the scope before ranking candidates and reserving their
+paths. Active leases from the whole project still apply. Existing `--label`
+and `--env` filters narrow the result further. An empty scope yields no tasks.
+An unknown milestone or explicit anchor returns an error. Omit the scope
+options to query project-wide work.
+
 ## Layouts, DAG tray and keyboard shortcuts
 
 Inside **全部任务 (Tasks)**, switch freely between three layouts (and group by status, dependency/milestone, or domain category):

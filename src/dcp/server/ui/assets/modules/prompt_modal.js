@@ -99,10 +99,12 @@
     }
 
     const customTpl = String(cfg.goal?.custom_template || "");
+    // Keep the normalized comma-separated list a single shell argument.
+    const anchorArg = "'" + customIds.split("'").join("'\"'\"'") + "'";
     return {
       canCopy: true,
       isEmptyCustomGoal: false,
-      text: customTpl.split("__TARGET_ID__").join(customIds),
+      text: customTpl.replace(/__TARGET_(ID|ARG)__/g, (_, kind) => kind === "ARG" ? anchorArg : customIds),
       meta: "",
       error: "",
       receipt: `已复制 Goal 闭环指令（${customIds}）`,

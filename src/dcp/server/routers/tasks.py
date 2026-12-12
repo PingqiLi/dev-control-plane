@@ -87,6 +87,7 @@ from ...pipeline.milestone_views import (
     has_acceptance_rules,
     parse_acceptance_rules,
     parse_milestone_views,
+    selection_scope,
 )
 from ...pipeline.review_policy import (
     check_exempt_label_paths_warning,
@@ -511,36 +512,32 @@ class TasksRouterMixin:
     def _handle_next_tasks(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]
         self._authenticate(headers, "tasks:read", pid)  # type: ignore[attr-defined]
-        lim = int(query.get("limit", "5"))
-        env_tag = str(query.get("env") or "").strip() or None
-        exclude_envs = self._parse_csv_query(query, "exclude_env")
-        match_lbls = self._parse_csv_query(query, "label")
-        avoid_lbls = self._parse_csv_query(query, "exclude_label")
-        acc_cfg = review_post_land_cfg(self.projects.get(pid).spec.config)
-        max_awaiting = query.get("max_awaiting_acceptance", acc_cfg.get("max_awaiting_backpressure"))
-        try:
-            max_awaiting = int(max_awaiting) if max_awaiting is not None else None
-            urgent_cutoff = int(acc_cfg.get("urgent_priority_cutoff", 15))
-        except (ValueError, TypeError) as exc:
-            raise ValidationError("acceptance backpressure settings must be integers") from exc
-        return HttpResponse(
-            200,
-            {
-                "tasks": [
-                    t.to_dict()
-                    for t in self.tasks.next_ready_tasks(
-                        pid,
-                        limit=lim,
-                        env_tag=env_tag,
-                        exclude_env_tags=exclude_envs,
-                        max_awaiting_acceptance=max_awaiting,
-                        urgent_priority_cutoff=urgent_cutoff,
-                        match_labels=match_lbls,
-                        avoid_labels=avoid_lbls,
-                    )
-                ],
-            },
-        )
+        with self.db.read() as conn:
+            conn.execute("BEGIN")
+            spec = self.projects.get(pid, conn=conn).spec
+            allowed = None
+            if {"milestone", "anchor", "scope_label", "scope_exclude_label"} & query.keys():
+                allowed = selection_scope(
+                    spec, self.tasks.list_tasks(pid, conn=conn), milestone=query.get("milestone"),
+                    anchors=self._parse_csv_query(query, "anchor"),
+                    include_labels=self._parse_csv_query(query, "scope_label"),
+                    exclude_labels=self._parse_csv_query(query, "scope_exclude_label"),
+                )
+            policy = review_post_land_cfg(spec.config)
+            maximum = query.get("max_awaiting_acceptance", policy.get("max_awaiting_backpressure"))
+            try:
+                maximum = int(maximum) if maximum is not None else None
+                urgent = int(policy.get("urgent_priority_cutoff", 15))
+            except (ValueError, TypeError) as exc:
+                raise ValidationError("acceptance backpressure settings must be integers") from exc
+            selected = self.tasks.next_ready_tasks(
+                pid, conn=conn, allowed_task_ids=allowed, limit=int(query.get("limit", "5")),
+                env_tag=query.get("env"), exclude_env_tags=self._parse_csv_query(query, "exclude_env"),
+                max_awaiting_acceptance=maximum, urgent_priority_cutoff=urgent,
+                match_labels=self._parse_csv_query(query, "label"),
+                avoid_labels=self._parse_csv_query(query, "exclude_label"),
+            )
+        return HttpResponse(200, {"tasks": [t.to_dict() for t in selected]})
 
     def _task_land_checklist(self, task):
         try:

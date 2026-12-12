@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import json
+import shlex
 from typing import Any
 
 from .common import _clean_display_title, _esc, _priority_badge, _truncate_text
@@ -141,6 +142,21 @@ def _format_goal_scope_clauses(
     return clauses
 
 
+def _goal_selection(pid, mid, anchors, labels, excludes):
+    args = ["dcp", "task", "next", "--project", pid, "--limit", "4"]
+    if mid:
+        args.extend(("--milestone", mid))
+    else:
+        if anchors:
+            value = "__TARGET_ARG__" if anchors == ["__TARGET_ID__"] else ",".join(anchors)
+            args.extend(("--anchor", value))
+        if labels:
+            args.extend(("--scope-label", ",".join(labels)))
+            if excludes:
+                args.extend(("--scope-exclude-label", ",".join(excludes)))
+    return shlex.join(args)
+
+
 def build_goal_prompt(
     active_pid: str,
     *,
@@ -176,6 +192,7 @@ def build_goal_prompt(
         labels=labels,
         excludes=excludes,
     )
+    next_command = _goal_selection(pid, mid, anchors, labels, excludes)
     clauses_text = "；".join(clauses)
     anchors_str = ", ".join(anchors)
     labels_str = ", ".join(labels)
@@ -220,7 +237,7 @@ def build_goal_prompt(
             "同时作为本轮调度边界与终止核对依据）"
         )
         next_obs_line = (
-            f"  - `dcp task next --project {pid} --limit 4`（仅从中筛选并调度属于该里程碑 `task_ids` 的 `ready` 任务，"
+            f"  - `{next_command}`（仅调度属于该里程碑 `task_ids` 的 `ready` 任务，"
             "禁止认领全项目队列中不属于 `task_ids` 的范围外任务）"
         )
         controller_scope_line = (
@@ -249,7 +266,7 @@ def build_goal_prompt(
             "而非仅代码合并或停留于 `awaiting_acceptance`。"
         )
         progress_obs_line = f"  - `dcp task progress --project {pid}`"
-        next_obs_line = f"  - `dcp task next --project {pid} --limit 4`（仅筛选并调度上述目标范围内的 `ready` 任务）"
+        next_obs_line = f"  - `{next_command}`（仅筛选并调度上述目标范围内的 `ready` 任务）"
         controller_scope_line = f"- 优先解除通往{target_ref}关键路径上的前置依赖与高扇出阻塞点，仅认领目标范围内的 `ready` 任务。"
         fanout_scope = "目标范围内"
         term_a = f"- (a) {target_ref}全部验证为 `done`，证据与签收齐全；"
@@ -264,7 +281,7 @@ def build_goal_prompt(
             "（含必需的验收证据与签收），而非仅代码合并或停留于 `awaiting_acceptance`。"
         )
         progress_obs_line = f"  - `dcp task progress --project {pid}`"
-        next_obs_line = f"  - `dcp task next --project {pid} --limit 4`（仅调度属于 {target_ref} 及其 DAG 前置闭包的 `ready` 任务）"
+        next_obs_line = f"  - `{next_command}`（仅调度属于 {target_ref} 及其 DAG 前置闭包的 `ready` 任务）"
         controller_scope_line = f"- 优先解除通往 {target_ref} 关键路径上的前置依赖与高扇出阻塞点。"
         fanout_scope = f"{target_ref} 的 DAG 前置闭包内"
         term_a = f"- (a) {target_ref} 及其 DAG 前置闭包全部验证为 `done`，证据与签收齐全；"
@@ -280,7 +297,7 @@ def build_goal_prompt(
             "（含必需的验收证据与签收），而非仅代码合并或停留于 `awaiting_acceptance`。"
         )
         progress_obs_line = f"  - `dcp task progress --project {pid}`"
-        next_obs_line = f"  - `dcp task next --project {pid} --limit 4`（仅调度属于 {target_ref} 的 `ready` 任务）"
+        next_obs_line = f"  - `{next_command}`（仅调度属于 {target_ref} 的 `ready` 任务）"
         controller_scope_line = f"- 优先解除 {target_ref} 关键路径上的前置依赖与高扇出阻塞点。"
         fanout_scope = f"{target_ref} 内"
         term_a = f"- (a) {target_ref} 内全部任务验证为 `done`，证据与签收齐全；"

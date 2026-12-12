@@ -507,6 +507,29 @@ def compute_milestone_views(
     }
 
 
+def selection_scope(
+    spec: ProjectSpec, tasks: Sequence[TaskRecord], *, milestone: str | None = None,
+    anchors: tuple[str, ...] = (), include_labels: tuple[str, ...] = (), exclude_labels: tuple[str, ...] = (),
+) -> frozenset[str]:
+    """Resolve a configured view or an ad hoc projection with the same semantics as progress."""
+    if milestone is not None:
+        if anchors or include_labels or exclude_labels:
+            raise ValidationError("milestone cannot be combined with an ad hoc goal scope")
+        if not milestone:
+            return frozenset()
+        view = next((v for v in parse_milestone_views(spec.config) if v.id == milestone), None)
+        if view is None:
+            raise ValidationError(f"unknown milestone: {milestone}")
+    else:
+        if exclude_labels and not include_labels:
+            raise ValidationError("scope_exclude_label requires scope_label")
+        view = MilestoneViewSpec("goal", "Goal", anchors, include_labels, exclude_labels)
+    projection = compute_milestone_views({"milestone_views": [view.to_dict()]}, tasks)["views"][0]
+    if milestone is None and projection["missing_anchor_ids"]:
+        raise ValidationError("unknown anchor: " + ", ".join(projection["missing_anchor_ids"]))
+    return frozenset(projection["task_ids"])
+
+
 def has_acceptance_rules(config: dict[str, Any] | None) -> bool:
     return bool(review_signoff_cfg(config))
 

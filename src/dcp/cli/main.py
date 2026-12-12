@@ -62,6 +62,7 @@ from .acceptance import run_acceptance_review_batch
 from .compound import register_compound_subcommands, run_compound_command
 from .coord_cli import dispatch_coord_command, local_coord_command, register_coord_subcommands, register_wait, wait_for_task
 from .schedule_options import schedule_payload
+from .task_selection import register_selection, selection_query
 from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
 from .preview import local_preview_client
@@ -621,11 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     t_next = p_task_sub.add_parser("next", help="deterministically pick next conflict-free ready tasks")
     _add_project_arg(t_next)
-    t_next.add_argument("--limit", type=int, default=5)
-    t_next.add_argument("--label", dest="match_labels", action="append", default=[], help="only pick tasks having label (repeatable)")
-    t_next.add_argument("--exclude-label", dest="avoid_labels", action="append", default=[], help="exclude tasks having label (repeatable)")
-    t_next.add_argument("--env", dest="env_tag", help="shorthand for --label env:<tag>")
-    t_next.add_argument("--exclude-env", dest="exclude_env", action="append", default=[], help="shorthand for --exclude-label env:<tag>")
+    register_selection(t_next)
 
     register_wait(p_task_sub, _add_project_arg, task=True)
     t_ctx = p_task_sub.add_parser(
@@ -1382,20 +1379,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
             raise ValidationError("could not bind the active claim to the requested worktree")
         return _emit({"context": task})
     if act == "next":
-        q: dict[str, str] = {"limit": str(args.limit)}
-        if args.env_tag:
-            q["env"] = str(args.env_tag).strip()
-        for key, raw in (
-            ("exclude_env", args.exclude_env),
-            ("label", getattr(args, "match_labels", None)),
-            ("exclude_label", getattr(args, "avoid_labels", None)),
-        ):
-            vals = _parse_csv_values(raw)
-            if vals:
-                q[key] = ",".join(vals)
-        return _emit(
-            client.request("GET", f"/v1/projects/{_q(pid)}/tasks/next?{urlencode(q)}"),
-        )
+        return _emit(client.request("GET", f"/v1/projects/{_q(pid)}/tasks/next?{urlencode(selection_query(args))}"))
     if act == "list":
         q = {}
         if args.state:

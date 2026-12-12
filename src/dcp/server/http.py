@@ -219,7 +219,7 @@ def create_http_server(
                     return
 
                 split = urlsplit(self.path)
-                query = parse_query(split.query)
+                query = parse_query(split.query, keep_blank_values=split.path.endswith("/tasks/next"))
                 hdrs: dict[str, str] = {}
                 for k, v in self.headers.items():
                     lk = k.lower()

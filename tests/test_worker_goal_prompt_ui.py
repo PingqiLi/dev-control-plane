@@ -121,7 +121,7 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     assert "经验证的 `done`" in prompt
     # 2. Evaluation
     assert "dcp task progress --project demo" in prompt
-    assert "dcp task next --project demo --limit 4" in prompt
+    assert "dcp task next --project demo --limit 4 --anchor OPS-603,OPS-95" in prompt
     assert "dcp status --project demo" in prompt
     assert "dcp status --project demo --operation <OP_ID>" in prompt
     # 3. Controller & Multi-Agent parallelism
@@ -179,6 +179,7 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
         include_labels=("scope:v1", "area:runtime"),
         exclude_labels=("post-gate", "deferred"),
     )
+    assert "dcp task next --project demo --limit 4 --milestone release-v1" in hybrid
     assert "<TARGET_TASK_ID>" not in hybrid
     assert "里程碑 ID：`release-v1`" in hybrid
     assert "锚点：`OPS-603, OPS-95`" in hybrid
@@ -681,6 +682,7 @@ async function flushMicrotasks() {
   goalInput.dispatchEvent({ type: "input" });
   assert.equal(goalSelect.value, "__custom__");
   assert.match(promptText.textContent, /OPS-10, OPS-20/);
+  assert.match(promptText.textContent, /--anchor 'OPS-10, OPS-20'/);
   assert.equal(goalMeta.classList.contains("hidden"), true);
   assert.equal(copyBtn.disabled, false);
   assert.equal(goalError.classList.contains("hidden"), true);

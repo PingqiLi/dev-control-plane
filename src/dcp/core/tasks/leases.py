@@ -38,7 +38,6 @@ from .models import (
     MAX_PATROL_GUIDANCE_ITEMS,
     TaskRecord,
     _linked_issue_num_for,
-    _matches_label_filters,
     _validate_required_harness,
     active_delivery_fence,
     bump_task_spec_rev,
@@ -49,6 +48,7 @@ from .models import (
     normalize_owned_paths,
 )
 from .path_reservations import _PathReservations
+from .selection import goal_critical, rank_candidates
 from .path_scope import find_paths_outside_owned, resolve_path_scope_policy
 
 
@@ -172,12 +172,6 @@ def _lease_duration(value: Any) -> float:
 
 def _child_id(entry: Any) -> Any:
     return entry.get("task_id") if isinstance(entry, dict) else entry
-
-
-def _goal_critical(alignment: Any) -> bool:
-    return isinstance(alignment, dict) and (
-        alignment.get("track") == "goal" or bool(alignment.get("blocks_goal_tasks"))
-    )
 
 
 def _extract_nonempty_findings(review: Any) -> list[Any]:
@@ -448,24 +442,6 @@ class TaskLeasesMixin:
                 return False
         return True
 
-    @staticmethod
-    def _schedule_sort_key(t: TaskRecord) -> tuple[Any, ...]:
-        """Single authoritative layered scheduling order: rework -> goal -> normal, then P0 / weight / priority."""
-        ga = t.context.get("goal_alignment") if isinstance(t.context.get("goal_alignment"), dict) else {}
-        is_rework = TaskLeasesMixin._is_effective_rework_priority(t.context)
-        is_goal = _goal_critical(ga)
-        layer = 0 if is_rework else (1 if is_goal else 2)
-        rem_w = int(ga.get("remaining_weight", 0))
-        return (
-            layer,
-            0 if t.priority <= 15 else 1,
-            -rem_w,
-            t.priority,
-            0,
-            t.created_at,
-            t.task_id,
-        )
-
     def next_ready_tasks(
         self,
         project_id: str,
@@ -477,12 +453,15 @@ class TaskLeasesMixin:
         avoid_labels: tuple[str, ...] = (),
         max_awaiting_acceptance: int | None = None,
         urgent_priority_cutoff: int = 15,
+        allowed_task_ids: frozenset[str] | None = None,
+        conn: Connection | None = None,
     ) -> list[TaskRecord]:
         """Select conflict-free work from one snapshot of the queue and its waiting dependents."""
-        if limit <= 0:
+        if limit <= 0 or (allowed_task_ids is not None and not allowed_task_ids):
             return []
-        with self.db.read() as conn:
-            conn.execute("BEGIN")
+        with (self.db.read() if conn is None else nullcontext(conn)) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
             ready_rows = conn.execute(
                 "SELECT * FROM tasks WHERE project_id = ? AND state = 'ready'",
                 (project_id,),
@@ -502,7 +481,7 @@ class TaskLeasesMixin:
                 "WHERE project_id = ? AND state IN ('pending', 'blocked')", (project_id,),
             ):
                 ctx = loads_strict_json(row["context_json"])
-                if _goal_critical(ctx.get("goal_alignment")):
+                if goal_critical(ctx.get("goal_alignment")):
                     goal_ids.add(row["task_id"])
                 deps = loads_strict_json(row["depends_on_json"])
                 if ctx.get("consolidated_into"):
@@ -516,56 +495,17 @@ class TaskLeasesMixin:
                     (project_id,),
                 ).fetchone()[0]
                 backpressure = count >= max_awaiting_acceptance
-        # Never surface tasks with unsatisfied upstream deps, active delivery fences, or pending settlement!
         now_ts = time.time()
-        candidates = [
-            t
-            for t in (TaskRecord.from_row(row) for row in ready_rows)
-            if is_task_ready_for_claim(t, done_ids=done_ids, now_ts=now_ts)
-        ]
-
-        req_labels = list(match_labels)
-        if env_tag and str(env_tag).strip():
-            et = str(env_tag).strip()
-            req_labels.append(et if et.lower().startswith("env:") else f"env:{et}")
-        ex_labels = list(avoid_labels)
-        for ex in exclude_env_tags:
-            s = str(ex).strip()
-            if s:
-                ex_labels.append(s if s.lower().startswith("env:") else f"env:{s}")
-        if req_labels or ex_labels:
-            candidates = [
-                t for t in candidates if _matches_label_filters(t, tuple(req_labels), tuple(ex_labels))
-            ]
-
-        ranked = []
-        for task in candidates:
-            waiting: set[str] = set()
-            stack = list(dependents.get(task.task_id, ()))
-            while stack:
-                child = stack.pop()
-                if child not in waiting:
-                    waiting.add(child)
-                    stack.extend(dependents.get(child, ()))
-            blocks_goal = _goal_critical(task.context.get("goal_alignment")) or not waiting.isdisjoint(goal_ids)
-            rework = self._is_effective_rework_priority(task.context)
-            if backpressure and not (rework or blocks_goal or waiting or task.priority <= urgent_priority_cutoff):
-                continue
-            ga = task.context.get("goal_alignment") if isinstance(task.context.get("goal_alignment"), dict) else {}
-            layer = 0 if rework else (1 if blocks_goal else 2)
-            rem_w = int(ga.get("remaining_weight", 0))
-            rank = (
-                layer,
-                0 if task.priority <= 15 else 1,
-                -rem_w,
-                task.priority,
-                -len(waiting),
-                task.created_at,
-                task.task_id,
-            )
-            ranked.append((rank, task))
+        candidates = (TaskRecord.from_row(row) for row in ready_rows
+                      if allowed_task_ids is None or row["task_id"] in allowed_task_ids)
+        ranked = rank_candidates(
+            (t for t in candidates if is_task_ready_for_claim(t, done_ids=done_ids, now_ts=now_ts)),
+            dependents, goal_ids, is_rework=self._is_effective_rework_priority,
+            backpressure=backpressure, urgent_priority_cutoff=urgent_priority_cutoff,
+            match_labels=match_labels, avoid_labels=avoid_labels, env_tag=env_tag, exclude_env_tags=exclude_env_tags,
+        )
         selected: list[TaskRecord] = []
-        for _, task in sorted(ranked, key=lambda pair: pair[0]):
+        for task in ranked:
             if reservations.conflict(task.owned_paths):
                 continue
             selected.append(task)
