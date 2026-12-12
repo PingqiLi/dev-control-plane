@@ -54,6 +54,9 @@ def test_preview_recomputes_real_rename_and_is_observational(example, capsys):
     assert "Test recovery in staging" in [c["expected"] for c in result["missing_mappings"]]
     assert result["evidence"] == "unknown" and result["authoritative"] is False
     assert result["head"] == git("rev-parse", "HEAD") and result["head"] in result["verify_command"]
+    evidence = result["land_checklist"]["path_evidence"]
+    assert (evidence["base_sha"], evidence["commit_sha"]) == (result["base"], result["head"])
+    assert evidence["source"] == "candidate" and not evidence["verified"]
     assert not (repo / "never").exists() and not git("status", "--porcelain")
     assert app.tasks.get("demo", "T") == task
     with app.db.read() as conn:

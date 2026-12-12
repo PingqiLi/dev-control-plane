@@ -11,6 +11,7 @@ Authenticated clients send `Authorization: Bearer <token>` and JSON request bodi
 | GET /v1/projects/{p}/tasks/next | tasks:read | Ready candidates |
 | GET /v1/projects/{p}/tasks/{t}/context | tasks:read | Task context. The author view supports an optional compact path summary. |
 | POST /v1/projects/{p}/tasks/{t}/claim | tasks:write | Owner generation, token and claim receipt |
+| POST /v1/projects/{p}/tasks/{t}/path-observations | tasks:write, plus tasks:read for presentation | Report an advisory worktree snapshot or request new checks for the current author |
 | POST /v1/projects/{p}/verify | verify:run | Verification for a specific commit |
 | POST /v1/projects/{p}/land | deliver:submit | Delivery operation receipt |
 | GET /v1/projects/{p}/operations/{op} | operations:read | State, version and result |
@@ -42,7 +43,31 @@ read. In that case conflict hints are limited to the exclusive leases
 reported by that server. Use `dcp task context --id <TASK_ID> --full`
 or `?full=true` for the original fields and diagnostic details. A worktree
 claim returns binding metadata in `task` and the author packet in `context`.
-The raw HTTP claim receipt is unchanged.
+The raw HTTP claim retains the original task record.
+
+## Advisory worktree snapshots
+
+Use the optional `path_observation` envelope on a live claim, lean author
+context, heartbeat or `spec-rev?path_observation=1` to negotiate version 1. The offer supplies
+the current owner generation, observation revision and target branch.
+Projects without an offer do not need an observation call. The guide exposes
+`path_capabilities`. Automatic delivery and observation are independent.
+
+The path observation POST requires `claim_token`, `expected_owner_gen` and
+`expected_revision`. Send `complete=true`, `paths` and optional `added_paths`
+for a complete replacement. A complete empty list withdraws a report.
+A report is limited to 256 repository files and 32 KiB of normalized data.
+Stale, partial and oversized reports cannot replace the previous snapshot.
+The response includes `revision`, `accepted`, `changed` and `conflicts`.
+A warning about concurrent editing can accompany an accepted observation.
+Protected changes and exclusive collisions keep the previous snapshot.
+
+Only for an active author response, send `present=true` to include new
+`compound_lessons` and `compound_mount` within that claim's remaining budget.
+The same option without a path list requests presentation of the exact
+recorded revision. Passive reports, including heartbeat coordination, never
+present suggestions. A report cannot establish verification, modify the task
+plan, release a lease or authorize delivery.
 
 ## Project settings and system runtime
 

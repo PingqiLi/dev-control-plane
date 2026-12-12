@@ -7,7 +7,7 @@ from ...core.policy import delivery_mode_for
 from ...core.projects import resolve_compound_summary_language, resolve_project_summary_language
 from ...core.review_policy import public_review_settings
 from ...core.tasks import resolve_prefix_for_labels
-from ...core.tasks.path_scope import resolve_path_scope_policy
+from ...core.tasks.path_scope import path_capabilities, resolve_path_scope_policy
 from ...pipeline import resolve_goal_catalog_track_policy
 from ...pipeline.github_policy import resolve_github_sync_policy
 from ...pipeline.milestone_views import has_acceptance_rules, parse_acceptance_rules, parse_milestone_views
@@ -35,14 +35,24 @@ def _category_labels(prefix_rules):
 
 def _path_scope_rule(config):
     policy = resolve_path_scope_policy(config)
+    caps = path_capabilities(config)
+    if caps["mode"] == "read_only":
+        return "This project is read-only. Code changes cannot be delivered."
+    if caps["mode"] == "strict":
+        return "Strict path policy. Declare all changed paths, including new files, before delivery."
+    if caps["automatic_delivery"]:
+        return ("Adaptive path coordination is active. The plan may be empty. Ordinary related changes are "
+                "checked automatically at land without extra commands or hooks. Follow path_advisory when present. "
+                "Protected paths and project restrictions still require explicit approval.")
+    pending = "Discovery is advisory. Automatic delivery is not enabled. " if caps["observations"] else ""
     exceptions = []
     if policy.allow_new_sibling_splits:
         exceptions.append("a sibling of a concrete owned file or a module in its matching stem subpackage")
     if policy.allow_new_test_files and policy.new_test_prefixes:
         exceptions.append("a new test under " + ", ".join(policy.new_test_prefixes))
     if not exceptions:
-        return "The project allows no new-file exceptions outside the declared paths."
-    return ("Only files verified as newly added against the diff base can qualify outside the declared paths: "
+        return pending + "The project allows no new-file exceptions outside the declared paths."
+    return (pending + "Only files verified as newly added against the diff base can qualify outside the declared paths: "
             + " or ".join(exceptions) + ". Protected paths, another task's exclusive lease, and exact "
             "shared reservations are excluded.")
 
@@ -198,7 +208,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
             for k in ("next", "claim_worktree", "context", "ack", "decision", "land", "status_operation", "resolve")
         ]
         return {"project_id": pid, "task_authority": task_authority, "category_labels": category_labels,
-                "commands": subset, "markdown": "\n".join([*md_lines, delivery_rule, recovery_rule, "```bash",
+                "path_capabilities": path_capabilities(cfg),
+                "commands": subset, "markdown": "\n".join([*md_lines, _path_scope_rule(cfg), delivery_rule, recovery_rule, "```bash",
                                                           *compact_cmds, "```"])}
     md_lines.append("## Rules")
     milestone_views = parse_milestone_views(cfg)
@@ -395,7 +406,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "github_sync_auto_pull": github_sync_auto_pull,
         "delivery_mode": delivery_mode, "summary_language": proj_lang, "compound_summary_language": comp_lang,
         "category_labels": category_labels,
-        "harness_options": harness_options,
+        "harness_options": harness_options, "path_capabilities": path_capabilities(cfg),
         "goal_catalog_policy": goal_catalog_policy,
         "milestone_views": milestone_views_dicts,
         "review": {**public_review, "mode": effective_review_mode(spec, review_gate),

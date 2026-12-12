@@ -74,6 +74,7 @@ from ...pipeline import (
 from .compound import attach_author_compound_lessons, list_audit_page
 from ...core.errors import DetailedConflictError
 from .guide_builder import build_guide
+from .path_observations import handle_path_observations, with_observation_offer
 from ...pipeline.goal_catalog import (
     CatalogSnapshot,
     catalog_snapshots,
@@ -187,6 +188,7 @@ class TasksRouterMixin:
     tasks: Any
     _metrics_lock: Any
     _github_sync_status: dict[str, dict[str, Any]]
+    _handle_path_observations = handle_path_observations
 
     _TASK_CONTENT_FIELDS = frozenset({
         "title", "priority", "depends_on", "owned_paths", "acceptance", "exploratory_acceptance",
@@ -866,6 +868,7 @@ class TasksRouterMixin:
             ctx["acceptance_rule"] = rule_eval
         if not full and query.get("view") == "author" and query.get("paths") == "lean":
             ctx = lean_author_packet(ctx, db=self.db)
+            return with_observation_offer(self, task_rec, {"context": ctx})
         return HttpResponse(200, {"context": ctx})
 
     def _dependency_warnings(self, pid: str, dependencies: tuple[str, ...]) -> list[str]:
@@ -992,19 +995,15 @@ class TasksRouterMixin:
             if str(exc).startswith("path lease conflict:"):
                 self._maybe_trigger_event_patrol(pid, reason="claim_conflict")
             raise
-        return HttpResponse(200, {"task": rec.to_dict()})
+        return with_observation_offer(self, rec, {"task": rec.to_dict()})
 
     def _handle_heartbeat_task(self, params, raw_body, headers, query) -> HttpResponse:
         pid, tid = params["pid"], params["tid"]
         self._authenticate(headers, "tasks:write", pid)  # type: ignore[attr-defined]
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
-        rec = self.tasks.heartbeat_task(
-            pid,
-            tid,
-            claim_token=str(body["claim_token"]),
-            lease_seconds=body.get("lease_seconds", 3600.0),
-        )
-        return HttpResponse(200, {"task": rec.to_dict(), **build_spec_status(rec.context, state=rec.state)})
+        rec = self.tasks.heartbeat_task(pid, tid, claim_token=str(body["claim_token"]),
+                                        lease_seconds=body.get("lease_seconds", 3600.0))
+        return with_observation_offer(self, rec, {"task": rec.to_dict(), **build_spec_status(rec.context, state=rec.state)})
 
     def _handle_task_spec_rev(self, params, raw_body, headers, query) -> HttpResponse:
         pid, tid = params["pid"], params["tid"]
@@ -1021,7 +1020,7 @@ class TasksRouterMixin:
             "updated_at": rec.updated_at,
             **spec_status,
         }
-        return HttpResponse(200, payload)
+        return with_observation_offer(self, rec, payload) if query.get("path_observation") == "1" else HttpResponse(200, payload)
 
     def _handle_ack_task_spec(self, params, raw_body, headers, query) -> HttpResponse:
         pid, tid = params["pid"], params["tid"]

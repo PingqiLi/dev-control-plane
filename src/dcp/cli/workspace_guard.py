@@ -1544,6 +1544,11 @@ def bind_task_claim(
     top = _find_git_toplevel(repo)
     if top is None or _read_project_from_local_config(repo, top) not in (None, project_id):
         return None
+    # An ordinary context read must never silently transfer a previous worktree
+    # to a different claim, even if it reused the same task ID or branch name.
+    if not claiming and not explicit and (prior := read_local_claim_state(repo)):
+        if (prior["project_id"], prior["task_id"], prior["claim_token"]) != (project_id, tid, token):
+            return None
     notes = task.get("notes") or task.get("context") or {}
     return write_local_claim_state(
         project_id, tid, token, cwd=repo, interfaces=task.get("interface_contracts"),

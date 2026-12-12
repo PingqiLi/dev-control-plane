@@ -388,6 +388,16 @@ TASK_FSM_TRANSITIONS: tuple[TaskTransitionSpec, ...] = (
         summary="Renew active claim lease and inspect spec_rev drift.",
     ),
     TaskTransitionSpec(
+        name="observe_paths",
+        from_states=("claimed",),
+        to_states=("claimed",),
+        mutates_state=False,
+        actors=("agent_cli",),
+        api_endpoint="POST /v1/projects/{pid}/tasks/{tid}/path-observations",
+        cli_subcommand="context",
+        summary="Report advisory paths from author context, heartbeat or land without editing the task plan.",
+    ),
+    TaskTransitionSpec(
         name="ack_spec",
         from_states=("claimed", "verifying"),
         to_states=("claimed", "verifying"),

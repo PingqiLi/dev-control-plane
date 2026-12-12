@@ -239,6 +239,8 @@ class ControlPlaneApp(
             Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/audit$"), self._handle_list_audit),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/tasks/(?P<tid>[^/]+)/claim$"), self._handle_claim_task),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/tasks/(?P<tid>[^/]+)/heartbeat$"), self._handle_heartbeat_task),
+            Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/tasks/(?P<tid>[^/]+)/path-observations$"),
+                  self._handle_path_observations),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/tasks/(?P<tid>[^/]+)/ack-spec$"), self._handle_ack_task_spec),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/tasks/(?P<tid>[^/]+)/release-paths$"), self._handle_release_task_paths),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/tasks/(?P<tid>[^/]+)/evidence-wait$"), self._handle_evidence_wait),

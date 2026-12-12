@@ -98,7 +98,8 @@ def preview_candidate(client, project, task_id, base_ref, head_ref):
     if _git_text(root, "merge-base", "--is-ancestor", base, head).returncode:
         raise ValidationError("Diverged base. Refresh the target and rebase the candidate before checking it.")
     paths, _ = candidate_delivery_path_changes(root, base, head)
-    query = urlencode({"view": "candidate", "files": json.dumps(paths, ensure_ascii=False)})
+    query = urlencode({"view": "candidate", "files": json.dumps(paths, ensure_ascii=False),
+                       "base_sha": base, "commit_sha": head})
     if len(query) > 48000:
         raise ValidationError("Candidate path list exceeds the preview budget. Split the change or review it manually.")
     response = client.request("GET", f"/v1/projects/{_q(project)}/tasks/{_q(task_id)}/context?{query}")

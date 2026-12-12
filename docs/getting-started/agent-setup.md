@@ -1,6 +1,6 @@
 # Connect coding agents to your repository
 
-After registering a repository with `dcp init`, give your coding agents a short, explicit contract so they always claim work in an isolated worktree, stay inside `owned_paths`, and land commits through verified compare-and-swap instead of pushing directly to `main`.
+After registering a repository with `dcp init`, give your coding agents a short, explicit contract so they always claim work in an isolated worktree, follow the project’s path policy, and land commits through verified compare-and-swap instead of pushing directly to `main`.
 
 ## 1. Drop-in template for your repository (`AGENTS.md` / `CLAUDE.md`)
 
@@ -28,8 +28,9 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
    ```
    If `compound_lessons` are returned, read every lesson's `mechanism` and `check` before writing code and re-verify them before landing.
 
-3. **Implement inside `owned_paths` and test locally:**
-   - Keep changes strictly within `owned_paths` (and declared `delivery_scope`).
+3. **Implement and test in the bound worktree**
+   - Treat `paths` as the plan and follow the live guide. Strict mode requires every changed path to be declared. Read-only projects cannot deliver code.
+   - When the guide confirms automatic delivery, related changes need no extra path commands or hooks. Read any `path_advisory`. Protected files still require explicit authorization. Otherwise follow the declared scope and the guide's listed exceptions.
    - Run targeted tests inside the worktree and commit your changes.
 
 4. **Land and wait for the verified receipt:**

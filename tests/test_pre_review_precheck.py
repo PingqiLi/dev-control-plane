@@ -153,9 +153,11 @@ def test_local_contract_warning_only_for_bound_claim(monkeypatch, capsys):
     binding = dict(project_id="demo", task_id="T", claim_token="private", claimed_at=1,
                    interface_snapshot={"fingerprint": "original"})
     monkeypatch.setattr(local_delivery, "read_local_claim_state", lambda: binding)
-    monkeypatch.setattr(local_delivery, "read_author_packet", lambda *a: {
-        **binding, "interface_contracts": {"fingerprint": "revised", "status": "observed",
-                                          "declarations": [], "peers": []}})
+    def passive_read(*args, full=False):
+        assert full  # A preflight interface check must not register an author presentation.
+        return {**binding, "interface_contracts": {"fingerprint": "revised", "status": "observed",
+                                                  "declarations": [], "peers": []}}
+    monkeypatch.setattr(local_delivery, "read_author_packet", passive_read)
     from types import SimpleNamespace
     client = SimpleNamespace(request=None)
     assert local_delivery.contract_advisory(client, "demo", "other") is None

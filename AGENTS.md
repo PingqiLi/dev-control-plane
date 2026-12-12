@@ -14,7 +14,7 @@ Before creating, changing, claiming or delivering a TaskBoard task, run `dcp gui
    dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree
    dcp task context --id <TASK_ID>
    ```
-3. Implement strictly inside `owned_paths`, run targeted tests locally, commit inside the worktree, and submit with the active claim token:
+3. Follow `dcp guide` for the active path policy. The author packet's `paths` is the plan. Keep changes within the declared scope and permitted exceptions unless the service explicitly enables adaptive delivery. Read any `path_advisory` and keep protected changes explicitly authorized. Run targeted tests locally, commit inside the worktree and submit with the active claim token:
    ```sh
    dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
    ```

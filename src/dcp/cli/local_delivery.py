@@ -14,6 +14,7 @@ from ..server import WorkerPool
 from .client import _project_id_from_anchor
 from .errors import BOUNDARY_ERRORS, emit_error
 from .hints import author_hints, task_command
+from .path_observation import refresh
 from .quickstart import child_env
 from .workspace_guard import (bind_task_claim, create_worktree, _git_text, read_local_claim_state,
                               read_local_dcp_file, resolve_primary_repo_root)
@@ -40,6 +41,8 @@ def claim_worktree(args, pid, resp, client, emit):
             if context.get("claim_token") != task["claim_token"] or not bind_task_claim(pid, context, cwd=path, explicit=True):
                 raise ValidationError("could not bind interface snapshot to this claim")
         author_hints(args, pid, context)
+        refresh(client, pid, args.task_id, task["claim_token"], resp.pop("path_observation", None),
+                cwd=path, initialize=True)
     except (*BOUNDARY_ERRORS, RuntimeError, subprocess.SubprocessError) as exc:
         release = task_command(args, pid, args.task_id, "requeue", "--claim-token", task["claim_token"])
         return emit_error("worktree_setup_failed", f"Claim lease is still active: {exc}", next_action=release,
@@ -120,7 +123,7 @@ def contract_advisory(client, project, task_id):
     if not binding.get("interface_snapshot") or (binding["project_id"], binding["task_id"]) != (project, task_id):
         return None
     try:
-        packet = read_author_packet(client.request, project, task_id)
+        packet = read_author_packet(client.request, project, task_id, full=True)
         drift = compare_interfaces(binding, packet)
         warnings = interface_warnings(packet)
     except BOUNDARY_ERRORS:
@@ -128,3 +131,26 @@ def contract_advisory(client, project, task_id):
     if warnings or (drift and drift["status"] != "unchanged"):
         return {"drift": drift, "conflicts": warnings, "action": "Recheck the shared interface and recovery tests."}
     return None
+
+
+def author_context(args, pid, client):
+    """Separate capability negotiation from the compact author prompt."""
+    envelope = {}
+
+    def request(method, url):
+        response = client.request(method, url)
+        envelope["offer"] = response.get("path_observation")
+        return response
+
+    task = read_author_packet(request, pid, args.task_id, full=args.full)
+    author_hints(args, pid, task)
+    explicit = bool(args.bind or args.worktree)
+    bound = bind_task_claim(pid, task, cwd=args.worktree, explicit=explicit)
+    if explicit and task.get("claim_token") and not bound:
+        raise ValidationError("could not bind the active claim to the requested worktree")
+    if bound and not args.full and not task.get("spec_changed"):
+        advisory = refresh(client, pid, args.task_id, task["claim_token"], envelope.get("offer"),
+                           cwd=args.worktree, present=True)
+        if advisory:
+            task["path_advisory"] = advisory
+    return {"context": task}

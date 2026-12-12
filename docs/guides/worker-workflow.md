@@ -12,9 +12,31 @@ dcp task next --limit 1
 dcp task claim --id <TASK_ID> --harness human --worktree
 ```
 
-Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, `owned_paths`, dependencies, any injected `compound_lessons` and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
+Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, planned `paths`, dependencies, any injected `compound_lessons` and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
 
 For parallel workers, each claims its own task in a separate worktree. On a path conflict, negotiate with the holder or pick other ready work. Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID> --claim-token <TOKEN>`. [Coordination](coordination.md)
+
+## Coordinate path changes
+
+Read the project policy in `dcp guide`. A task can start with an empty plan.
+Strict projects require declared changes, read-only projects reject code
+delivery, and legacy projects keep their listed exceptions. On adaptive
+projects, follow the live guide's automatic delivery setting. Until that
+setting is enabled, reporting a path alone does not authorize a change.
+
+When supported, the CLI checks the bound worktree at author context and
+heartbeat calls. It compares local changes against the locally available
+target and includes non-ignored untracked files. At land it considers only
+the submitted commit. A report includes normalized paths and claim metadata,
+never file contents. The CLI skips incomplete reports and leaves previous
+observations intact. No edit hook or per-file command is required.
+
+A heartbeat can return a conflict. Only an explicit author response or a
+pre-submission advisory can present additional experience-card checks.
+Read `path_advisory` for any new checks and warnings. If two tasks need the
+same exclusive path, coordinate with the holder. For protected files, follow
+the project's approval policy. A report can be stale, so the server checks
+the real Git changes independently at delivery. [Path evidence](path-coordination.md)
 
 ## Stage and land
 

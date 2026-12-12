@@ -65,9 +65,9 @@ from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
 from .pre_land_worker import candidate_checkout, drain_pre_land_slots
 from .preview import local_preview_client
-from . import doctor, local_delivery, onboarding, project_policy, quickstart
+from . import doctor, local_delivery, onboarding, path_observation, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
-from .hints import ack_command, author_hints, task_command
+from .hints import ack_command, task_command
 from .land_receipt import describe_operation, finish_land
 from .watch_options import add_watch_options, watch_argv
 from .client import (
@@ -1371,14 +1371,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
             return emit_error("wait_timeout", "Timed out waiting for the task", retryable=True, details=result)
         return _emit(result)
     if act == "context":
-        from ..core.tasks.author_packet import read_author_packet
-        task = read_author_packet(client.request, pid, args.task_id, full=args.full)
-        author_hints(args, pid, task)
-        explicit = bool(args.bind or args.worktree)
-        bound = bind_task_claim(pid, task, cwd=args.worktree, explicit=explicit)
-        if explicit and task.get("claim_token") and not bound:
-            raise ValidationError("could not bind the active claim to the requested worktree")
-        return _emit({"context": task})
+        return _emit(local_delivery.author_context(args, pid, client))
     if act == "next":
         return _emit(client.request("GET", f"/v1/projects/{_q(pid)}/tasks/next?{urlencode(selection_query(args))}"))
     if act == "list":
@@ -1484,7 +1477,10 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
             return local_delivery.claim_worktree(args, pid, resp, client, _emit)
         bound = bind_task_claim(pid, resp["task"], cwd=args.worktree, explicit=bool(args.worktree), claiming=True)
         resp["claim_bound"] = bool(bound)
-        if not bound:
+        if bound:
+            path_observation.refresh(client, pid, args.task_id, resp["task"]["claim_token"],
+                                     resp.pop("path_observation", None), cwd=args.worktree, initialize=True)
+        else:
             resp["next_action"] = task_command(args, pid, args.task_id, "context", "--bind")
         return _emit(resp)
     if act == "heartbeat":
@@ -1492,6 +1488,8 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
                               {"claim_token": args.claim_token, "lease_seconds": float(args.lease_seconds)})
         if resp.get("spec_changed"):
             resp["next_action"] = ack_command(args, pid, args.task_id, resp["spec_rev"], args.claim_token)
+        if hint := path_observation.refresh(client, pid, args.task_id, args.claim_token, resp.pop("path_observation", None)):
+            resp["path_advisory"] = hint
         return _emit(resp)
     if act == "ack":
         ct = str(getattr(args, "claim_token", None) or "").strip()
@@ -1792,6 +1790,8 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
             args.wait = 300
         advisory = local_delivery.contract_advisory(client, pid, args.task_id) if bound and not args.no_preflight else None
         land_commit = _resolve_land_commit(args, client)
+        if bound and not args.no_preflight:
+            path_observation.before_land(client, pid, args, land_commit)
     if cmd == "operations":
         return quickstart.operations(args, client, pid, _emit)
     if cmd == "recover" and args.action == "resolve":

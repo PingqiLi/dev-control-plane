@@ -107,6 +107,17 @@ def test_fsm_contract_states_and_routes_align_with_db_and_server(tmp_path: Path)
     assert "escalate" in TASK_FSM_BY_NAME
 
 
+def test_path_observation_is_only_an_advisory_action_for_active_authors():
+    spec = TASK_FSM_BY_NAME["observe_paths"]
+    assert spec.api_endpoint == "POST /v1/projects/{pid}/tasks/{tid}/path-observations"
+    assert spec.from_states == spec.to_states == ("claimed",)
+    assert not spec.mutates_state and not spec.may_notify_operator
+    assert spec.actors == ("agent_cli",) and spec.cli_subcommand == "context"
+    for state in TASK_STATES:
+        assert can_transition(spec.name, state) is (state == "claimed")
+        assert spec.name not in allowed_ui_actions_for_state(state)
+
+
 def test_block_kind_validation_and_stable_blocked_since_across_edits(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     t0 = 1_700_000_000.0
