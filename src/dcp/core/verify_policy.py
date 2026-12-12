@@ -123,6 +123,11 @@ def validate_verify(cfg, *, generic):
         require(check_finite_number(cfg["full_timeout_seconds"], "verify.full_timeout_seconds") > 0,
                 "verify.full_timeout_seconds must be positive")
     commands = tuple(parse_commands(cfg))
+    early = string_list(cfg.get("before_review", []), "verify.before_review")
+    require(len(set(early)) == len(early), "verify.before_review must use distinct command names")
+    if generic and strategy == "commands":
+        eligible = {cmd.name for cmd, _ in commands if cmd.stage == 0 and not cmd.effective_services()}
+        require(set(early) <= eligible, "verify.before_review requires declared stage-zero checks without services")
     if generic and strategy == "commands" and executor != "github_actions" and not commands:
         raise ValidationError("verify.commands: no_verify_commands_configured")
 

@@ -104,3 +104,23 @@ if __name__ == "__main__":
             time.sleep(0.5)
     finally:
         app.workspaces.drain_warm_pool()
+
+
+def report_contract_drift(client, project, task_id):
+    """Warn only for an explicitly bound interface. Core still evaluates the live land contract."""
+    from .contract_snapshot import compare_interfaces
+    from .candidate_checks import interface_warnings
+
+    binding = read_local_claim_state() or {}
+    if not binding.get("interface_snapshot") or (binding["project_id"], binding["task_id"]) != (project, task_id):
+        return
+    try:
+        packet = read_author_packet(client.request, project, task_id)
+        drift = compare_interfaces(binding, packet)
+        for warning in interface_warnings(packet):
+            print(f"Check {warning['interface']} with {warning['task_id']} ({warning['risk']}).", file=sys.stderr)
+    except BOUNDARY_ERRORS:
+        drift = {"status": "unknown"}
+    if drift and drift["status"] != "unchanged":
+        print(f"Interface baseline {drift['status']}. Recheck the shared contract and its recovery tests.",
+              file=sys.stderr)

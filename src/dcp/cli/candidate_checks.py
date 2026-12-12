@@ -32,6 +32,13 @@ def _card_refs(packet):
     return list(checks.values())
 
 
+def interface_warnings(packet):
+    """A freshly captured baseline can still describe incompatible declarations."""
+    return [{key: peer.get(key) for key in ("task_id", "interface", "version", "risk", "references")}
+            for peer in (packet.get("interface_contracts") or {}).get("peers", ())
+            if peer.get("risk") in ("multiple_providers", "version_mismatch")]
+
+
 def summarize_candidate(packet, paths, base, head, binding):
     checklist = packet["candidate_checklist"]
     plan = checklist.get("verification_plan", {})
@@ -49,6 +56,7 @@ def summarize_candidate(packet, paths, base, head, binding):
     needs_evidence = [{"id": c["id"], "expected": criteria[c["index"]], "missing": c["missing"]}
                       for c in hard if c["missing"] and c["index"] < len(criteria)]
     interfaces = compare_interfaces(binding, packet)
+    conflicts = interface_warnings(packet)
     cards = _card_refs(packet)
     identity = {k: packet[k] for k in ("project_id", "task_id", "spec_rev")}
     identity.update(base=base, head=head, plan=plan.get("fingerprint"),
@@ -66,6 +74,8 @@ def summarize_candidate(packet, paths, base, head, binding):
     summary += [f"待补证（{', '.join(c['missing'])}）{c['expected']}" for c in needs_evidence]
     if interfaces and interfaces["status"] != "unchanged":
         summary.append("接口基准已变更或未知，请先与对端确认并重跑共享契约测试。")
+    for peer in conflicts:
+        summary.append(f"并行接口需复核：{peer['interface']} / {peer['task_id']} ({peer['risk']})")
     if packet.get("spec_changed"):
         summary.append("任务契约已变更，请重新读取并核对。")
     summary += [f"核对经验卡 {c['id']}：{c.get('check', '')}" for c in cards]
@@ -75,6 +85,7 @@ def summarize_candidate(packet, paths, base, head, binding):
             "new_checks": sorted(selected - declared), "no_longer_selected": sorted(declared - selected),
             "unmapped_paths": gaps, "outside_declared_scope": expanded, "missing_mappings": needs_evidence,
             "scenarios": plan.get("scenarios", {}), "checks_from_cards": cards, "interface_drift": interfaces,
+            "interface_warnings": conflicts,
             "verify_command": verify, "land_checklist": {**checklist, "summary": summary}}
 
 

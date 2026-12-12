@@ -39,7 +39,7 @@ from ..plugins.protocol import ProjectPlugin
 _CI_ROWS = "coalesce(json_extract(summary_json, '$.mode'), '') != 'precheck'"
 
 
-def _precheck_commands(commands: tuple[CheckCommand, ...]) -> tuple[CheckCommand, ...]:
+def _precheck_commands(commands: tuple[CheckCommand, ...], *, fallback=True) -> tuple[CheckCommand, ...]:
     def heavy(cmd: CheckCommand) -> bool:
         invocation = " ".join((cmd.name, *cmd.argv)).lower()
         if cmd.effective_services() or re.search(r"(?<![a-z])(integration|e2e|full|benchmark)(?![a-z])", invocation):
@@ -56,9 +56,33 @@ def _precheck_commands(commands: tuple[CheckCommand, ...]) -> tuple[CheckCommand
 
     light = tuple(cmd for cmd in commands if not heavy(cmd))
     stage_zero = tuple(cmd for cmd in light if cmd.stage == 0)
-    if stage_zero or not commands:
+    if stage_zero or not commands or not fallback:
         return stage_zero
     return (min(light or commands, key=lambda cmd: (cmd.timeout_seconds, cmd.stage)),)
+
+
+@dataclass(frozen=True)
+class _ReviewPrefix:
+    """In-process only. Never deserialize a continuation from an operation or a client."""
+
+    plan_digest: str
+    base: str
+    commands: tuple[CheckCommand, ...]
+    result: VerificationResult
+
+    def completed(self, plan, base):
+        result = self.result
+        if (self.base != base or plan.plan_digest != self.plan_digest or result.status != "passed"
+                or result.project_id != plan.project_id or result.aggregate_key != plan.aggregate_key
+                or result.commit_sha != plan.commit_sha or result.executor != plan.executor
+                or len(result.steps) != len(self.commands)):
+            return {}
+        steps = {}
+        for cmd, step in zip(self.commands, result.steps):
+            if cmd not in plan.commands or not step.passed or step.name != cmd.name or step.argv != cmd.argv:
+                return {}
+            steps[step.name] = step
+        return steps
 
 
 @dataclass(frozen=True)
@@ -163,6 +187,21 @@ class VerificationService:
             )
         return self.resolve_run_spec(spec, raw_spec)
 
+    def start_review_checks(self, spec, plugin, *, aggregate_key, commit_sha, changed_files,
+                            mode, names, base, allow_reuse, cancel_event):
+        plan = self.build_run_spec(spec, plugin, aggregate_key=aggregate_key, commit_sha=commit_sha,
+                                   changed_files=changed_files, mode=mode)
+        if plan.executor not in ("local_sandbox", "docker_host"):
+            return None
+        commands = tuple(c for c in _precheck_commands(plan.commands, fallback=False) if c.name in names)
+        if not commands:
+            return None
+        if allow_reuse and self.find_passing(spec.project_id, commit_sha=commit_sha, plan_digest=plan.plan_digest):
+            return None  # The ordinary exact-plan lookup will verify this again after review.
+        partial = replace(plan, commands=commands, reasons=("mode:precheck", "stage:before_review"))
+        result = self.execute_spec(spec, partial, cancel_event=cancel_event, mode="precheck", allow_reuse=False)
+        return _ReviewPrefix(plan.plan_digest, base, commands, result)
+
     def run_for_project(
         self,
         spec: ProjectSpec,
@@ -176,6 +215,8 @@ class VerificationService:
         allow_reuse: bool = True,
         shared_venv_dir: Path | None = None,
         cancel_event: threading.Event | None = None,
+        review_prefix: _ReviewPrefix | None = None,
+        base: str | None = None,
         now: float | None = None,
     ) -> VerificationResult:
         run_spec = self.build_run_spec(
@@ -190,6 +231,7 @@ class VerificationService:
         return self.execute_spec(
             spec,
             run_spec,
+            **({"_review_prefix": review_prefix, "_base": base} if review_prefix else {}),
             allow_reuse=allow_reuse,
             shared_venv_dir=shared_venv_dir,
             cancel_event=cancel_event,
@@ -360,6 +402,8 @@ class VerificationService:
         shared_venv_dir: Path | None = None,
         cancel_event: threading.Event | None = None,
         mode: str | None = None,
+        _review_prefix: _ReviewPrefix | None = None,
+        _base: str | None = None,
         now: float | None = None,
     ) -> VerificationResult:
         resolved_spec = self.resolve_run_spec(spec, run_spec)
@@ -466,6 +510,13 @@ class VerificationService:
                 if cancel_event is None or cancel_event.wait(0.25):
                     return existing
 
+            if _review_prefix and mode != "precheck":
+                completed = _review_prefix.completed(resolved_spec, _base)
+                refs = [ref for step in completed.values()
+                        for ref in (step.stdout_cas_sha256, step.stderr_cas_sha256) if ref]
+                if completed and all(self.db.cas.exists(ref) for ref in refs):
+                    self._pin_attempt(spec.project_id, run_id, refs)
+                    cached_steps = {**cached_steps, **completed}
             result = self._dispatch_executor(
                 spec,
                 run_id,

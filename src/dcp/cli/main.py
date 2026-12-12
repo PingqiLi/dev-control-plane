@@ -1868,6 +1868,8 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
         bound = local_delivery.bind_land(args, pid)
         if bound and args.wait is None and sys.stdin.isatty() and sys.stdout.isatty() and not args.no_wait:
             args.wait = 300
+        if bound and not args.no_preflight:
+            local_delivery.report_contract_drift(client, pid, args.task_id)
         land_commit = _resolve_land_commit(args, client)
     if cmd == "operations":
         return quickstart.operations(args, client, pid, _emit)

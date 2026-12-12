@@ -42,6 +42,7 @@ from ..core import (
     UnavailableError,
     ValidationError,
 )
+from .services.candidate_precheck import before_review, finish_verification
 from .services.scheduled_verify import advance_cursor, unchanged_head
 from .maintenance import WorkerMaintenance
 from ..core.correlation import request_id
@@ -1235,6 +1236,7 @@ def _execute_operation(
         if payload.get("pre_land_gated") and not gated:
             return "failed", {"delivered": False}, "pre_land_policy_changed"
         report = {}
+        prefix = None
         if payload.get("task_id"):
             live_task = app.tasks.get(op.project_id, payload["task_id"])
             if live_task.context.get("pre_land_waiver"):
@@ -1255,6 +1257,10 @@ def _execute_operation(
                 and op.authority.get("mode") == "declarative_land"):
             if gated and (not pinned_base or "pre_land_claim_generation" not in payload):
                 return "failed", {"delivered": False}, "missing_pre_land_snapshot"
+            if not use_skip_ci:
+                prefix, stop = before_review(app, proj.spec, plugin, op, cancel_event, observations)
+                if stop:
+                    return stop
             try:
                 observations.update(
                     _pre_land_review(
@@ -1299,17 +1305,7 @@ def _execute_operation(
         v = None
         if not use_skip_ci:
             try:
-                with app.lifecycle.cancellation(cancel_event):
-                    v = app.verifier.run_for_project(
-                        proj.spec,
-                        plugin,
-                        aggregate_key=op.aggregate_key,
-                        commit_sha=head,
-                        changed_files=changed,
-                        mode="full" if payload.get("mode") == "full" else "targeted",
-                        allow_reuse=bool(payload.get("allow_reuse", True)),
-                        cancel_event=cancel_event,
-                    )
+                v = finish_verification(app, proj.spec, plugin, op, cancel_event, prefix)
             except VerificationSkipped as exc:
                 return "failed", {"delivered": False, "verification": {"status": "skipped", "reason": str(exc)}}, "ci_unsatisfied"
             if cancel_event.is_set():
