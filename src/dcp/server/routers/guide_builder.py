@@ -66,6 +66,7 @@ def _build_guide_commands(
 ) -> dict[str, str]:
     commands: dict[str, str] = {
         "guide": f"dcp guide --project {pid}",
+        "candidate_checks": f"dcp project explain --project {pid} --task <TASK_ID> --base <BASE_SHA> --commit HEAD",
         "init": f"dcp project init --project {pid}",
         "list": f"dcp task list --project {pid}",
         "next": f"dcp task next --project {pid} --limit 5",
@@ -213,7 +214,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[], the claim token from task.claim_token, and the author packet from context. If context.spec_changed, read the revised contract before acknowledging it.",
         "On `task update`, `--add-label`/`--remove-label`/`--track` edit labels incrementally; `--label` replaces ALL existing labels (including category prefix labels).",
         "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. Include production entrypoints "
-        "in owned_paths. " + _path_scope_rule(cfg),
+        "in owned_paths. " + _path_scope_rule(cfg) +
+        f" Trace callers and reproduce failures. Before landing, check interfaces and recovery with `{commands['candidate_checks']}`.",
         f"**Lifecycle FSM & Human Decisions**: When blocked by missing operator authorization, policy trade-off, or scope exception, **NEVER** bury it silently with `{commands['block']}`; call `task escalate` with structured options so it enters the human decision inbox immediately (automatically tagging the active session; pass `--harness` when multiple session env vars exist, or `--session`/`--session-label` if needed). Use `task block --kind external_wait` only for objective external waits (and `--kind parked` for long-term deferred items). Use `{commands['evidence_wait']}` after landing code that only awaits runtime evidence, and `{commands['rebuttal']}` to attach structured counter-evidence to an acceptance finding.",
         "**Hard vs Exploratory Criteria**: Use `--ac` for hard, blocking acceptance criteria that must be delivered and verified. Use optional `--exploratory-ac` for side-by-side discovery/observation items that require an evidence-backed conclusion (or a concrete negative/no-action/deferred rationale) without blocking the main task on honest negative findings.",
     ]

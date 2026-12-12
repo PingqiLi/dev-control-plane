@@ -97,7 +97,7 @@ from ...pipeline.review_policy import (
     pre_land_config,
 )
 from .base import HttpResponse
-from .policy_explain import explain_policy, task_land_checklist
+from .policy_explain import explain_policy, preview_task_checks, task_land_checklist
 
 
 def validate_goal_catalog_task_labels_for_spec(
@@ -850,11 +850,16 @@ class TasksRouterMixin:
             rule_eval = evaluate_task_acceptance_rule(proj.spec, task_rec)
             require_review = require_review or bool(rule_eval["requires_acceptance"])
         full = query.get("full", "").lower() in ("1", "true")
-        author_view = query.get("view") == "author" or full
+        preview = query.get("view") == "candidate"
+        author_view = query.get("view") == "author" or full or preview
         ctx = self.tasks.build_task_context(pid, tid, require_review_on_land=require_review, author_view=author_view, full=full)
         if author_view and "dependency_resume" in task_rec.context:
             ctx["dependency_resume"] = task_rec.context["dependency_resume"]
-        attach_author_compound_lessons(ctx, proj.spec, task_rec, author_view=author_view, db=self.db)
+        if preview:
+            self._authenticate(headers, "projects:read", pid)
+            preview_task_checks(proj.spec, self.plugins.get(proj.spec.adapter), task_rec, ctx, query)
+        else:
+            attach_author_compound_lessons(ctx, proj.spec, task_rec, author_view=author_view, db=self.db)
         pre_cfg = resolve_pre_land(proj.spec.config) if ctx["land_checklist"].get("available", True) else {}
         if has_review_routing_policy(pre_cfg):
             ctx["expected_review_profile"] = estimate_task_review_profile(pre_cfg, task_rec)

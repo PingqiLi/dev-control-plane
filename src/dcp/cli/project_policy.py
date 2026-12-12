@@ -25,7 +25,11 @@ def add_arguments(sub):
     output = explain.add_mutually_exclusive_group()
     output.add_argument("--text", action="store_true", help="print the human-readable land checklist")
     output.add_argument("--json", action="store_true", help="print the structured plan (default for redirected output)")
-    explain.add_argument("--files", nargs="+", required=True)
+    source = explain.add_mutually_exclusive_group(required=True)
+    source.add_argument("--files", nargs="+")
+    source.add_argument("--task", help="preview this task against a committed candidate")
+    explain.add_argument("--base", help="target revision for --task")
+    explain.add_argument("--commit", help="candidate revision for --task (default HEAD)")
     explain.add_argument("--label", nargs="+", action="extend", default=[])
 
 
@@ -87,8 +91,17 @@ def policy_diff(before, after, path=""):
 def inspect_policy(args, client, emit):
     if args.action == "explain":
         pid = _resolve_project_id(args, client)
-        query = urlencode({"files": json.dumps(args.files), "labels": json.dumps(args.label)})
-        plan = client.request("GET", f"/v1/projects/{_q(pid)}/guide?{query}")
+        from ..core.errors import ValidationError
+        if getattr(args, "task", None):
+            from .candidate_checks import preview_candidate
+            if args.label:
+                raise ValidationError("--task uses live labels and cannot use --label")
+            plan = preview_candidate(client, pid, args.task, args.base, args.commit)
+        else:
+            if getattr(args, "base", None) or getattr(args, "commit", None):
+                raise ValidationError("--base and --commit require --task")
+            query = urlencode({"files": json.dumps(args.files), "labels": json.dumps(args.label)})
+            plan = client.request("GET", f"/v1/projects/{_q(pid)}/guide?{query}")
         checklist = plan.get("land_checklist")
         summary = checklist.get("summary") if isinstance(checklist, dict) else None
         if isinstance(summary, list) and (args.text or (sys.stdout.isatty() and not args.json)):

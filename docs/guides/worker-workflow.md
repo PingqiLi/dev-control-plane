@@ -57,3 +57,24 @@ If an external dependency is not ready, park or block the task so its path lease
 ```sh
 dcp task block --id <TASK_ID> --claim-token <TOKEN> --reason "Waiting for upstream schema migration"
 ```
+
+## Check a candidate before review
+
+At claim time, map each hard acceptance criterion to an observable result.
+Reference declared paths and check names in backticks. Trace the real entry
+point, reproduce the failure, and cover recovery in every affected environment.
+After committing, compare the candidate to a freshly fetched target revision.
+
+```sh
+dcp project explain --task <TASK_ID> --base <BASE_SHA> --commit HEAD --json
+```
+
+This command uses the local committed trees, including both names of a
+rename. It requests a read-only selection from Core. It does not stage code,
+acknowledge edits, record a lesson exposure or run commands. Check the
+`unmapped_paths`, `missing_mappings`, `interface_drift` and `checks_from_cards`
+fields. A new caller can make an old failure newly reachable. Confirm the
+affected interface with its owner and rerun the shared test. If the target
+diverged, integrate it before previewing again. The output includes a separate
+precheck command for use once the candidate is available on the server.
+Selection and earlier passing checks cannot prove coverage of this candidate.

@@ -1,6 +1,9 @@
 """Explain the plan on the same host and plugin registry that execute it."""
 
 import subprocess
+from dataclasses import replace
+
+from .compound import attach_author_compound_lessons
 
 from ...core.land_checklist import land_checklist
 from ...core.errors import ValidationError
@@ -57,6 +60,18 @@ def explain_policy(spec, plugin, query):
         raise ValidationError("files must be a non-empty list")
     files = tuple(check_safe_relpath(f, f"files[{i}]") for i, f in enumerate(files))
     return _plan(spec, plugin, files, {"task_id": "(explain)", "labels": labels}, "changed_files")
+
+
+def preview_task_checks(spec, plugin, task, packet, query):
+    """Project only. A preview is not a recorded exposure or a delivery attempt."""
+    raw = loads_strict_json(query.get("files", "[]"))
+    if not isinstance(raw, list) or not raw or len(raw) > 1000:
+        raise ValidationError("preview requires 1 to 1000 changed files")
+    paths = tuple(check_safe_relpath(path, "candidate path") for path in raw)
+    checklist = _plan(spec, plugin, paths, task.to_dict(), "changed_files")["land_checklist"]
+    checklist["verification_plan"] = verification_plan(task.acceptance, task.exploratory_acceptance, paths, checklist)
+    packet["candidate_checklist"] = checklist
+    attach_author_compound_lessons(packet, spec, replace(task, owned_paths=paths), author_view=True)
 
 
 def task_land_checklist(spec, plugin, task):
