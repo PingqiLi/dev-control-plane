@@ -9,6 +9,7 @@ Authenticated clients send `Authorization: Bearer <token>` and JSON request bodi
 | POST /v1/projects/{p}/webhooks/github | HMAC-SHA256 (`X-Hub-Signature-256`) | Signed GitHub issue, PR and check webhook ingestion |
 | GET /v1/projects/{p}/guide | tasks:read | Current project workflow (with a files query, projects:read for policy explanation) |
 | GET /v1/projects/{p}/tasks/next | tasks:read | Ready candidates |
+| GET /v1/projects/{p}/tasks/{t}/context | tasks:read | Task context. The author view supports an optional compact path summary. |
 | POST /v1/projects/{p}/tasks/{t}/claim | tasks:write | Owner generation, token and claim receipt |
 | POST /v1/projects/{p}/verify | verify:run | Verification for a specific commit |
 | POST /v1/projects/{p}/land | deliver:submit | Delivery operation receipt |
@@ -19,6 +20,29 @@ Authenticated clients send `Authorization: Bearer <token>` and JSON request bodi
 Submit land with `commit_sha`, and for claimed work include `task_id` and `claim_token`. Source repository paths come from protected project configuration. HTTP 202 acknowledges asynchronous submission. Retain the operation ID and read its status until it settles. For `uncertain`, reconcile external state before posting `expected_version`, `outcome` and an `evidence` object. [Settlement procedure](../concepts/delivery-and-settlement.md)
 
 Read or settled mutation responses generally return 200, and creation may return 201. A malformed request, missing credential, insufficient permission or absent entity can produce 400, 401, 403 or 404 respectively. On a 409 conflict or 412 precondition failure, refresh the relevant claim, spec or operation version. A busy database can return 503 with `Retry-After: 2`. Preserve operation identity when checking an ambiguous write. [Route definitions](../../src/dcp/server/app.py) · [Scope definitions](../../src/dcp/core/auth.py)
+
+## Author context
+
+The CLI, automatic worktree claim and unattended dispatcher request
+`GET /v1/projects/{p}/tasks/{t}/context?view=author&paths=lean`. The only
+editable path list is `context.paths`. It can be empty. Project rules still
+control changes outside that plan. Verification, acceptance, interface and
+experience-card checks retain their own references to relevant files.
+
+A blocked path adds `context.path_conflict` with the requested path, the
+holder task ID, the reason and a suggested release request. If a parent or
+child path is held, `held_path` identifies the reservation to request.
+The command is a suggestion. Receiving a release notification still
+requires checking availability. Deliberately released paths remain in
+the plan without generating requests to reclaim them.
+
+Older clients can continue using `?view=author`. Older servers ignore the
+extra query parameter and the new client compacts their response in one
+read. In that case conflict hints are limited to the exclusive leases
+reported by that server. Use `dcp task context --id <TASK_ID> --full`
+or `?full=true` for the original fields and diagnostic details. A worktree
+claim returns binding metadata in `task` and the author packet in `context`.
+The raw HTTP claim receipt is unchanged.
 
 ## Project settings and system runtime
 

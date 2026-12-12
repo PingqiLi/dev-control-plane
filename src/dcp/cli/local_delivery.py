@@ -44,7 +44,12 @@ def claim_worktree(args, pid, resp, client, emit):
         release = task_command(args, pid, args.task_id, "requeue", "--claim-token", task["claim_token"])
         return emit_error("worktree_setup_failed", f"Claim lease is still active: {exc}", next_action=release,
                           details={**resp, "claim_active": True, "claim_token": task["claim_token"]})
-    return emit({**resp, **tree, "claim_bound": True, "context": context,
+    # The enriched context is the only author-facing copy of the task plan.
+    receipt = {k: task[k] for k in ("project_id", "task_id", "claim_token", "state", "owner_thread") if k in task}
+    claim = task.get("context") or {}
+    receipt["context"] = {k: claim[k] for k in ("claimed_at", "owner_gen", "last_owner_harness", "author_model",
+                                                "spec_rev", "claim_spec_rev") if k in claim}
+    return emit({**resp, "task": receipt, **tree, "claim_bound": True, "context": context,
                  "cd_command": shlex.join(["cd", str(path)])})
 
 

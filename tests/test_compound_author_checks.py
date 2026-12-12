@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import subprocess
+from urllib.parse import parse_qsl
 
 import pytest
 
@@ -75,7 +76,7 @@ def test_authors_share_one_projection_with_no_added_ac(project, tmp_path):
     write_card(tmp_path, structured=False)
     def request(method, url):
         path, _, query = url.partition("?")
-        return app.dispatch(method, path, query=dict([query.split("=")])).body
+        return app.dispatch(method, path, query=dict(parse_qsl(query))).body
     packet = read_author_packet(request, "demo", task.task_id)
     item, = packet["compound_lessons"]
     assert item["verification"] == "manual" and "trigger" not in item and "expected" not in item

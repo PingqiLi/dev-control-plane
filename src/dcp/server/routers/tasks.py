@@ -47,6 +47,7 @@ from ...core.tasks import (
     validate_max_auto_retries,
     validate_priority,
 )
+from ...core.tasks.author_packet import lean_author_packet
 from ...core.tasks.fsm import completion_review_scope
 from ...core.tasks.models import spec_thin_warning
 from ...pipeline import (
@@ -863,6 +864,8 @@ class TasksRouterMixin:
             ctx["expected_review_profile"] = estimate_task_review_profile(pre_cfg, task_rec)
         if rule_eval is not None:
             ctx["acceptance_rule"] = rule_eval
+        if not full and query.get("view") == "author" and query.get("paths") == "lean":
+            ctx = lean_author_packet(ctx, db=self.db)
         return HttpResponse(200, {"context": ctx})
 
     def _dependency_warnings(self, pid: str, dependencies: tuple[str, ...]) -> list[str]:
@@ -987,9 +990,7 @@ class TasksRouterMixin:
         except ConflictError as exc:
             # The claim transaction already advanced the watermark for an actual lease conflict.
             if str(exc).startswith("path lease conflict:"):
-                self._maybe_trigger_event_patrol(
-                    pid, reason="claim_conflict"
-                )
+                self._maybe_trigger_event_patrol(pid, reason="claim_conflict")
             raise
         return HttpResponse(200, {"task": rec.to_dict()})
 

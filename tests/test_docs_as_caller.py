@@ -178,7 +178,7 @@ def test_worker_reads_same_receipts(tmp_path, remote, monkeypatch, capsys):
     assert bind.bind and bind.task_id == tid
     update = caller.invoke(commands["update"], "PATCH", path, path="src/updated.py", **task)
     assert update["changed"]
-    ctx = caller.invoke(commands["context"], "GET", path + "/context?view=author", **task)["context"]
+    ctx = caller.invoke(commands["context"], "GET", path + "/context?view=author&paths=lean", **task)["context"]
     assert ctx["spec_changed"] and ctx["land_checklist"]
     ack = caller.invoke(commands["ack"], "POST", path + "/ack-spec", REV=ctx["spec_rev"], TOKEN=token, **task)
     assert ack["acked_spec_rev"] == ctx["spec_rev"]

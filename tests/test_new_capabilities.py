@@ -59,7 +59,7 @@ def test_task_board_dag_path_leases_unattended_dispatch_and_escalation(tmp_path:
     author_packets = {}
 
     def request(method, path):
-        assert path.endswith("/context?view=author")
+        assert path.endswith("/context?view=author&paths=lean")
         response = client.request(method, path)
         ctx = response["context"]
         author_packets[ctx["task_id"]] = ctx

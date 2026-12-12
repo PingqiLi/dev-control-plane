@@ -34,6 +34,9 @@ def ack_command(args, pid, tid, revision, token):
 
 def author_hints(args, pid, packet):
     tid = packet["task_id"]
+    if conflict := packet.get("path_conflict"):
+        from ..core.tasks.author_packet import release_args
+        conflict["next_action"] = command(args, *release_args(packet, conflict))
     if packet.get("spec_changed") and packet.get("claim_token"):
         packet["next_action"] = ack_command(args, pid, tid, packet["spec_rev"], packet["claim_token"])
     elif packet.get("escalation_kind") == "rework_arbitration" and packet.get("decision_id"):

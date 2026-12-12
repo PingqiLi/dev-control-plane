@@ -41,8 +41,8 @@ def _path_scope_rule(config):
     if policy.allow_new_test_files and policy.new_test_prefixes:
         exceptions.append("a new test under " + ", ".join(policy.new_test_prefixes))
     if not exceptions:
-        return "The project allows no new-file exceptions outside owned_paths."
-    return ("Only files verified as newly added against the diff base can qualify outside owned_paths: "
+        return "The project allows no new-file exceptions outside the declared paths."
+    return ("Only files verified as newly added against the diff base can qualify outside the declared paths: "
             + " or ".join(exceptions) + ". Protected paths, another task's exclusive lease, and exact "
             "shared reservations are excluded.")
 
@@ -213,8 +213,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "**NEVER** bypass `task add` / `task update` by calling raw external Issue CLIs (e.g. `gh issue create`/`edit`).",
         f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[], the claim token from task.claim_token, and the author packet from context. If context.spec_changed, read the revised contract before acknowledging it.",
         "On `task update`, `--add-label`/`--remove-label`/`--track` edit labels incrementally; `--label` replaces ALL existing labels (including category prefix labels).",
-        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. Include production entrypoints "
-        "in owned_paths. " + _path_scope_rule(cfg) +
+        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. Declare known production entrypoints "
+        "with `--paths`. The author view shows the plan in `paths`. " + _path_scope_rule(cfg) +
         f" Trace callers and reproduce failures. Before landing, check interfaces and recovery with `{commands['candidate_checks']}`.",
         f"**Lifecycle FSM & Human Decisions**: When blocked by missing operator authorization, policy trade-off, or scope exception, **NEVER** bury it silently with `{commands['block']}`; call `task escalate` with structured options so it enters the human decision inbox immediately (automatically tagging the active session; pass `--harness` when multiple session env vars exist, or `--session`/`--session-label` if needed). Use `task block --kind external_wait` only for objective external waits (and `--kind parked` for long-term deferred items). Use `{commands['evidence_wait']}` after landing code that only awaits runtime evidence, and `{commands['rebuttal']}` to attach structured counter-evidence to an acceptance finding.",
         "**Hard vs Exploratory Criteria**: Use `--ac` for hard, blocking acceptance criteria that must be delivered and verified. Use optional `--exploratory-ac` for side-by-side discovery/observation items that require an evidence-backed conclusion (or a concrete negative/no-action/deferred rationale) without blocking the main task on honest negative findings.",
@@ -383,7 +383,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
     if public_rubrics:
         md_lines.extend(["", "## Acceptance Review Rubrics (`review.post_land`)", "```json",
                          json.dumps(public_rubrics, ensure_ascii=False, indent=2), "```"])
-    md_lines.extend([f"Author context: `GET /v1/projects/{pid}/tasks/<TASK_ID>/context?view=author`"])
+    md_lines.append(f"Author context: `GET /v1/projects/{pid}/tasks/<TASK_ID>/context?view=author&paths=lean` (use `task context --full` for diagnostics).")
     markdown = "\n".join(md_lines)
     return {
         "project_id": spec.project_id,
