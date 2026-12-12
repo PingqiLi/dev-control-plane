@@ -30,6 +30,7 @@ dev = ["pytest>=8,<10"]
 
 [project.scripts]
 dcp = "dcp.cli:main"
+dcp-ui = "dcp.server.ui_release:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

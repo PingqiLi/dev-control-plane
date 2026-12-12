@@ -134,3 +134,32 @@ def serve(path: Path, release: str, render):
             server.serve_forever()
         finally:
             path.unlink(missing_ok=True)
+
+
+def release_id(value):
+    if not isinstance(value, str) or len(value) != 64 or not all(c in "0123456789abcdef" for c in value):
+        raise RPCError("invalid UI release digest")
+    return value
+
+
+def socket_path(root, release):
+    return root / (release_id(release)[:24] + ".sock")
+
+
+def read_active(root):
+    """Readers see one complete generation, never an in-progress switch."""
+    private_root(root)
+    try:
+        with (root / "active.json").open("rb") as stream:
+            raw = stream.read(4097)
+    except FileNotFoundError:
+        return {"current": None, "previous": None}
+    if len(raw) > 4096:
+        raise RPCError("invalid UI pointer")
+    state = json.loads(raw)
+    if not isinstance(state, dict) or set(state) != {"current", "previous"}:
+        raise RPCError("invalid UI pointer")
+    for value in state.values():
+        if value is not None:
+            release_id(value)
+    return state
