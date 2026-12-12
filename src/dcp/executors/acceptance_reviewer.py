@@ -38,6 +38,7 @@ from ..harnesses.headless import (
 )
 
 from ..core.reviewer_defaults import COMPLEMENTARY_FAMILIES, DEFAULT_BATCH_REVIEWERS, DEFAULT_REVIEWER_PROFILES
+from .review_delta import _delta_baseline_issue
 from .review_plan import DeadlineCancelEvent, FirstPassPlan, attempt_profile, merge_first_pass_findings
 from .reviewer_profiles import (
     ReviewerProfile, canonical_family, infer_task_author_family, infer_task_author_model, normalize_model_family,
@@ -195,7 +196,7 @@ _VALID_FINDING_SCOPES: tuple[str, ...] = ("core_ac", "previous_finding", "direct
 _LOCKED_RULE = "a reproducible frozen finding with its exact finding_id"
 _DELTA_ANCHOR_RE = re.compile(r"[^\s:`]+:[1-9]\d*\b")
 _REGRESSION_RULE = ("a direct_regression (P0/P1) introduced or made newly reachable by the delta. "
-                    "In regression_cause identify the delta anchor as path:line and explain which changed hunk "
+                    "In regression_cause identify the changed line as path:line (old:path:line for a deletion). Quote the exact failing line in evidence_quote at location. Explain which hunk "
                     "caused the failure or made it newly reachable")
 _BLOCKER_RULE = "a blocker with a quoted location and detail demonstrating failure of an original core_ac or a data_integrity violation"
 _CHECK_STATUSES = ("closed", "insufficient_evidence", "reproducible")
@@ -1529,28 +1530,6 @@ def _bounded_git_diff(workdir: Path, args: list[str], limit: int, *, required: b
     if limit < len(notice):
         return patch[:limit - 1] + "…"
     return patch[:limit - len(notice)].rstrip() + notice
-
-
-def _delta_baseline_issue(workdir: Path, prior: str, head: str, base: str) -> str:
-    if not prior or not head:
-        return "missing prior review SHA or reviewed head"
-    if any(re.fullmatch(r"[0-9a-fA-F]{4,64}", oid) is None for oid in (prior, head, base) if oid):
-        return "invalid prior review SHA or reviewed head"
-    try:
-        for ancestor, descendant in ((prior, head), (base, prior)):
-            if not ancestor:
-                continue
-            proc = subprocess.run(
-                ["git", "-C", str(workdir), "merge-base", "--is-ancestor", ancestor, descendant],
-                capture_output=True, timeout=5, check=False,
-            )
-            if proc.returncode == 1:
-                return "incomparable base: prior review and candidate are not on the same ancestry"
-            if proc.returncode:
-                return "unreachable prior review SHA or candidate base"
-    except (OSError, subprocess.TimeoutExpired):
-        return "could not verify ancestry of the prior review SHA"
-    return ""
 
 
 def _prepare_review_diff(pkt: dict[str, Any], workdir: Path, budget: int) -> None:

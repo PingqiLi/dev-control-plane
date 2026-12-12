@@ -19,6 +19,7 @@ from dcp.core.review_policy import (
 from dcp.core.schema import check_git_sha, check_sha256, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, has_active_delivery_fence
 from dcp.executors import acceptance_batch_policy
+from dcp.executors.review_delta import review_delta_evidence
 from dcp.executors.acceptance_reviewer import (
     blocking_finding_reason,
     classify_reviewer_error,
@@ -102,7 +103,7 @@ def _pre_land_fingerprint(
         **({"remote_review_authors": _candidate_authors(task, op)} if review_cfg.get("executor") == "remote_pull" else {}),
         "review_profile": profile,
         **({"review_profile_spec": profile_spec} if profile_spec is not None else {}),
-        "policy_version": [3, review_cfg, review_post_land_cfg(spec.config)],
+        "policy_version": [4, review_cfg, review_post_land_cfg(spec.config)],
         **({"delivery_contract": [spec.adapter, spec.default_branch, spec.config.get("merge"),
                                   spec.config.get("verify"), review_signoff_cfg(spec.config)]}
            if review_cfg.get("mode") == "gated" else {}),
@@ -517,8 +518,48 @@ def evaluate_pre_land_reject_settlement(
     }
 
 
+def verify_regression_claims(result, meta, spec, head, *, base=""):
+    """Normalize once, outside the writer, before either stage can count a rejection."""
+    result.pop("delta_evidence", None)  # Discard any untrusted evidence summary.
+    if result.get("verdict") not in ("pass", "reject") or not is_scope_locked(meta):
+        return
+    findings = result.get("findings") or []
+    claims = [f for f in [*findings, *(result.get("scope_lock_downgraded_findings") or [])]
+              if isinstance(f, dict) and str(f.get("scope", "")).strip().lower() == "direct_regression"
+              and str(f.get("severity", "")).strip().lower() in ("major", "blocker")]
+    if not claims:
+        return
+    prior = meta["prior_review_sha"] if not meta.get("rereview_full_fallback_reason") else ""
+    checks = review_delta_evidence(pre_land_repo_path(spec), prior, head, base, claims)
+    validation = [{**check, "finding_id": finding_fingerprint(item)} for item, check in zip(claims, checks)]
+    result["delta_evidence"] = validation[:16]
+    # Never promote a downgraded item. A claim lacking a trustworthy cause is
+    # unresolved, even if a remote merger supplied pass or a hand-picked ID list.
+    unverified = {id(f) for f, check in zip(claims, checks) if check["status"] != "verified"}
+    threshold = acceptance_batch_policy(spec.config)["min_reject_confidence"]
+    eligible = []
+    for finding in findings:
+        if not isinstance(finding, dict) or id(finding) in unverified:
+            continue
+        if blocking_finding_reason(finding, meta, threshold, result.get("locked_finding_statuses")):
+            eligible.append({**finding, "finding_id": finding.get("finding_id") or finding_fingerprint(finding)})
+    if eligible and result["verdict"] == "reject":
+        result.update(findings=eligible, blocking_finding_ids=sorted({f["finding_id"] for f in eligible}),
+                      major_count=sum(f["severity"] == "major" for f in eligible),
+                      blocker_count=sum(f["severity"] == "blocker" for f in eligible))
+        return
+    result.update(verdict="needs_human", infra_retryable=False, infra_errors=[], blocking_finding_ids=[])
+    result.pop("infra_reason", None)
+    result["summaries"] = ["新增回归的改动或触发证据需要独立复核，未计入作者拒绝次数。",
+                           *(result.get("summaries") or [])]
+
+
 def candidate_review_report(app, spec, snapshot, review, *, fingerprint, mode, executor,
-                             elapsed_s, high_risk, worker_id=None, reviewer_principal=None):
+                             elapsed_s, high_risk, packet=None, worker_id=None, reviewer_principal=None):
+    if isinstance(packet, dict):
+        review = dict(review)
+        verify_regression_claims(review, extract_task_rereview_meta(packet), spec, snapshot["commit_sha"],
+                                 base=snapshot["authoritative_base_sha"])
     metadata = {"task_id": snapshot["task_id"], "commit_sha": snapshot["commit_sha"],
                 "authoritative_base_sha": snapshot["authoritative_base_sha"], "executor": executor}
     metadata.update(review_profile=snapshot.get("review_profile", "code_strict"),
@@ -535,6 +576,7 @@ def candidate_review_report(app, spec, snapshot, review, *, fingerprint, mode, e
     report = {
         **metadata, "mode": mode, "verdict": review["verdict"], "would_block": review["verdict"] != "pass",
         "findings_count": len(findings), "questions_count": len(questions),
+        **({"delta_evidence": review["delta_evidence"]} if "delta_evidence" in review else {}),
         "elapsed_s": round(elapsed_s, 3), "recorded_at": time.time(),
         "cached": False, "fingerprint": fingerprint, "cas_sha256": evidence.sha256,
         "findings": [{k: str(f.get(k) or "")[:160] for k in ("finding_id", "location", "severity")}

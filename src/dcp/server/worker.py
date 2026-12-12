@@ -478,7 +478,7 @@ def _observe_local_shadow(app, spec, op, cfg, packet: dict[str, Any] | Exception
     finished = time.monotonic()
     runs = review.get("reviewer_runs") or []
     report = candidate_review_report(app,
-        spec, {**payload, **routing}, review, fingerprint=fingerprint, mode="shadow", executor="local",
+        spec, {**payload, **routing}, review, packet=packet, fingerprint=fingerprint, mode="shadow", executor="local",
         elapsed_s=finished - queued, high_risk=False,
     )
     report.update(queue_wait_seconds=round((started or finished) - queued, 3),
@@ -734,7 +734,7 @@ def _pre_land_review(
     proven_prior = None
     checked_fingerprint = None
     packet_fingerprint = None
-    packet_spec = None
+    packet = packet_spec = None
     packet_sha = None
     packet_prior_sha = None
     attempt_id = None
@@ -977,7 +977,7 @@ def _pre_land_review(
             except Exception as exc:
                 review = {"verdict": "error", "error": f"{type(exc).__name__}: {exc}", "findings": []}
         report = candidate_review_report(app,
-            spec, {**payload, **routing}, review, fingerprint=fingerprint, mode=mode, executor=executor,
+            spec, {**payload, **routing}, review, packet=packet, fingerprint=fingerprint, mode=mode, executor=executor,
             elapsed_s=time.monotonic() - started, high_risk=high_risk,
         )
         if executor == "local":

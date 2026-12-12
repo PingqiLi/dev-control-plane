@@ -17,7 +17,9 @@ from dcp.pipeline.review_policy import (
     pre_land_repo_path,
     resolve_landed_review_profile,
 )
-from dcp.server.services.acceptance_service import _acceptance_cooldown_runs, record_reviewer_cooldowns_from_runs
+from dcp.server.services.acceptance_service import (
+    _acceptance_cooldown_runs, record_reviewer_cooldowns_from_runs, verify_regression_claims,
+)
 from dcp.server.services.acceptance_snapshots import (
     _REQUIRED_REVIEW_SNAPSHOT_KEYS,
     frozen_targets,
@@ -238,6 +240,7 @@ class VerdictBatch:
             c_snap_fp = review_snapshot_fingerprint(c_snap) if c_snap_has_all and c_snap is not None else None
             input_fp = c_snap_fp if c_snap_fp is not None else review_fp
 
+            res["verdict"] = str(res.get("verdict") or "needs_human").lower()
             previous_review = task.context.get("last_acceptance_review") or {}
             resume_split = not stale_reason and previous_review.get("auto_split_input") == input_fp
             if not resume_split and not isinstance(self.body.get("reviewer_runs"), list) and task.state == "awaiting_acceptance":
@@ -245,6 +248,8 @@ class VerdictBatch:
                     tid, res, meta,
                     self.policy["min_reject_confidence"], self.merged.setdefault("out_of_scope_proposals", []),
                 )
+            if not stale_reason and not resume_split and task.state == "awaiting_acceptance":
+                verify_regression_claims(res, meta, self.proj.spec, head_sha)
             verdict = "reject" if resume_split else str(res.get("verdict") or "needs_human").lower()
 
             matched_receipt: dict[str, Any] | None = None

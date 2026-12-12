@@ -201,7 +201,8 @@ def check_merged_scope(tid: str, res: dict, meta: dict, threshold: float, propos
 
 def check_rework_snapshot(app, before: TaskRecord, current: TaskRecord) -> None:
     # Settling a sibling may refresh goal alignment without changing this review.
-    keys = ("review_reject_count", "locked_rework_findings", "locked_rework_version")
+    keys = ("review_reject_count", "locked_rework_findings", "locked_rework_version", "spec_rev",
+            "review_feedback", "last_acceptance_review", "prior_review_sha")
     if (current.state != before.state
             or review_inputs(before, {})[0] != review_inputs(current, {})[0]
             or any(before.context.get(k) != current.context.get(k) for k in keys)):

@@ -311,14 +311,26 @@ def _finding(detail, *, severity="major", **fields):
             "evidence_quote": "return old", "confidence": 0.95, **fields}
 
 
+def _reviewed_commits(app, tmp_path):
+    from test_land_fencing import _init_bare_and_work, _push_branch_commit, _make_project
+    bare, work, base = _init_bare_and_work(tmp_path)
+    spec = app.projects.get("demo").spec
+    spec.config["verify"] = _make_project(bare).config["verify"]
+    app.projects.update_config(spec)
+    prior = _push_branch_commit(work, base, "prior", {"src/a.py": "# handler\n" * 6 + "retry()\n"}, "before")
+    head = _push_branch_commit(work, prior, "fix", {"src/a.py": "# handler\n" * 6 + "return old\n"}, "after")
+    return prior, head
+
+
 def test_ordinary_reject_keeps_frozen_ids_and_admits_only_proven_new_defects(tmp_path):
     app = _make_app(tmp_path, acc_cfg={"auto_lock_on_first_reject": True, "max_auto_rejects": 4})
     tid = app.tasks.add_task("demo", TaskSpec(title="Update cache", labels=("domain:core",))).task_id
     first, second, third = [_finding(name) for name in ("stale cache", "bad restore", "missing commit")]
-    _prep_awaiting(app, tid, "1" * 40)
+    prior, head = _reviewed_commits(app, tmp_path)
+    _prep_awaiting(app, tid, prior)
     _settle(app, tid, verdict="reject", findings=[first, second, third])
-    _prep_awaiting(app, tid, "2" * 40)
-    regression = _finding("Lost retry", scope="direct_regression", regression_cause="The new return bypasses retry()")
+    _prep_awaiting(app, tid, head)
+    regression = _finding("Lost retry", scope="direct_regression", regression_cause="src/a.py:7 The new return bypasses retry()")
     data = _finding("Lost row", severity="blocker", scope="data_integrity")
     status, _ = _settle(
         app, tid, verdict="reject", findings=[
@@ -345,12 +357,13 @@ def test_convergence_requires_proper_subset_even_when_counts_shrink(tmp_path, ne
     tid = app.tasks.add_task("demo", TaskSpec(title="Repair storage", labels=("domain:core",))).task_id
     keep = _finding("Still fails", severity="blocker")
     others = [_finding("A"), _finding("B", severity="blocker" if new_regression else "major")]
-    _prep_awaiting(app, tid, "1" * 40)
+    prior, head = _reviewed_commits(app, tmp_path)
+    _prep_awaiting(app, tid, prior)
     _settle(app, tid, verdict="reject", findings=[keep, *others])
-    _prep_awaiting(app, tid, "2" * 40)
+    _prep_awaiting(app, tid, head)
     findings = [keep]
     if new_regression:
-        findings.append(_finding("Lost write", scope="direct_regression", regression_cause="New hunk skips flush()"))
+        findings.append(_finding("Lost write", scope="direct_regression", regression_cause="src/a.py:7 New hunk skips flush()"))
     st, body = _settle(app, tid, verdict="reject", findings=findings, statuses=[
         {"finding_id": finding_fingerprint(f), "status": "closed", "evidence": "Verified at head"} for f in others])
     assert st == 200

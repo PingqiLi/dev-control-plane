@@ -456,7 +456,7 @@ class AcceptanceRouterMixin:
             # lease expiry, another report, or a concurrent upgrade to gated mode.
             packet = None
             scoped_reject = review["verdict"] == "reject" and job.get("review_profile_spec") is not None
-            if review["verdict"] == "pass" or scoped_reject or (self.auth is not None and "authors" not in job):
+            if review["verdict"] in ("pass", "reject") or (self.auth is not None and "authors" not in job):
                 packet = self.db.cas.get_json(job["task_packet_cas_sha256"])
             if self.auth is not None:
                 authors = list(job.get("authors", []))
@@ -481,7 +481,7 @@ class AcceptanceRouterMixin:
                     review, packet, spec.config, cooldown_profiles=job.get("cooldown_profiles", ()),
                 )
             report = self._candidate_review_report(
-                spec, job, review, fingerprint=fp, mode=job["mode"], executor="remote_pull",
+                spec, job, review, packet=packet, fingerprint=fp, mode=job["mode"], executor="remote_pull",
                 high_risk=job["high_risk"], worker_id=body["worker_id"], reviewer_principal=principal.name, elapsed_s=elapsed,
             )
             self._check_pre_land_infra_risk(spec, report)

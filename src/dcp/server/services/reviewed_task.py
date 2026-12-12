@@ -113,6 +113,7 @@ class ReviewedTask:
             "failover_events": list(self.res.get("failover_events") or [])[:10],
             "infra_retryable": False,
             "summaries": self.summaries[:6],
+            **({"delta_evidence": self.res["delta_evidence"]} if "delta_evidence" in self.res else {}),
             "findings": self.findings[:20],
             "locked_finding_statuses": self.res.get("locked_finding_statuses") or [],
             "blocker_count": review_blocker_cnt,
@@ -326,6 +327,7 @@ class ReviewedTask:
                                 "node_ids": list(ready_ids),
                                 "node_codes": list(ready_codes),
                                 "summaries": self.summaries[:6],
+            **({"delta_evidence": self.res["delta_evidence"]} if "delta_evidence" in self.res else {}),
                                 "reviewers": batch.merged.get("reviewers") or [],
                             },
                             escalation_meta={
@@ -702,32 +704,36 @@ class ReviewedTask:
                 "state": "awaiting_acceptance",
             }
         else:
-            app.tasks.update_task_context(
-                pid,
-                tid,
-                {
-                    "last_acceptance_review": self.review_record,
-                    "review_feedback": self.review_record,
-                    "acceptance_infra_backoff": None,
-                },
-                now=batch.ts,
-            )
-            reason_txt = " | ".join(self.summaries[:3])[:450] or "独立验收需要人工决策"
-            app.tasks.escalate_task(
-                pid,
-                tid,
-                reason=reason_txt,
-                questions=self.questions or None,
-                escalation_meta={
-                    "source_kind": "acceptance",
-                    "actor": "acceptance",
-                    "run_id": batch.req_run_id or None,
-                    "reviewers": list((self.res.get("reviewer_verdicts") or {}).keys())
-                    or list(batch.merged.get("reviewers") or []),
-                },
-                actor="acceptance",
-                now=batch.ts,
-            )
+            with app.db.write() as conn:
+                board = transaction_tasks(app, conn)
+                check_rework_snapshot(app, self.task, board.get(pid, tid))
+                board.update_task_context(
+                    pid,
+                    tid,
+                    {
+                        "last_acceptance_review": self.review_record,
+                        # Preserve the last trusted rejection as the next delta baseline.
+                        **({} if self.res.get("delta_evidence") else {"review_feedback": self.review_record}),
+                        "acceptance_infra_backoff": None,
+                    },
+                    now=batch.ts,
+                )
+                reason_txt = " | ".join(self.summaries[:3])[:450] or "独立验收需要人工决策"
+                board.escalate_task(
+                    pid,
+                    tid,
+                    reason=reason_txt,
+                    questions=self.questions or None,
+                    escalation_meta={
+                        "source_kind": "acceptance",
+                        "actor": "acceptance",
+                        "run_id": batch.req_run_id or None,
+                        "reviewers": list((self.res.get("reviewer_verdicts") or {}).keys())
+                        or list(batch.merged.get("reviewers") or []),
+                    },
+                    actor="acceptance",
+                    now=batch.ts,
+                )
             enqueue_task_operator_notification(app,
                 pid,
                 app.tasks.get(pid, tid),
