@@ -11,7 +11,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -21,6 +21,8 @@ from dcp.core.errors import ValidationError
 from dcp.core.projects import ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config
 from dcp.core.schema import require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
+
+from .checks import author_check, check_ref, safe_guard_path
 
 COMPOUND_CARD_STATUSES: tuple[str, ...] = ("active", "mechanized", "superseded", "draft")
 _DAY = 86400
@@ -63,6 +65,8 @@ class CompoundCard:
     card_version: str | None = None
     title: str | None = None
     plain_summary: str | None = None
+    trigger: str | None = None
+    expected: str | None = None
 
     def missing_human_fields(self) -> list[str]:
         missing: list[str] = []
@@ -170,6 +174,11 @@ def parse_compound_card_markdown(
                 require(len(fields[key]) <= cap, f"{key} exceeds {cap} characters")
             elif require_human_summary:
                 require(False, f"{key} must be non-empty text")
+        for key in ("trigger", "expected"):
+            if fields.get(key) is not None:
+                value = fields[key]
+                require(isinstance(value, str) and value.strip() and len(value) <= 240,
+                        f"{key} must be non-empty text of at most 240 characters")
         paths = fields.get("applies_to_paths")
         require(isinstance(paths, list) and paths and all(is_narrow_compound_path(p) for p in paths),
                 "applies_to_paths must contain only narrow paths")
@@ -192,7 +201,7 @@ def parse_compound_card_markdown(
             card_version=hashlib.sha256(text.encode("utf-8")).hexdigest(),
             summary="\n".join(lines[end + 1:]).strip()[:300],
             title=fields.get("title"),
-            plain_summary=fields.get("plain_summary"),
+            plain_summary=fields.get("plain_summary"), trigger=fields.get("trigger"), expected=fields.get("expected"),
         ), []
     except (ValidationError, ValueError, OverflowError) as exc:
         return None, [str(exc)]
@@ -235,8 +244,10 @@ def _bare_layout(repo: Path) -> bool:
 @lru_cache(maxsize=16)
 def _head_files(repo: Path, head_oid: str) -> frozenset[str]:
     # Read the resolved object, so a concurrent ref update cannot poison the cache.
-    names = _git(repo, "ls-tree", "-r", "--name-only", "-z", head_oid)
-    return frozenset(filter(None, names.split("\0")))
+    entries = _git(repo, "ls-tree", "-r", "-z", head_oid)
+    # Ignore symlinks and gitlinks even if named like tests or live source files.
+    return frozenset(entry.partition("\t")[2] for entry in entries.split("\0")
+                     if entry.startswith(("100644 blob ", "100755 blob ")))
 
 
 def _repository_files(repo: Path) -> tuple[str | None, frozenset[str]]:
@@ -248,7 +259,8 @@ def _repository_files(repo: Path) -> tuple[str | None, frozenset[str]]:
         if ".git" in subdirs:
             subdirs.remove(".git")
         prefix = Path(base).relative_to(repo)
-        files.update((prefix / name).as_posix() for name in names if name != ".git")
+        files.update((prefix / name).as_posix() for name in names
+                     if name != ".git" and not (repo / prefix / name).is_symlink() and (repo / prefix / name).is_file())
     return None, frozenset(files)
 
 
@@ -333,7 +345,7 @@ def scan_compound_card_drift(
         for card in active:
             missing = [p for p in card.applies_to_paths if _normalized_scope(p).rstrip("/") not in resolved]
             guard = card.guard_test
-            missing_guard = guard if guard and PurePosixPath(guard).as_posix() not in files else None
+            missing_guard = guard if guard and (not safe_guard_path(guard) or PurePosixPath(guard).as_posix() not in files) else None
             missing_anchors = [a for a in card.code_anchors if not code_anchor_exists(a)]
             if missing or missing_guard or missing_anchors:
                 missing_files = [a for a in missing_anchors if a.partition(":")[0].removeprefix("./") not in files]
@@ -471,7 +483,7 @@ def match_compound_cards_for_task(
     cards: Sequence[CompoundCard], owned_paths: Sequence[str], *, config: dict[str, Any] | None = None,
     task_id: str = "", root_task_id: str | None = None, task_state: str = "claimed",
     matched_rubrics: Sequence[Any] = (), open_findings: Sequence[Any] = (), now: float | None = None,
-    excluded_card_ids: Collection[str] = (),
+    excluded_card_ids: Collection[str] = (), guards_verified: bool = False,
 ) -> dict[str, Any]:
     cfg = resolve_compound_config(config)
     lessons: list[dict[str, Any]] = []
@@ -518,10 +530,15 @@ def match_compound_cards_for_task(
     remaining = list(ranked)
     selected = set()
     covered = set()
+    emitted_checks = set()
     while remaining and len(lessons) < cfg["max_injected_cards"]:
-        index = next((i for i, (_, _, paths) in enumerate(remaining) if paths - covered), 0)
+        # Prefer a distinct failure mode among candidates covering a fresh path.
+        index = min(range(len(remaining)), key=lambda i: (
+            not (remaining[i][2] - covered), check_ref(remaining[i][1]) in emitted_checks,
+        ))
         _, card, paths = remaining.pop(index)
-        if card.card_id in selected:
+        ref = check_ref(card)
+        if card.card_id in selected or (ref in emitted_checks and card.trigger and card.expected):
             continue
         lesson = {"id": card.card_id, "path": card.rel_path, "mechanism": card.mechanism,
                   "check": card.check, "verified_at": card.verified_at, "evidence_tasks": list(card.evidence_tasks[:3])}
@@ -531,14 +548,31 @@ def match_compound_cards_for_task(
             if not _fit_first_lesson(lesson, budget):
                 reason = "byte_budget"
                 break
-        elif card.guard_test:
+        elif card.guard_test and safe_guard_path(card.guard_test):
             guarded = {**lesson, "guard_test": card.guard_test}
             if _json_size([*lessons, guarded]) <= budget:
                 lesson = guarded
+        matched = sorted(paths)[:8]
+        version = card.card_version or sha256_json(card.to_dict())
+        # When multiple legacy cards describe one mechanism, keep their original
+        # text but expose a single actionable reference to downstream consumers.
+        if ref not in emitted_checks:
+            check = author_check(card, version, matched, guard_verified=guards_verified and "guard_test" in lesson)
+            if _json_size([*lessons, {**lesson, **check}]) <= budget:
+                lesson.update(check)
+            else:
+                # No partial scenario or assurance when the byte budget is tight.
+                minimal = {"check_ref": ref, "verification": "manual"}
+                if _json_size([*lessons, {**lesson, **minimal}]) <= budget:
+                    lesson.update(minimal)
+            emitted_checks.add(ref)
         heading = next((line[2:].strip() for line in card.summary.splitlines() if line.startswith("# ")), "")
-        mounts.append({"id": card.card_id, "title": card.title or heading or card.card_id, "matched_paths": sorted(paths)[:8],
-                       "path": card.rel_path, "check": lesson["check"]})
-        versions[card.card_id] = card.card_version or sha256_json(card.to_dict())
+        mount = {"id": card.card_id, "title": card.title or heading or card.card_id, "matched_paths": matched,
+                 "path": card.rel_path, "check": lesson["check"]}
+        if "check_ref" in lesson and (card.trigger or "card_version" not in lesson):
+            mount.update(check_ref=ref, card_version=version, verification=lesson["verification"])
+        mounts.append(mount)
+        versions[card.card_id] = version
         lessons.append(lesson)
         selected.add(card.card_id)
         covered.update(paths)
@@ -547,7 +581,7 @@ def match_compound_cards_for_task(
     for _, card, _ in ranked:
         if len(pointers) >= cfg["max_overflow_pointers"]:
             break
-        if card.card_id in selected:
+        if card.card_id in selected or (card.trigger and card.expected and check_ref(card) in emitted_checks):
             continue
         mechanism = card.mechanism
         pointer = {"id": card.card_id, "path": card.rel_path,
@@ -582,10 +616,14 @@ def project_task_compound_context(
     loaded = load_compound_cards(spec, repo_dir=repo_dir, now=now)
     drift = scan_compound_card_drift(spec, loaded["cards"], repo_dir=repo_dir)
     broken_ids = {item["card_id"] for item in drift["broken_anchor_cards"]}
+    # Keep legacy guidance readable on I/O errors, without unverified test links.
+    cards = loaded["cards"]
+    if drift["error"]:
+        cards = [replace(card, guard_test=None) for card in cards]
     return match_compound_cards_for_task(
-        loaded["cards"], task.owned_paths, config=spec.config, task_id=task.task_id, root_task_id=_parent_id(task),
+        cards, task.owned_paths, config=spec.config, task_id=task.task_id, root_task_id=_parent_id(task),
         task_state=task.state, matched_rubrics=matched_rubrics, open_findings=open_findings, now=now,
-        excluded_card_ids=broken_ids,
+        excluded_card_ids=broken_ids, guards_verified=not drift["error"],
     )
 
 

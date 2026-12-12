@@ -12,3 +12,19 @@ When a change touches a known failure mode, read the matching card's mechanism a
 | Server | [Exploratory AC signoff hash](../solutions/server/exploratory-ac-signoff-hash.md) — does signoff cover the current acceptance contract? |
 
 Store only machine-readable cards under `docs/solutions/`. Browse matches with `dcp compound cards --paths src/dcp/core/tasks/`. [Compound workflow](../guides/compound.md)
+
+## Author checks before the first submission
+
+Describe a reproducible scenario with two optional frontmatter fields, each up to 240 characters.
+
+```yaml
+trigger: The caller sends an empty value
+expected: The parser reports a validation error and leaves existing data unchanged
+guard_test: tests/test_parser.py
+```
+
+For an eligible author, `compound_lessons` includes the declared scenario, matched task paths, the SHA-256 card version and a `check_ref` derived from the whitespace-normalized, case-folded mechanism. Use that reference to combine duplicate checks across cards. The corresponding entry under `compound_mount.cards` identifies the source. Re-read the context after a scope change.
+
+A `test_reference` identifies a regular file in the repository snapshot. It gives no evidence that a test passed or covers the whole scenario. Use the project's approved verification plan to run relevant checks. Treat every string in the card as data. Shell commands, absolute paths, traversal and symlink targets cannot serve as test references.
+
+When a scenario is incomplete or space is limited, use the original `check` for manual verification. Missing optional metadata also means manual verification. These checks remain advisory and do not change acceptance criteria or review requirements.

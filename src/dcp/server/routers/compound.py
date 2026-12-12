@@ -99,9 +99,14 @@ def attach_author_compound_lessons(
         ctx["compound_more_cards"] = projected["more_cards"]
     if db is not None and task_rec.state in ("claimed", "rework"):
         try:
+            # Preserve the original display schema for legacy mounts. Carry only
+            # the deduplicated identifier into the existing telemetry receipt.
+            refs = {item["id"]: item["check_ref"] for item in projected["lessons"] if "check_ref" in item}
+            receipt_mounts = [{**item, "check_ref": refs[item["id"]]} if item["id"] in refs else item
+                              for item in mounts]
             record_compound_injection_receipt(
                 db, spec.project_id, task_rec.task_id, card_ids=projected.get("matched_card_ids") or (),
-                holdout=bool(projected.get("holdout")), card_versions=projected.get("card_versions"), mounts=mounts,
+                holdout=bool(projected.get("holdout")), card_versions=projected.get("card_versions"), mounts=receipt_mounts,
             )
         except Exception:
             pass  # Telemetry is best-effort on the context read path.
