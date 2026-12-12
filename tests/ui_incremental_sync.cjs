@@ -173,8 +173,8 @@ module.exports = async function checkNavigation(boot) {
   const engine = path.resolve(process.argv[1], "dag.js");
   let layoutCalls = 0;
   let graphModel;
-  const source = require("node:fs").readFileSync(engine, "utf8");
-  const signature = "function layoutComponent(comp, direction) {";
+  const source = require("node:fs").readFileSync(path.join(process.argv[1], "dag_view.js"), "utf8") + require("node:fs").readFileSync(engine, "utf8");
+  const signature = "function layoutComponent(comp, direction, compact = false) {";
   // Count real layout invocations without adding production-only instrumentation.
   const toolbar = "function renderToolbar(model, compFrames) {";
   new Function("countLayout", "observeModel", source.replace(signature, signature + "countLayout();")

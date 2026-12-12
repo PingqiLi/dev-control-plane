@@ -2830,6 +2830,7 @@ global.document = {
 };
 
 eval(fs.readFileSync(process.argv[1].replace(/dag\.js$/, "time.js"), "utf8"));
+eval(fs.readFileSync(process.argv[1].replace(/dag\.js$/, "dag_view.js"), "utf8"));
 eval(fs.readFileSync(process.argv[1], "utf8"));
 const dag = global.__DCP_DAG__;
 assert(dag && typeof dag.createController === "function");

@@ -37,6 +37,14 @@ for name, content_type in {
 }.items():
     ASSETS[name] = _asset(content_type, (_root / name).read_bytes())
 
+# Keep the lazy DAG and its worker on the same fingerprinted, same-origin URL.
+for extension in ("js", "css"):
+    name = f"dag.{extension}"
+    asset = ASSETS[name]
+    view = (_root / f"dag_view.{extension}").read_bytes()
+    data = view + b"\n" + asset.data if extension == "js" else asset.data + b"\n" + view
+    ASSETS[name] = _asset(asset.content_type, data)
+
 _modules_dir = _root / "modules"
 _module_css = b"".join(
     b"\n" + p.read_bytes()

@@ -1332,8 +1332,6 @@
   }
   #mobile-dag .dag-tray-summary { min-height: 44px; }
   #mobile-dag .dag-node-title { font-size: 15.5px; }
-  #mobile-dag .dag-compact :is(.dag-node-assignee,.dag-node-foot,.dag-foot-meta,.dag-node-sep,.dag-elapsed-bg,.dag-elapsed-text),
-  #mobile-dag .dag-overview .dag-node :is(text,.dag-elapsed-bg) { visibility: hidden; }
   #mobile-dag-search { padding: 8px 12px; border-bottom: 1px solid var(--border); }
   #mobile-dag-search input {
     width: 100%; border: 1px solid var(--border); border-radius: 8px;

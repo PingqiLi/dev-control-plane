@@ -8,7 +8,8 @@
   const COMP_PAD_X = 28;
   const COMP_PAD_TOP = 50;
   const COMP_PAD_BOTTOM = 26;
-  const COMP_GAP = 42;
+  const view = globalThis.DcpDagView || (typeof require === "function" && require("./dag_view.js"));
+  const workerSource = typeof document !== "undefined" && document.currentScript?.src;
   const WORLD_PAD = 32;
   const DRAG_THRESHOLD_PX = 5;
   const MIN_SCALE = 0.2;
@@ -93,7 +94,7 @@
     return el;
   }
 
-  const { formatElapsedShort, formatStartClock, buildElapsedTooltip } = global.DcpTime;
+  const { formatElapsedShort, formatStartClock, buildElapsedTooltip } = global.DcpTime || {};
 
   function cmpTask(a, b) {
     const pa = Number.isFinite(a.prioNum) ? a.prioNum : 100;
@@ -1663,6 +1664,20 @@
       };
     };
 
+    // Center a fork on its non-parked children within the free space of its rank.
+    // The spine pass below moves the whole feeding chain together.
+    for (let r = layers.length - 2; r >= 0; r--) for (const id of layers[r]) {
+      const parent = itemsById.get(id);
+      if (parent.isDummy || parent.isCluster) continue;
+      const children = (segOut.get(id) || []).map(k => itemsById.get(k)).filter(c => !c.isParkedLeaf && !c.isDummy);
+      if (children.length < 2 && !children[0]?.isCluster) continue;
+      const left = Math.min(...children.map(c => c.pos));
+      const right = Math.max(...children.map(c => c.pos + c.size));
+      const {lo, hi} = freeInterval(id);
+      parent.center = Math.max(lo, Math.min(hi, (left + right) / 2));
+      parent.pos = parent.center - parent.size / 2;
+    }
+
     // 1. Align maximal 1-to-1 vertical spines to a single straight line whenever free intervals intersect
     const visitedSpine = new Set();
     for (let r = 0; r < layers.length; r += 1) {
@@ -1858,13 +1873,13 @@
    * 5. Two-endpoint vertical/horizontal dummy corridors + rounded orthogonal bus track routing (zero card piercing).
    * Uses ONLY coreEdges so toggling redundant edges never moves nodes.
    */
-  function layoutComponent(comp, direction) {
+  function layoutComponent(comp, direction, compact = false) {
     const dir = direction === "LR" ? "LR" : "TB";
     const isLR = dir === "LR";
     const nodeMain = isLR ? NODE_W : NODE_H;
     const nodeCross = isLR ? NODE_H : NODE_W;
-    const baseRankGap = isLR ? 80 : 62;
-    const nodeGap = isLR ? 24 : 26;
+    const baseRankGap = isLR ? (compact ? 58 : 68) : (compact ? 44 : 52);
+    const nodeGap = compact ? 16 : 22;
     const dummyCross = isLR ? 20 : 22;
 
     const LEAF_PACK_THRESHOLD = 4;
@@ -1921,7 +1936,7 @@
       if (grp.ids.length < LEAF_PACK_THRESHOLD) continue;
       grp.ids.sort((a, b) => cmpTask(nodeById.get(a), nodeById.get(b)));
       const k = grp.ids.length;
-      const crossCount = k <= 6 ? 2 : (k <= 12 ? 3 : 4);
+      const crossCount = Math.min(compact ? 3 : 4, Math.max(2, Math.round(Math.sqrt(k))));
       const mainCount = Math.ceil(k / crossCount);
       const cellCross = LEAF_GUTTER + nodeCross;
       const crossStep = cellCross + LEAF_CROSS_GAP;
@@ -2108,8 +2123,9 @@
       list.sort((a, b) => (a.sortVal !== b.sortVal ? a.sortVal - b.sortVal : (a.other < b.other ? -1 : 1)));
       const vStart = crossStartOf(vid);
       const nIn = list.length;
+      const span = Math.min(.84, .52 + .05 * (nIn - 2));
       for (let i = 0; i < nIn; i += 1) {
-        const frac = nIn === 1 ? 0.5 : (0.22 + (0.56 * i) / (nIn - 1));
+        const frac = nIn === 1 ? .5 : .5 + span * (i / (nIn - 1) - .5);
         inCrossByChain.set(list[i].idx, vStart + nodeCross * frac);
       }
     }
@@ -2376,7 +2392,7 @@
     return out;
   }
 
-  function buildEdgeSvgPath(points, direction, offsetX, offsetY, orthogonal) {
+  function buildEdgeSvgPath(points, direction, offsetX, offsetY, orthogonal, cuts) {
     if (!points || points.length < 2) return "";
     const isLR = direction === "LR";
     const rawPts = points.map((p) => ({ x: p.x + offsetX, y: p.y + offsetY }));
@@ -2385,7 +2401,8 @@
       const pts = simplifyOrthogonalPoints(rawPts);
       if (pts.length < 2) return "";
       if (pts.length === 2) {
-        return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
+        const skip = cuts ? view.gaps(cuts, pts[0], pts[1], offsetX, offsetY) : "";
+        return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}${skip} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
       }
       const CORNER_R = 7.5;
       let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
@@ -2397,6 +2414,7 @@
         const dy1 = cur.y - prev.y;
         const dx2 = next.x - cur.x;
         const dy2 = next.y - cur.y;
+        if (cuts) d += view.gaps(cuts, prev, cur, offsetX, offsetY);
         const len1 = Math.hypot(dx1, dy1);
         const len2 = Math.hypot(dx2, dy2);
         const r = Math.min(CORNER_R, len1 * 0.42, len2 * 0.42);
@@ -2411,6 +2429,7 @@
         }
       }
       const last = pts[pts.length - 1];
+      if (cuts) d += view.gaps(cuts, pts[pts.length - 2], last, offsetX, offsetY);
       d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
       return d;
     }
@@ -2529,6 +2548,7 @@
       const hasFrames = !!(state.world && state.world.compFrames && state.world.compFrames.length);
       const vis = hasFrames ? getVisibleCanvasRect() : { width: 0, height: 0 };
       const camera = {
+        trace: state.trace,
         scope: state.scopeMode,
         direction: state.direction,
         showRedundant: !!state.showRedundant,
@@ -2546,7 +2566,9 @@
       window.addEventListener("pagehide", saveCameraState);
     }
 
+    const planLayout = view.planner(workerSource, layoutComponent);
     const state = {
+      trace: "direct",
       mounted: false,
       scopeMode: "open", // "open" | "open_deps" | "all"
       direction: "TB", // "TB" (default) | "LR"
@@ -2581,6 +2603,7 @@
       liveSyncLabel: "实时同步",
     };
 
+    let traceMeta = null;
     let toolbarEl = null, noticeBarEl = null, cycleWarnEl = null, stageEl = null, canvasWrapEl = null;
     let svgRootEl = null, viewportGEl = null, minimapWrapEl = null, minimapSvgEl = null;
     let minimapMatchLayerEl = null, minimapVpRectEl = null, trayDetailsEl = null, trayToggleBtnEl = null;
@@ -2684,14 +2707,20 @@
       if (viewportGEl) {
         viewportGEl.setAttribute("transform", `translate(${state.tx.toFixed(1)}, ${state.ty.toFixed(1)}) scale(${state.scale.toFixed(4)})`);
       }
-      if (canvasWrapEl && mobile()) {
-        canvasWrapEl.classList.toggle("dag-compact", state.scale < 0.8);
-        canvasWrapEl.classList.toggle("dag-overview", state.scale < 0.5);
+      if (canvasWrapEl) {
+        view.zoom(canvasWrapEl, state.world, state.scale);
+        refreshVisible();
       }
       if (zoomLabelEl) {
         zoomLabelEl.textContent = Math.round(state.scale * 100) + "%";
       }
       updateMinimapViewport();
+    }
+
+    function refreshVisible() {
+      if (!state.pending && state.world?.nodeRects.size >= 120 && view.crop(state, getVisibleCanvasRect(), renderNodeSvg, activeTimerRefs)) {
+        syncVisualHighlights();
+      }
     }
 
     function updateMinimapViewport() {
@@ -2733,47 +2762,17 @@
         return;
       }
       const vis = getVisibleCanvasRect();
-      const firstFrame = state.world.compFrames[0];
       if (mobile()) {
-        const active = allNodes.find(n => n.bucket === "active" && state.world.nodeRects.has(n.id));
-        const first = active?.id || state.world.nodeRects.keys().next().value;
+        const candidates = allNodes.filter(n => state.world.nodeRects.has(n.id));
+        const first = (candidates.find(n => n.id === state.selectedId) ||
+          candidates.find(n => n.bucket === "escalated" || n.patrolTip) ||
+          candidates.find(n => n.bucket === "active") || candidates[0]).id;
         state.scale = 1;
         state.hasInitializedViewport = true;
         panToNode(first, { center: true });
         return;
       }
-      // Readable initial scale (0.78..1.0): never shrink a 13-layer graph into unreadable microscopic text
-      const fitWidthScale = (vis.width - 48) / Math.max(1, firstFrame.w);
-      const readableScale = Math.max(0.76, Math.min(1.0, fitWidthScale));
-      state.scale = readableScale;
-
-      // Center horizontally on first component and align top
-      state.tx = Math.max(20, (vis.width - firstFrame.w * state.scale) / 2) - firstFrame.x * state.scale;
-      state.ty = 20 - firstFrame.y * state.scale;
-
-      // Bring the highest-signal focus node (active -> escalated -> rework) cleanly into
-      // the visible canvas area above the bottom-left legend overlay.
-      const bottomSafe = mobile() ? 16 : 52;
-      const usableH = Math.max(180, vis.height - bottomSafe);
-      const priorityNode =
-        firstFrame.comp.nodes.find((n) => n.bucket === "active") ||
-        firstFrame.comp.nodes.find((n) => n.bucket === "escalated") ||
-        firstFrame.comp.nodes.find((n) => n.rework && !isTerminalNode(n));
-      if (priorityNode && state.world.nodeRects.has(priorityNode.id)) {
-        const nr = state.world.nodeRects.get(priorityNode.id);
-        const screenY = nr.y * state.scale + state.ty;
-        if (screenY + nr.h * state.scale > usableH * 0.78) {
-          state.ty = Math.min(20 - firstFrame.y * state.scale, usableH * 0.4 - (nr.y + nr.h / 2) * state.scale);
-        }
-        const padX = 24;
-        const screenX = nr.x * state.scale + state.tx;
-        const screenRight = (nr.x + nr.w) * state.scale + state.tx;
-        if (screenX < padX) {
-          state.tx += padX - screenX;
-        } else if (screenRight > vis.width - padX) {
-          state.tx -= screenRight - (vis.width - padX);
-        }
-      }
+      Object.assign(state, view.camera(state.world, vis, state.selectedId));
       state.hasInitializedViewport = true;
       applyTransform();
     }
@@ -2841,42 +2840,6 @@
         applyTransform();
       }
       return true;
-    }
-
-    function computeAncestry(focusId) {
-      const upNodes = new Set();
-      const downNodes = new Set();
-      const upEdges = new Set();
-      const downEdges = new Set();
-      if (!focusId || !state.model) return { upNodes, downNodes, upEdges, downEdges };
-
-      const qUp = [focusId];
-      const visUp = new Set([focusId]);
-      while (qUp.length > 0) {
-        const cur = qUp.shift();
-        for (const p of state.model.scopeIn.get(cur) || []) {
-          upEdges.add(p + "->" + cur);
-          if (!visUp.has(p)) {
-            visUp.add(p);
-            upNodes.add(p);
-            qUp.push(p);
-          }
-        }
-      }
-      const qDown = [focusId];
-      const visDown = new Set([focusId]);
-      while (qDown.length > 0) {
-        const cur = qDown.shift();
-        for (const c of state.model.scopeOut.get(cur) || []) {
-          downEdges.add(cur + "->" + c);
-          if (!visDown.has(c)) {
-            visDown.add(c);
-            downNodes.add(c);
-            qDown.push(c);
-          }
-        }
-      }
-      return { upNodes, downNodes, upEdges, downEdges };
     }
 
     function computeRankedSearchResults(query, matchedIds) {
@@ -2994,14 +2957,15 @@
     }
 
     function syncVisualHighlights() {
-      if (!state.world) return;
-      const focusId = state.hoveredId || state.selectedId;
+      if (!state.world || state.pending) return;
+      const focusId = state.world.nodeEls.has(state.selectedId) ? state.selectedId : state.hoveredId;
       const hasFocusInGraph = !!(focusId && state.world.nodeEls.has(focusId));
-      const anc = hasFocusInGraph ? computeAncestry(focusId) : null;
+      const anc = hasFocusInGraph ? view.trace(state.model, focusId, state.trace, state.showRedundant) : null;
       const hasFilter = !!(state.isSubFiltering && state.matchedIds);
       const hasActiveSearch = !!state.searchQuery;
 
       for (const [id, gEl] of state.world.nodeEls.entries()) {
+        if (gEl.getAttribute("data-culled") === "1") continue;
         const isSel = id === state.selectedId;
         const isSearchTarget = !!(state.searchTargetId && id === state.searchTargetId);
         const isFocus = hasFocusInGraph && id === focusId;
@@ -3026,35 +2990,11 @@
         gEl.classList.toggle("is-dimmed", dimmed && !isRecent);
       }
 
-      for (const edgeRec of state.world.edgeEls) {
-        const key = edgeRec.from + "->" + edgeRec.to;
-        const isUp = !!(anc && anc.upEdges.has(key));
-        const isDown = !!(anc && anc.downEdges.has(key));
-        const touchesSearchTarget = !!(
-          state.searchTargetId &&
-          (edgeRec.from === state.searchTargetId || edgeRec.to === state.searchTargetId)
-        );
-        const filterRelated = !hasFilter || (state.matchedIds.has(edgeRec.from) && state.matchedIds.has(edgeRec.to));
-        const fromNode = state.model.rawNodeById.get(edgeRec.from);
-        const toNode = state.model.rawNodeById.get(edgeRec.to);
-        const isActiveTouch = !hasFocusInGraph && !edgeRec.redundant && !!(
-          (fromNode && fromNode.bucket === "active") ||
-          (toNode && toNode.bucket === "active")
-        );
-        let dimmed = false;
-        if (touchesSearchTarget) dimmed = false;
-        else if (hasFocusInGraph && !isUp && !isDown) dimmed = true;
-        else if (hasFilter && !filterRelated && !isUp && !isDown) dimmed = true;
-
-        edgeRec.el.classList.toggle("is-upstream", isUp);
-        edgeRec.el.classList.toggle("is-downstream", isDown);
-        edgeRec.el.classList.toggle("is-active-touch", isActiveTouch && !dimmed);
-        edgeRec.el.classList.toggle("is-dimmed", dimmed);
-        edgeRec.el.classList.toggle("hidden", edgeRec.redundant && !state.showRedundant);
-        if (isUp) edgeRec.el.setAttribute("marker-end", "url(#dag-arrow-up)");
-        else if (isDown || (isActiveTouch && !dimmed)) edgeRec.el.setAttribute("marker-end", "url(#dag-arrow-down)");
-        else if (edgeRec.redundant) edgeRec.el.setAttribute("marker-end", "url(#dag-arrow-redundant)");
-        else edgeRec.el.setAttribute("marker-end", "url(#dag-arrow)");
+      view.paintEdges(state, anc, hasFilter);
+      if (traceMeta) {
+        traceMeta.textContent = anc
+          ? (state.trace === "critical" ? "最长链 · " : "") + "上游 " + anc.upNodes.size + " · 下游 " + anc.downNodes.size
+          : state.trace === "critical" ? "选中任务查看最长依赖链" : "分叉同源 · 交叉处断开";
       }
 
       // Sync tray card & cycle warning card highlights
@@ -3097,7 +3037,8 @@
           matchCounterEl.classList.add("is-filtering");
         } else {
           const t = state.model.totals;
-          matchCounterEl.textContent = `${t.connected} 连线 · ${t.isolated} 独立`;
+          const edgeCount = t.coreEdges + (state.showRedundant ? t.redundantEdges : 0);
+          matchCounterEl.textContent = `${t.connected} 相连节点 · ${edgeCount} 条依赖 · ${t.isolated} 独立`;
           matchCounterEl.classList.remove("is-filtering");
         }
       }
@@ -3168,9 +3109,9 @@
       state.tabStop = id;
       target.setAttribute("tabindex", "0");
       if (focus) {
-        target.focus({ preventScroll: true });
-        if (state.world.nodeEls.has(id)) panToNode(id, { center: false });
+        if (state.world.nodeEls.has(id)) { panToNode(id, { center: false }); refreshVisible(); }
         else target.scrollIntoView({ block: "nearest" });
+        target.focus({ preventScroll: true });
       }
     }
 
@@ -3195,7 +3136,7 @@
       });
     }
 
-    function renderNodeSvg(node, rect, model, existing) {
+    function renderNodeSvg(node, rect, model, existing, defer = false) {
       const visMeta = statusVisualMeta(node);
       const doneDeps = model.doneDepCountById.get(node.id) || 0;
       const unmetDeps = model.unmetDepCountById.get(node.id) || 0;
@@ -3252,6 +3193,11 @@
       }
       for (const [name, value] of Object.entries(gAttrs)) g.setAttribute(name, value);
 
+      if (!existing) bindNode(g, node.id);
+      if (defer) {
+        g.setAttribute("data-culled", "1");
+        return g;
+      }
       const titleTag = svgEl("title");
       titleTag.textContent = metaText.tooltip;
       g.appendChild(titleTag);
@@ -3360,6 +3306,15 @@
         titleText.appendChild(tspan);
       });
       g.appendChild(titleText);
+      const compactTitle = svgEl("text", {class: "dag-summary-title", x: 14, y: 55});
+      wrapLines(node.title, NODE_W - 30, 17, 2).forEach((text, index) => {
+        const line = svgEl("tspan", {x: 14, dy: index ? 22 : 0});
+        line.textContent = text;
+        compactTitle.appendChild(line);
+      });
+      const zoomId = svgEl("text", {class: "dag-zoom-id", x: 14, y: 26});
+      zoomId.textContent = truncateToWidth(node.idText, NODE_W - 30, 22, true);
+      g.append(zoomId, compactTitle);
 
       // Row 4: Footer divider + Sub-phase / Assignee hint + Right elapsed pill or mini counter
       g.appendChild(svgEl("line", { class: "dag-node-sep", x1: 12, y1: 71, x2: NODE_W - 12, y2: 71 }));
@@ -3563,24 +3518,26 @@
         g.appendChild(ribbonText);
       }
 
-      if (existing) return g;
-      bindTaskKeys(g, node.id);
+      return g;
+    }
+
+    function bindNode(g, id) {
+      bindTaskKeys(g, id);
       g.addEventListener("mouseenter", () => {
-        state.hoveredId = node.id;
+        state.hoveredId = id;
         syncVisualHighlights();
       });
       g.addEventListener("mouseleave", () => {
-        if (state.hoveredId === node.id) {
+        if (state.hoveredId === id) {
           state.hoveredId = null;
           syncVisualHighlights();
         }
       });
-
-      return g;
     }
 
     function renderToolbar(model, compFrames) {
       const ae = typeof document !== "undefined" ? document.activeElement : null;
+      const focusedTrace = toolbarEl.contains?.(ae) ? ae?.dataset?.trace : null;
       const focusedScope = ae && (typeof toolbarEl.contains !== "function" || toolbarEl.contains(ae)) ? (ae.dataset?.dagScope || ae.getAttribute?.("data-dag-scope") || null) : null;
       toolbarEl.textContent = "";
 
@@ -3746,17 +3703,27 @@
         dirGroup.appendChild(b);
       }
       toolbarEl.appendChild(dirGroup);
+      traceMeta = null;
+      if (compFrames.length) {
+        view.traceControls(toolbarEl, state, syncVisualHighlights);
+        traceMeta = document.createElement("span");
+        traceMeta.className = "dag-trace-meta";
+        traceMeta.title = "分叉表示同一任务有多个下游。交叉处断开表示互不关联。橙色为上游，蓝色为下游。";
+        toolbarEl.appendChild(traceMeta);
+      }
 
       if (model.totals.redundantEdges > 0) {
         const redBtn = document.createElement("button");
         redBtn.type = "button";
         redBtn.className = "dag-tool-btn" + (state.showRedundant ? " is-active" : "");
         redBtn.id = "dag-btn-redundant";
+        redBtn.setAttribute("aria-pressed", String(state.showRedundant));
         redBtn.textContent = `冗余边 (${model.totals.redundantEdges})`;
         redBtn.title = "以虚线叠加显示被传递归约折叠的原始依赖边（不改变节点布局）";
         redBtn.addEventListener("click", () => {
           state.showRedundant = !state.showRedundant;
           redBtn.classList.toggle("is-active", state.showRedundant);
+          redBtn.setAttribute("aria-pressed", String(state.showRedundant));
           syncVisualHighlights();
         });
         toolbarEl.appendChild(redBtn);
@@ -3897,6 +3864,11 @@
         toolbarEl.prepend(options);
       }
       if (restoreScopeBtn) restoreScopeBtn.focus?.({ preventScroll: true });
+      if (focusedTrace) {
+        for (const button of toolbarEl.querySelectorAll?.(".dag-trace button") || []) {
+          if (button.dataset.trace === focusedTrace) button.focus?.({preventScroll: true});
+        }
+      }
     }
 
     function zoomByFactor(factor, clientX, clientY) {
@@ -4243,23 +4215,7 @@
       svgRootEl.textContent = "";
       activeTimerRefs.clear();
       const defs = svgEl("defs");
-      const makeMarker = (id, cls) => {
-        const m = svgEl("marker", {
-          id,
-          viewBox: "0 0 10 10",
-          refX: 8.8,
-          refY: 5,
-          markerWidth: 7,
-          markerHeight: 7,
-          orient: "auto",
-        });
-        m.appendChild(svgEl("path", { d: "M 0.5 1.2 L 9 5 L 0.5 8.8 z", class: cls }));
-        return m;
-      };
-      defs.appendChild(makeMarker("dag-arrow", "dag-arrow-default"));
-      defs.appendChild(makeMarker("dag-arrow-up", "dag-arrow-up"));
-      defs.appendChild(makeMarker("dag-arrow-down", "dag-arrow-down"));
-      defs.appendChild(makeMarker("dag-arrow-redundant", "dag-arrow-redundant"));
+      const markers = view.makeMarkers(svgEl, defs);
       svgRootEl.appendChild(defs);
 
       viewportGEl = svgEl("g", { class: "dag-viewport" });
@@ -4290,35 +4246,7 @@
         fg.appendChild(headText);
         framesLayer.appendChild(fg);
 
-        // Redundant edges (behind core edges)
-        for (const e of layout.redundantEdges) {
-          const d = buildEdgeSvgPath(e.points, layout.direction, fx, fy, !!e.orthogonal);
-          if (!d) continue;
-          const path = svgEl("path", {
-            class: "dag-edge dag-edge-redundant" + (state.showRedundant ? "" : " hidden"),
-            d,
-            "marker-end": "url(#dag-arrow-redundant)",
-            "data-from": e.from,
-            "data-to": e.to,
-          });
-          edgesLayer.appendChild(path);
-          edgeEls.push({ from: e.from, to: e.to, redundant: true, el: path });
-        }
-
-        // Core edges
-        for (const e of layout.coreEdges) {
-          const d = buildEdgeSvgPath(e.points, layout.direction, fx, fy, !!e.orthogonal);
-          if (!d) continue;
-          const path = svgEl("path", {
-            class: "dag-edge dag-edge-core",
-            d,
-            "marker-end": "url(#dag-arrow)",
-            "data-from": e.from,
-            "data-to": e.to,
-          });
-          edgesLayer.appendChild(path);
-          edgeEls.push({ from: e.from, to: e.to, redundant: false, el: path });
-        }
+        view.edgeLayer(frame, edgesLayer, svgEl, buildEdgeSvgPath, state, edgeEls);
 
         // Node cards
         for (const n of comp.nodes) {
@@ -4326,45 +4254,13 @@
           if (!lp) continue;
           const rect = { x: fx + lp.x, y: fy + lp.y, w: lp.w, h: lp.h };
           nodeRects.set(n.id, rect);
-          const nodeEl = renderNodeSvg(n, rect, model);
+          const nodeEl = renderNodeSvg(n, rect, model, null, model.totals.connected >= 120);
           nodesLayer.appendChild(nodeEl);
           nodeEls.set(n.id, nodeEl);
         }
       }
 
-      return { width: worldW, height: worldH, compFrames, nodeRects, nodeEls, edgeEls };
-    }
-
-    function arrangeComponentFrames(acyclicComps, direction) {
-      const layouts = acyclicComps.map((comp) => ({ comp, layout: layoutComponent(comp, direction) }));
-      const frames = [];
-      if (direction === "TB") {
-        // In TB, place tall components side-by-side in clean rows so tops of each backbone start at y=WORLD_PAD
-        const MAX_ROW_W = 3200;
-        let curX = WORLD_PAD;
-        let curY = WORLD_PAD;
-        let rowMaxH = 0;
-        for (const item of layouts) {
-          const { comp, layout } = item;
-          if (curX > WORLD_PAD && curX + layout.width > MAX_ROW_W) {
-            curX = WORLD_PAD;
-            curY += rowMaxH + COMP_GAP;
-            rowMaxH = 0;
-          }
-          frames.push({ comp, layout, x: curX, y: curY, w: layout.width, h: layout.height });
-          curX += layout.width + COMP_GAP;
-          if (layout.height > rowMaxH) rowMaxH = layout.height;
-        }
-      } else {
-        // In LR, stack wide pipeline lanes vertically
-        let curY = WORLD_PAD;
-        for (const item of layouts) {
-          const { comp, layout } = item;
-          frames.push({ comp, layout, x: WORLD_PAD, y: curY, w: layout.width, h: layout.height });
-          curY += layout.height + COMP_GAP;
-        }
-      }
-      return frames;
+      return { width: worldW, height: worldH, compFrames, nodeRects, nodeEls, edgeEls, markers };
     }
 
     function bindCanvasInteractions() {
@@ -4612,7 +4508,8 @@
       legend.appendChild(rwLegend);
       const gestureHint = document.createElement("span");
       gestureHint.className = "dag-legend-hint";
-      gestureHint.textContent = "双指/拖拽平移 · 捏合 / ⌘滚轮缩放";
+      gestureHint.textContent = "橙色前置 · 蓝色下游";
+      gestureHint.title = "双指或拖拽平移，捏合或 ⌘ 滚轮缩放";
       legend.appendChild(gestureHint);
       canvasWrapEl.appendChild(legend);
 
@@ -4642,12 +4539,13 @@
         resizeObserver = new ResizeObserver(() => {
           if (container.classList.contains("hidden")) return;
           const rect = getVisibleCanvasRect();
-          if (mobile() && previousRect && state.hasInitializedViewport) {
+          if (mobile() && previousRect && state.hasInitializedViewport && previousRect.width > 0) {
             state.tx += (rect.width - previousRect.width) / 2;
             state.ty += (rect.height - previousRect.height) / 2;
             applyTransform();
           }
           previousRect = rect;
+          refreshVisible();
           if (!state.hasInitializedViewport && state.world && state.world.compFrames.length > 0) {
             setReadableInitialViewport();
           } else {
@@ -4695,7 +4593,7 @@
       }
     }
 
-    function rebuildAndRender() {
+    function rebuildAndRender(live = false) {
       ensureScaffold();
       renderedMobile = mobile();
       let model = computeGraphModel(allNodes, {
@@ -4714,7 +4612,30 @@
 
       const cyclicComps = model.components.filter((c) => c.hasCycle);
       const acyclicComps = model.components.filter((c) => !c.hasCycle);
-      const compFrames = arrangeComponentFrames(acyclicComps, state.direction);
+      state.pending = true;
+      container.setAttribute("aria-busy", "true");
+      const compact = getVisibleCanvasRect().width < 960 || model.totals.connected >= 40;
+      planLayout(acyclicComps, state.direction, compact, layouts => {
+        state.pending = false;
+        container.setAttribute("aria-busy", "false");
+        const frames = view.arrange(acyclicComps, layouts, state.direction, getVisibleCanvasRect());
+        const prev = live && state.hasInitializedViewport && state.world;
+        const oldX = state.tx, oldY = state.ty;
+        renderFrames(model, frames, cyclicComps);
+        if (prev && state.world.nodeRects.size) {
+          const vis = getVisibleCanvasRect();
+          Object.assign(state, clampPanOffset(oldX, oldY, state.scale,
+            state.world.width, state.world.height, vis.width, vis.height));
+          applyTransform();
+        }
+        const deferred = state.deferred;
+        state.deferred = null;
+        if (deferred && !container.classList.contains("hidden")) deferred();
+      });
+    }
+
+    function renderFrames(model, compFrames, cyclicComps) {
+      state.hoveredId = null;
 
       renderToolbar(model, compFrames);
       panelCards.clear();
@@ -4736,6 +4657,17 @@
         renderEmptyCanvas(model);
       }
 
+      const savedCamera = state.savedCamera;
+      state.savedCamera = null;
+      if (savedCamera && state.world && savedCamera.width > 0 &&
+          savedCamera.width === state.world.width && savedCamera.height === state.world.height &&
+          savedCamera.scale > 0 && savedCamera.scale <= MAX_SCALE && Number.isFinite(savedCamera.x) && Number.isFinite(savedCamera.y)) {
+        const vis = getVisibleCanvasRect();
+        state.scale = savedCamera.scale;
+        state.tx = vis.width / 2 - savedCamera.x * state.scale;
+        state.ty = vis.height / 2 - savedCamera.y * state.scale;
+        applyTransform();
+      }
       renderIsolatedTray(model, compFrames.length > 0);
       collectKeyboardNodes();
       state.searchResults = state.searchQuery
@@ -4752,6 +4684,7 @@
     function setScopeMode(nextMode) {
       const m = nextMode === "open_deps" || nextMode === "all" ? nextMode : "open";
       if (state.scopeMode === m && state.model) return;
+      state.deferred = null;
       state.scopeMode = m;
       state.hasInitializedViewport = false;
       rebuildAndRender();
@@ -4785,6 +4718,10 @@
         }
       }
 
+      if (state.pending) {
+        state.deferred = () => navigateToSearchTarget(taskId, no);
+        return true;
+      }
       state.searchTargetId = taskId;
       state.searchIndex = state.searchResults.indexOf(taskId);
       syncVisualHighlights();
@@ -4893,6 +4830,11 @@
         }
       }
 
+      if (state.pending) {
+        if (!state.model.rawNodeById.has(taskId)) return false;
+        state.deferred = () => focusTask(taskId, fo);
+        return true;
+      }
       if (state.world && state.world.nodeEls.has(taskId)) {
         const nodeEl = state.world.nodeEls.get(taskId);
         panToNode(taskId, { center: !!fo.center });
@@ -4959,7 +4901,7 @@
 
     function updateGraphNodes() {
       const model = state.model;
-      if (!model || model.viewFilter !== state.viewFilter || allNodes.length !== model.rawNodeById.size ||
+      if (state.pending || !model || model.viewFilter !== state.viewFilter || allNodes.length !== model.rawNodeById.size ||
           !allNodes.every(node => sameLayout(node, model.rawNodeById.get(node.id)))) return false;
       const changed = new Set();
       for (const node of allNodes) {
@@ -4987,7 +4929,8 @@
           if (card) buildTrayCard(node, model, card.classList.contains("is-in-cycle"), card);
           continue;
         }
-        renderNodeSvg(node, rect, model, state.world.nodeEls.get(id));
+        const el = state.world.nodeEls.get(id);
+        renderNodeSvg(node, rect, model, el, el.getAttribute("data-culled") === "1");
         const marker = state.world.minimapNodes?.get(id);
         if (marker) paintMinimapNode(marker, node, rect);
       }
@@ -5023,33 +4966,7 @@
       }
       if (!state.mounted) return false;
 
-      if (!updateGraphNodes()) {
-        // Preserve exact world-center camera coordinates across live in-place updates
-        const hadCamera = !!(state.hasInitializedViewport && state.world && state.world.compFrames.length > 0 && state.scale > 0);
-        const visBefore = hadCamera ? getVisibleCanvasRect() : null;
-        const worldCenterX = hadCamera ? (visBefore.width / 2 - state.tx) / state.scale : null;
-        const worldCenterY = hadCamera ? (visBefore.height / 2 - state.ty) / state.scale : null;
-        const prevScale = state.scale;
-
-        rebuildAndRender();
-
-        if (hadCamera && state.world && state.world.compFrames.length > 0 && Number.isFinite(worldCenterX) && Number.isFinite(worldCenterY)) {
-          const visAfter = getVisibleCanvasRect();
-          state.scale = prevScale;
-          const clamped = clampPanOffset(
-            visAfter.width / 2 - worldCenterX * state.scale,
-            visAfter.height / 2 - worldCenterY * state.scale,
-            state.scale,
-            state.world.width,
-            state.world.height,
-            visAfter.width,
-            visAfter.height,
-          );
-          state.tx = clamped.tx;
-          state.ty = clamped.ty;
-          applyTransform();
-        }
-      }
+      if (!updateGraphNodes()) rebuildAndRender(true);
       if (so.focusTaskId) {
         focusTask(so.focusTaskId, { center: true, openInspector: !!so.openInspector, flash: so.flash !== false });
       }
@@ -5077,6 +4994,7 @@
           try { savedCamera = JSON.parse(sessionStorage.getItem(cameraKey())); } catch (_) {}
           if (savedCamera && ["open", "open_deps", "all"].includes(savedCamera.scope)) {
             state.scopeMode = savedCamera.scope;
+            if (["direct", "all", "critical"].includes(savedCamera.trace)) state.trace = savedCamera.trace;
             state.direction = savedCamera.direction === "LR" ? "LR" : "TB";
             if (typeof savedCamera.showRedundant === "boolean") state.showRedundant = savedCamera.showRedundant;
             if (typeof savedCamera.trayOpen === "boolean") state.trayOpen = savedCamera.trayOpen;
@@ -5084,21 +5002,15 @@
         }
         const shellChanged = renderedMobile !== mobile();
         if (shellChanged || !state.mounted) state.showMinimap = !mobile();
+        if (shellChanged || viewChanged || queryChanged) state.deferred = null;
         if (!state.mounted || !state.model || viewChanged || shellChanged) {
           if (viewChanged || shellChanged) state.hasInitializedViewport = false;
           state.searchTargetId = null;
           state.searchIndex = -1;
+          state.savedCamera = savedCamera;
           rebuildAndRender();
-          if (savedCamera && state.world && savedCamera.width > 0 &&
-              savedCamera.width === state.world.width && savedCamera.height === state.world.height &&
-              savedCamera.scale > 0 && savedCamera.scale <= MAX_SCALE && Number.isFinite(savedCamera.x) && Number.isFinite(savedCamera.y)) {
-            const vis = getVisibleCanvasRect();
-            state.scale = savedCamera.scale;
-            state.tx = vis.width / 2 - savedCamera.x * state.scale;
-            state.ty = vis.height / 2 - savedCamera.y * state.scale;
-            applyTransform();
-          }
         } else {
+          if (state.pending) return;
           state.searchResults = nextQuery ? computeRankedSearchResults(nextQuery, state.matchedIds) : [];
           if (!nextQuery || queryChanged || (state.searchTargetId && !state.searchResults.includes(state.searchTargetId))) {
             state.searchTargetId = null;
@@ -5139,7 +5051,10 @@
           requestAnimationFrame(() => {
             updateMinimapViewport();
             if (state.cameraMoveSeq === seq) {
-              panToNode(tid, { center: false });
+              if (!mobile() && taskId && state.world?.nodeRects.has(tid)) {
+                view.revealNeighbours(state, tid, getVisibleCanvasRect());
+                applyTransform();
+              } else panToNode(tid, { center: false });
             }
           });
         }
@@ -5221,6 +5136,17 @@
         }
       },
     };
+  }
+
+  if (typeof WorkerGlobalScope !== "undefined" && global instanceof WorkerGlobalScope) {
+    global.onmessage = ({data}) => {
+      global.postMessage(data.comps.map(comp => {
+        const layout = layoutComponent(comp, data.direction, data.compact);
+        layout.breaks = view.wiring(layout.coreEdges);
+        return layout;
+      }));
+    };
+    return;
   }
 
   global.__DCP_DAG__ = {
