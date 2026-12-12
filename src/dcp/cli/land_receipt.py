@@ -1,6 +1,7 @@
 """Report the observed delivery state without replaying a submitted operation."""
 import time
 
+from ..core.tasks.author_packet import release_args
 from .client import InvalidResponse, _q, _with_request_timeout
 from .errors import BOUNDARY_ERRORS, emit_error, report_exception
 from .hints import command
@@ -10,6 +11,50 @@ _PENDING = ("queued", "running", "cancel_requested")
 _TERMINAL = ("succeeded", "failed", "cancelled", "uncertain")
 
 
+def _path_progress(args, pid, receipt, op, result):
+    """Offer a read-only follow-up. A CLI deadline is independent of the queue's budget."""
+    if op.get("kind") != "deliver" or op["state"] in ("uncertain", "succeeded", "cancel_requested"):
+        return
+    wait = result.get("path_wait")
+    code = result.get("error_code")
+    tid = result.get("task_id") or (op.get("payload") or {}).get("task_id")
+    oid = op["operation_id"]
+    if not tid:
+        return
+    current = command(args, "status", "--project", pid, "--operation", oid)
+    follow = command(args, "task", "show", "--project", pid, "--id", tid)
+    if op["state"] == "queued" and isinstance(wait, dict) and wait.get("status") in ("waiting", "ready"):
+        kind = "path_wait"
+        action = ("DCP will retry when the path is released. Follow this operation without resubmitting."
+                  if wait["status"] == "waiting" else "The path is available. DCP will recheck the same operation.")
+        follow = current
+    elif op["state"] == "failed" and code == "path_wait_timeout":
+        kind = code
+        action = "The path wait ended. Check the current holder and coordinate release before a new land attempt."
+    elif op["state"] == "cancelled" and code == "path_wait_superseded":
+        kind = code
+        action = "A newer candidate replaced this one. Follow the current task and do not replay the old commit."
+    elif op["state"] == "cancelled" and code == "path_wait_cancelled":
+        kind = code
+        action = "The wait was cancelled. Check the current task and owner before continuing."
+    elif op["state"] == "failed" and code == "path_wait_stale":
+        kind = code
+        action = "The task or claim changed while waiting. Recheck ownership and the current requirements."
+    else:
+        return
+    receipt.update(operation_id=oid, next_action=follow,
+                   recovery={"kind": kind, "operation_id": oid, "task_id": tid, "next_action": action})
+    if isinstance(wait, dict):
+        receipt["path_wait"] = wait
+    conflict = result.get("path_conflict")
+    if isinstance(conflict, dict):
+        receipt["path_conflict"] = conflict
+        if (kind == "path_wait_timeout" and conflict.get("path") and conflict.get("holder_task_id")
+                and not (wait or {}).get("truncated")):
+            packet = {"project_id": pid, "task_id": tid}
+            receipt["recovery"]["coordination_command"] = command(args, *release_args(packet, conflict))
+
+
 def describe_operation(args, pid, receipt):
     """Project the same task completion and recovery fields on land and status receipts."""
     op = receipt.get("operation")
@@ -17,6 +62,7 @@ def describe_operation(args, pid, receipt):
         raise InvalidResponse("Invalid operation ID or state in the operation receipt")
     result = op.get("result")
     if isinstance(result, dict):
+        _path_progress(args, pid, receipt, op, result)
         # Verified recovery stores the delivery's settlement under task_settlement.
         if op.get("kind") == "deliver" and op["state"] == "succeeded" and "task_settlement" in result:
             receipt["task_completion"] = result["task_settlement"]
@@ -27,10 +73,12 @@ def describe_operation(args, pid, receipt):
             recovery = result.get("recovery")
             if (result.get("error_code") == "merge_conflict" and isinstance(recovery, dict)
                     and recovery.get("kind") == "resolve_merge_conflict" and recovery.get("task_id")):
+                receipt["operation_id"] = op["operation_id"]
                 receipt["recovery"] = recovery
                 receipt["next_action"] = command(args, "task", "context", "--project", pid,
                                                   "--id", recovery["task_id"])
             elif result.get("error_code") == "requires_rebase" and result.get("task_id"):
+                receipt["operation_id"] = op["operation_id"]
                 receipt["recovery"] = {"kind": "refresh_candidate", "task_id": result["task_id"],
                                        "next_action": "Preserve local work, update the candidate against the current "
                                                       "target, rerun checks and submit a new commit."}
@@ -55,9 +103,10 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
                 receipt.update(wait_timed_out=True, server_still_running=True, operation_id=oid,
                                operation_state=op["state"], pre_land_phase=op.get("pre_land_phase") or op["state"],
                                follow_up_command=status)
-                return emit_error("wait_timeout", "Delivery continues. Check the operation receipt.",
-                                  retryable=True, next_action=status, details=receipt)
-            clock.sleep(min(remaining, 0.5))
+                message = (receipt.get("recovery") or {}).get("next_action") or "Delivery continues. Check the operation receipt."
+                return emit_error("wait_timeout", message, retryable=True, next_action=status, details=receipt)
+            waiting = (receipt.get("path_wait") or {}).get("status") == "waiting"
+            clock.sleep(min(remaining, 2.0 if waiting else 0.5))
             remaining = deadline - clock.monotonic()
             if remaining <= 0:
                 continue
@@ -67,6 +116,10 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
                 op = describe_operation(args, pid, observed)
                 if op["operation_id"] != oid:
                     raise InvalidResponse("Unexpected operation ID in delivery poll")
+                # A retry can succeed, be cancelled or find a Git conflict.
+                # Never leak a previous poll's wait guidance into that receipt.
+                for key in ("path_wait", "path_conflict", "recovery", "next_action"):
+                    receipt.pop(key, None)
                 receipt.update(observed)
             except BOUNDARY_ERRORS as exc:
                 receipt["follow_up_command"] = status

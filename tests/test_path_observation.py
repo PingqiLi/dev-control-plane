@@ -258,3 +258,56 @@ def test_live_handler_guards_scope_generation_and_completeness(checkout):
     with c.app.db.write() as conn:
         conn.execute("UPDATE tasks SET claim_lease_until=1 WHERE task_id='T-1'")
     assert send(payload, "b"*32).status == 409
+
+
+def test_denied_snapshot_rechecks_with_backoff_and_becomes_eligible_after_release(checkout, monkeypatch):
+    c = checkout
+    c.app.tasks.add_task("demo", TaskSpec("OTHER", "Other", owned_paths=("src",)))
+    peer = c.app.tasks.claim_task("demo", "OTHER", owner_thread="other", harness="codex")
+    (c.work / "src/service.py").write_text("def serve(): return True\n")
+    reports = record_calls(monkeypatch)
+    now = 1000
+    monkeypatch.setattr(observation, "_retry_clock", lambda: now)
+    denial = c.context()["path_advisory"]
+    assert denial["conflicts"][0]["holder_task_id"] == "OTHER"
+    assert not c.current()["paths"]
+    for n, delay in enumerate((5, 10, 20, 40, 60, 60), start=1):
+        now += delay - 1
+        assert "path_advisory" not in c.heartbeat()
+        assert len(reports) == n
+        now += 1
+        assert "path_advisory" not in c.heartbeat()  # No repeated warning for the same holder.
+        assert len(reports) == n + 1 and reports[-1]["paths"] == ["src/service.py"]
+    assert not c.current()["paths"]
+    c.app.tasks.release_task_paths("demo", "OTHER", claim_token=peer.claim_token, paths=["src"])
+    now += 60
+    assert "path_advisory" not in c.heartbeat()
+    assert c.current()["paths"] == ["src/service.py"]
+    assert not load_task_receipts(c.app.db, "demo", ["T-1"])["T-1"]["exposures"]
+    actual = c.context()["path_advisory"]["compound_lessons"]
+    assert [r["id"] for r in actual] == ["api"]
+    before = len(reports)
+    now += 3600
+    assert "path_advisory" not in c.context() and "path_advisory" not in c.heartbeat()
+    assert len(reports) == before and not c.app.tasks.get("demo", "T-1").planned_paths
+
+
+def test_changed_snapshot_or_land_can_bypass_a_previous_rejection_delay(checkout, monkeypatch):
+    c = checkout
+    c.app.tasks.add_task("demo", TaskSpec("OTHER", "Other", owned_paths=("src",)))
+    peer = c.app.tasks.claim_task("demo", "OTHER", owner_thread="other", harness="codex")
+    (c.work / "src/service.py").write_text("def serve(): return True\n")
+    reports = record_calls(monkeypatch)
+    monkeypatch.setattr(observation, "_retry_clock", lambda: 1000)
+    assert c.heartbeat()["path_advisory"]["conflicts"]
+    (c.work / "extra.py").touch()
+    assert c.heartbeat()["path_advisory"]["conflicts"] and len(reports) == 2
+    _git(c.work, "add", ".")
+    _git(c.work, "commit", "-m", "edit")
+    c.app.tasks.release_task_paths("demo", "OTHER", claim_token=peer.claim_token, paths=["src"])
+    client = _LocalAppClient(c.app)
+    offer = client.request("GET", PREFIX + "/spec-rev?path_observation=1")["path_observation"]
+    fresh = observation.refresh(client, "demo", "T-1", c.token, offer, present=True,
+                                commit=_git(c.work, "rev-parse", "HEAD"))
+    assert fresh["compound_lessons"][0]["id"] == "api"
+    assert len(reports) == 3 and c.current()["paths"] == ["extra.py", "src/service.py"]

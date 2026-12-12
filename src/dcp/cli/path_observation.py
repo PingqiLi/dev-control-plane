@@ -21,6 +21,8 @@ from .workspace_guard import (
 _UNAVAILABLE = (*BOUNDARY_ERRORS, subprocess.SubprocessError, KeyError, TypeError)
 _LOCAL_SECONDS = 2.0
 _MAX_OUTPUT = MAX_OBSERVATION_BYTES * 2
+_MAX_RETRY_DELAY = 60
+_retry_clock = time.time
 
 
 def _bounded_git(root, deadline, *args):
@@ -151,8 +153,15 @@ def _refresh(client, pid, tid, token, offer, *, cwd=None, present=False, commit=
         digest = sha256_json(report)
         present = present and bool(report["paths"])
         same = (cache.get("revision"), cache.get("digest")) == (revision, digest)
-        if same and (not present or cache.get("presented")) and (not commit or cache.get("accepted")):
-            return {}
+        if same:
+            if cache.get("accepted") and (not present or cache.get("presented")):
+                return {}
+            # An earlier denial did not register the snapshot. The holder can
+            # release it without changing our server revision or our local files.
+            # A real land always gets a chance to recheck a denied observation.
+            remaining = cache.get("retry_after", 0) - _retry_clock()
+            if not commit and not cache.get("accepted") and 0 < remaining <= _MAX_RETRY_DELAY:
+                return {}
         if not revision and not report["paths"]:
             return {}
         if _bound(client, pid, tid, token, root) != bound:
@@ -164,12 +173,24 @@ def _refresh(client, pid, tid, token, offer, *, cwd=None, present=False, commit=
         endpoint = f"/v1/projects/{_q(pid)}/tasks/{_q(tid)}/path-observations"
         response = _with_request_timeout(client, 3).request("POST", endpoint, payload)
         result = {}
-        if response.get("conflicts"):
-            result["conflicts"] = response["conflicts"]
+        conflicts = response.get("conflicts") or []
+        if offer.get("automatic_delivery") is True:
+            conflicts = [
+                {**item, "next_action": "DCP can wait for release at land. Follow the original delivery receipt."}
+                if item.get("reason") == "path_lease_conflict" and not item.get("holder_operation_id") else item
+                for item in conflicts
+            ]
+        conflict_hash = sha256_json(conflicts)
+        if conflicts and (not same or conflict_hash != cache.get("conflict_hash")):
+            result["conflicts"] = conflicts
         if present and response.get("compound_lessons"):
             result["compound_lessons"] = response["compound_lessons"]
-        cache.update(digest=digest, revision=response["revision"], accepted=response["accepted"],
-                     presented=present)
+        accepted = response["accepted"] is True
+        previous_delay = cache.get("delay", 0) if same else 0
+        delay = 0 if accepted else min(_MAX_RETRY_DELAY, max(5, 2 * previous_delay))
+        cache.update(digest=digest, revision=response["revision"], accepted=accepted,
+                     presented=present and accepted, conflict_hash=conflict_hash,
+                     delay=delay, retry_after=_retry_clock() + delay if delay else 0)
         try:
             atomic_write_json(cache_file, cache)
         except OSError:

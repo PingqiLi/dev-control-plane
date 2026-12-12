@@ -13,11 +13,36 @@ dcp task release-paths --id T-2 --paths src/export.py --claim-token <TOKEN>
 
 When the server advertises automatic delivery for an adaptive project, a blocked Land operation can return to `queued`. Check the same operation with `dcp status --project <PROJECT> --operation <OP_ID>`. Its `result.path_conflict` identifies the file and current holder. The `result.path_wait` receipt records the candidate, owner generation, deadline, retry count and a bounded preview of blockers. The operation keeps its queue position and relinquishes its worker and execution lock.
 
+An active path wait returns `recovery.kind=path_wait` and a read-only
+`next_action` for the original operation. If the CLI reaches its own wait
+deadline, follow `follow_up_command`. Keep the same operation ID. No new
+submission or operator decision is needed while the queue can still retry.
+For a local repository created with `dcp init`, an awaited delivery can
+continue in its own helper process when no service worker is running.
+Repeated callers share that operation. The helper follows a deferral without
+holding a worker slot or polling the writer while a future retry is scheduled.
+
 Releasing the last blocking path makes a waiter eligible immediately. A retry must still check the current claim, task revision, target and complete Git diff. If a release races registration, the engine checks again inside the registration transaction. Duplicate notifications cannot run a second attempt. A newer authenticated submission supersedes the old queued candidate. Cancelling a wait leaves the local worktree intact.
 
 For a circular wait, the engine can surrender a blocking prefix owned by a safely paused, authenticated candidate. Priority, waiting time and task ID determine which candidate yields. The saved plan, commit and worktree survive. The receipt lists `yielded_paths` and the audit log records the release. An active merge, an unsettled side effect, a missing claimant or an abbreviated path prevents automatic surrender.
 
 The fallback retry delay grows from 5 to 60 seconds. After 12 deferrals or 10 minutes the operation fails with `path_wait_timeout`. Inspect the holder and coordinate a release before submitting a new attempt. A temporary wait never creates a task dependency or a quality rejection.
+
+## Interpret a stopped wait
+
+A queue timeout returns `recovery.kind=path_wait_timeout`. Inspect the active
+holder first. Where an exact path is available, the optional
+`coordination_command` can request release or check the owning operation.
+The command is never executed automatically. A superseded candidate has
+`path_wait_superseded`, so follow the current task instead of replaying its
+older commit. A cancellation or stale claim also requires a fresh ownership
+check. A confirmed Git conflict follows the separate
+[author recovery flow](task-resumption.md).
+
+On an adaptive project, ordinary author commands recheck rejected advisory
+reports after 5, 10, 20, 40 and then 60 seconds. The same warning stays quiet.
+A changed snapshot or an actual land can recheck sooner. Successful,
+unchanged observations do not need another registration.
 
 ## Coordinate runtime resources
 

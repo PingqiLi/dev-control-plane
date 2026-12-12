@@ -1,4 +1,6 @@
 """Repository bindings and the worker for a single explicitly awaited local delivery."""
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -97,21 +99,41 @@ def start_local_worker(db, pid, oid):
                      start_new_session=True)
 
 
+def run_local_delivery(app, pid, oid):
+    """Drive one local operation, including deferrals, without claiming unrelated work."""
+    # Concurrent --wait invocations can refer to the same queued receipt. One
+    # zero-length sidecar holds independent, process-scoped byte-range locks.
+    # A crash releases its lock. The operation lease remains authoritative.
+    key = hashlib.sha256(f"{pid}\0{oid}".encode()).digest()
+    slot = int.from_bytes(key[:7], "big")
+    with Path(str(app.db.path.resolve()) + ".local-delivery").open("a+b") as handle:
+        try:
+            fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, slot, os.SEEK_SET)
+        except (BlockingIOError, PermissionError):
+            return  # POSIX lock contention may report EAGAIN or EACCES.
+        pool = WorkerPool(app, concurrency=1)
+        try:
+            while (operation := app.ops.get(pid, oid)).state == "queued":
+                delay = operation.available_at - time.time()
+                if delay > 0:
+                    # Poll only the receipt. A holder release can move the
+                    # availability time forward before the fallback timer.
+                    time.sleep(min(2.0, delay))
+                    continue
+                if not pool.run_once(worker_id=f"local-{os.getpid()}", run_maintenance=False,
+                                     project_id=pid, operation_id=oid):
+                    time.sleep(0.5)
+                # run_once means an attempt ran. A path wait returns to queued.
+        finally:
+            app.workspaces.drain_warm_pool()
+
+
 if __name__ == "__main__":
     from argparse import Namespace
     from .main import _build_local_app
 
     db, pid, oid = sys.argv[1:]
-    app = _build_local_app(Namespace(command="worker", db=Path(db)))
-    pool = WorkerPool(app, concurrency=1)
-    try:
-        while app.ops.get(pid, oid).state == "queued":
-            if pool.run_once(worker_id=f"local-{os.getpid()}", run_maintenance=False,
-                             project_id=pid, operation_id=oid):
-                break
-            time.sleep(0.5)
-    finally:
-        app.workspaces.drain_warm_pool()
+    run_local_delivery(_build_local_app(Namespace(command="worker", db=Path(db))), pid, oid)
 
 
 def contract_advisory(client, project, task_id):
