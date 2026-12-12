@@ -30,6 +30,7 @@ from typing import Any
 
 from .remote_matching import _normalize_repo_url, match_urls
 from .hints import ack_command, task_command
+from .contract_snapshot import snapshot as interface_snapshot
 
 
 DEFAULT_CANONICAL_REMOTE = "canonical-local"
@@ -1463,6 +1464,7 @@ def write_local_claim_state(
     claimed_at: float | None = None,
     owner_thread: str | None = None,
     acked_spec_rev: int = 1,
+    interfaces: dict | None = None,
     cwd: Path | None = None,
 ) -> Path | None:
     """Best-effort persist active claim pointer inside the current worktree's git dir."""
@@ -1484,8 +1486,12 @@ def write_local_claim_state(
                 current = load_json_dict(claim_path)
             except ValueError:
                 current = {}
-            if _claim_identity(current) == _claim_identity(payload) and current.get("last_notified_review_fingerprint"):
-                payload["last_notified_review_fingerprint"] = current["last_notified_review_fingerprint"]
+            if _claim_identity(current) == _claim_identity(payload):
+                for key in ("last_notified_review_fingerprint", "interface_snapshot"):
+                    if current.get(key):
+                        payload[key] = current[key]
+            if interfaces and "interface_snapshot" not in payload:
+                payload["interface_snapshot"] = interface_snapshot(interfaces)
             atomic_write_json(claim_path, payload)
         return claim_path
     except Exception:
@@ -1540,7 +1546,8 @@ def bind_task_claim(
         return None
     notes = task.get("notes") or task.get("context") or {}
     return write_local_claim_state(
-        project_id, tid, token, cwd=repo, claimed_at=task.get("claimed_at", notes.get("claimed_at")),
+        project_id, tid, token, cwd=repo, interfaces=task.get("interface_contracts"),
+        claimed_at=task.get("claimed_at", notes.get("claimed_at")),
         owner_thread=task.get("owner_thread") or notes.get("last_owner_thread"),
         acked_spec_rev=task.get("acked_spec_rev") or notes.get("claim_spec_rev") or notes.get("spec_rev") or 1,
     )

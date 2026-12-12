@@ -7,6 +7,7 @@ from typing import Any
 from ..review_policy import review_post_land_cfg
 from ..projects import ProjectRegistry
 from ..schema import loads_strict_json, sha256_json
+from .interface_contracts import interface_view
 from .fsm import get_blocked_since, get_effective_block_kind, get_escalation_kind, get_escalation_source
 from .models import TASK_CONTEXT_TEXT_LIMIT, TaskRecord, build_spec_status, spec_thin_warning
 
@@ -310,6 +311,7 @@ class TaskBoardViewsMixin:
         task = self.get(project_id, task_id)
         dep_summaries: dict[str, Any] = {}
         with self.db.read() as conn:
+            interfaces = interface_view(conn, task) if author_view else None
             for dep_id in task.depends_on:
                 drow = conn.execute(
                     "SELECT state, title, context_json FROM tasks WHERE project_id = ? AND task_id = ?",
@@ -406,6 +408,8 @@ class TaskBoardViewsMixin:
                 l for l in self.active_leases(project_id) if l["task_id"] != task_id
             ],
         }
+        if interfaces is not None:
+            packet["interface_contracts"] = interfaces
         if self.land_checklist is not None:
             packet["land_checklist"] = self.land_checklist(task)
         if full or not author_view:

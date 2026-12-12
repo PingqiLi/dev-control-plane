@@ -50,3 +50,26 @@ dcp msg wait --reply-to <MESSAGE_ID> --kind reply --timeout 60
 ```
 
 The opt-in consumer uses an `AgentIdentity` with a stable session ID for its project, host, harness and model. Each matching request starts a fresh read-only model invocation. Its original `message_id` determines the reply ID, so a repeated settlement cannot publish a duplicate answer. The default `--max-hops 3` bounds the reply chain. [Harness configuration](../extending/harnesses.md)
+
+## Check interfaces before parallel edits
+
+Two tasks can own different files and still disagree about a shared response.
+The producer can declare `--label provides:report@v2`, and the client can declare
+`--label consumes:report@v2`. Use the same exact interface name and version
+on both tasks. In each hard criterion, name the real entry point and the shared
+contract test, for example `tests/report.py`, in backticks. Exercise both the
+normal response and a missing field from each end.
+
+After claiming, inspect `interface_contracts` in `dcp task context --id <TASK_ID>`. A version
+mismatch or two active producers calls for a conversation. Review the suggested
+`contact` command before sending it, then agree on the expected response and
+run the same test against the candidate. If the client cannot proceed until the
+producer ships, record a task dependency. A matching version only compares
+declarations. It cannot establish test coverage or reserve a path.
+
+The advisory view examines up to 256 open tasks and 256 recent audit events
+in this project, keeping up to 16 related entries and the latest observed
+completed provider per interface. Missing providers, malformed declarations or
+truncated results require manual confirmation. A bound checkout remembers the
+first observed interface snapshot for that claim. Refreshing context does not
+acknowledge a change. A new claim starts a separate baseline.

@@ -36,6 +36,9 @@ def claim_worktree(args, pid, resp, client, emit):
         if not bind_task_claim(pid, task, cwd=path, explicit=True):
             raise ValidationError(f"could not bind claim to {path}")
         context = read_author_packet(client.request, pid, args.task_id)
+        if context.get("interface_contracts"):
+            if context.get("claim_token") != task["claim_token"] or not bind_task_claim(pid, context, cwd=path, explicit=True):
+                raise ValidationError("could not bind interface snapshot to this claim")
         author_hints(args, pid, context)
     except (*BOUNDARY_ERRORS, RuntimeError, subprocess.SubprocessError) as exc:
         release = task_command(args, pid, args.task_id, "requeue", "--claim-token", task["claim_token"])
