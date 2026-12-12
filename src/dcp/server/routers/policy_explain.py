@@ -1,6 +1,7 @@
 """Explain the plan on the same host and plugin registry that execute it."""
 
 import subprocess
+from itertools import islice
 
 from .compound import attach_author_compound_lessons
 
@@ -9,7 +10,9 @@ from ...core.errors import ValidationError
 from ...core.policy import effective_config
 from ...core.review_policy import candidate_reviewer_config, gated_review_route, public_review_settings, review_post_land_cfg, review_route
 from ...core.schema import check_safe_relpath, loads_strict_json
-from ...core.tasks.models import paths_overlap
+from ...core.tasks.models import is_shared_non_exclusive_path, paths_overlap
+from ...core.tasks.path_reservations import _PathReservations
+from ...core.tasks.path_scope import find_paths_outside_owned, path_capabilities, resolve_path_scope_policy, sensitive_path
 from ...core.tasks.path_inputs import candidate_paths
 from ...core.tasks.verification_plan import verification_plan
 from ...core.verify_policy import VerificationSkipped, matching_commands, require_selected_commands, string_list, validate_verify, verify_executor
@@ -65,7 +68,59 @@ def explain_policy(spec, plugin, query):
     return _plan(spec, plugin, files, {"task_id": "(explain)", "labels": labels}, "changed_files")
 
 
-def preview_task_checks(spec, plugin, task, packet, query):
+def _preview_paths(spec, task, evidence, raw, query, db):
+    """A read-only prediction. Only Land may classify additions from authoritative Git."""
+    indexes = loads_strict_json(query["added_indices"]) if "added_indices" in query else None
+    if "added_indices" in query and (
+        not isinstance(indexes, list) or len(indexes) > len(raw)
+        or any(type(i) is not int or not 0 <= i < len(raw) for i in indexes)
+        or len(set(indexes)) != len(indexes) or len(raw) != len(evidence.paths)
+    ):
+        raise ValidationError("added_indices must be distinct indexes into a unique candidate path list")
+    files = evidence.paths
+    added = {files[i] for i in indexes or ()}
+    plan = task.planned_paths
+    policy = resolve_path_scope_policy(spec.config)
+    caps = path_capabilities(spec.config)
+    known = bool(indexes is not None and evidence.base_sha and evidence.commit_sha and db is not None)
+    advice = {"version": 1, "mode": caps["mode"], "automatic_delivery": caps["automatic_delivery"],
+              "authoritative": False, "inputs_complete": known}
+    blocked = set()
+    if db is not None and files:
+        with db.read() as conn:
+            conn.execute("BEGIN")
+            leases = _PathReservations(conn, spec.project_id, excluding=task.task_id)
+            conflicts = [{"path": p, "holder_task_id": tid} for p, _, tid, _ in islice(
+                leases.delivery_conflicts(files, added, plan), 17)]
+        if len(conflicts) > 16:
+            advice["conflicts_truncated"] = True
+            advice["inputs_complete"] = known = False
+        if conflicts:
+            advice["conflicts"] = conflicts[:16]
+            blocked.update(item["path"] for item in conflicts)
+    denied = set(find_paths_outside_owned(files, plan, added_paths=added, policy=policy))
+    for path in files:
+        if sensitive_path(path, policy):
+            advice.setdefault("protected", []).append(path)
+        if is_shared_non_exclusive_path(path, shared_patterns=plan):
+            continue
+        if not known:
+            key = "unknown"
+        elif path in denied:
+            key = "requires_declaration"
+        elif path in blocked:
+            continue
+        elif caps["automatic_delivery"]:
+            key = "automatic"
+        elif policy.mode == "legacy" and path in added and plan:
+            key = "new_file_exception"
+        else:
+            key = "unknown"
+        advice.setdefault(key, []).append(path)
+    return advice
+
+
+def preview_task_checks(spec, plugin, task, packet, query, *, db=None):
     """Project only. A preview is not a recorded exposure or a delivery attempt."""
     raw = loads_strict_json(query.get("files", "null"))
     if not isinstance(raw, list) or len(raw) > 1000:
@@ -73,6 +128,9 @@ def preview_task_checks(spec, plugin, task, packet, query):
     evidence = candidate_paths(raw, base_sha=query.get("base_sha"), commit_sha=query.get("commit_sha"))
     paths = evidence.paths
     checklist = _plan(spec, plugin, paths, task.to_dict(), "changed_files")["land_checklist"]
+    checklist["path_advisory"] = _preview_paths(spec, task, evidence, raw, query, db)
+    if checklist["path_advisory"].get("protected") and not checklist.get("protected_paths"):
+        checklist["summary"] = [line for line in checklist["summary"] if line != "未命中受保护路径"]
     checklist["path_evidence"] = evidence.as_dict(include_paths=False)
     checklist["verification_plan"] = verification_plan(task.acceptance, task.exploratory_acceptance, paths, checklist)
     packet["candidate_checklist"] = checklist

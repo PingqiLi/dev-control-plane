@@ -858,7 +858,7 @@ class TasksRouterMixin:
             ctx["dependency_resume"] = task_rec.context["dependency_resume"]
         if preview:
             self._authenticate(headers, "projects:read", pid)
-            preview_task_checks(proj.spec, self.plugins.get(proj.spec.adapter), task_rec, ctx, query)
+            preview_task_checks(proj.spec, self.plugins.get(proj.spec.adapter), task_rec, ctx, query, db=self.db)
         else:
             attach_author_compound_lessons(ctx, proj.spec, task_rec, author_view=author_view, db=self.db)
         pre_cfg = resolve_pre_land(proj.spec.config) if ctx["land_checklist"].get("available", True) else {}

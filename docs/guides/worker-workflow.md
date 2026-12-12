@@ -100,3 +100,26 @@ affected interface with its owner and rerun the shared test. If the target
 diverged, integrate it before previewing again. The output includes a separate
 precheck command for use once the candidate is available on the server.
 Selection and earlier passing checks cannot prove coverage of this candidate.
+
+
+### Respond to a preview or delivery result
+
+The candidate checklist includes `path_advisory` when Core supports it.
+`outside_declared_scope` remains available for diagnostics. Ordinary adaptive
+changes need no manual lock adjustment. Check any new tests, card references
+or interface warnings. If a declaration is required, confirm the plan with
+the task owner. Protected files still require project authorization. When
+the server lacks path details, check the current project guide. Only Land
+checks the authoritative Git changes and active reservations.
+
+| Result | Next action |
+| --- | --- |
+| Path wait or client timeout | Track the same operation with `dcp status --project <PROJECT_ID> --operation <OP_ID>`. Do not submit a duplicate. |
+| Target branch advanced | Wait for the server recheck. If the receipt requests a rebase, update the branch in the original worktree. |
+| Merge conflict | The current author reconciles both changes, tests the result and submits a new commit. |
+| Reproducible review finding | Check the current claim and frozen checklist. Reproduce the issue, repair it and rerun the affected checks before resubmitting. |
+| Infrastructure failure | Diagnose the failing service first. Retry within budget after recovery. Stop identical retries without new evidence and leave a resume point. |
+| Uncertain result | Confirm the external effect before reconciling the original receipt. Do not replay the write. |
+| Incompatible requirements or missing authority | Request a decision with evidence and options. Keep existing arbitration and mandatory human signoff intact. |
+
+A repeated error alone does not require an operator decision. Other ready tasks can proceed independently.

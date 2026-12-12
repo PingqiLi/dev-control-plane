@@ -57,6 +57,19 @@ def _path_scope_rule(config):
             "shared reservations are excluded.")
 
 
+def _recovery_rule(commands):
+    return (
+        f"Check `{commands['status_operation']}` after a wait timeout or a path wait. Track the existing operation. "
+        "When the base advances, let Core recheck and update the branch if required. "
+        "Resolve merge conflicts in the original worktree, preserving both changes. Reproduce review findings, "
+        "repair the checklist and retest before submitting a new commit. For infrastructure failures, retry only "
+        "after recovery and within budget. Stop identical retries without new evidence and record a resume point. "
+        "Escalate only unresolved requirements, authorization or mandatory signoff. For rework_arbitration read the "
+        "current decision_id. For an uncertain operation verify external side effects, then settle the observed "
+        f"version with `{commands['resolve']}`."
+    )
+
+
 def _summary_language_meta(config):
     proj_lang = resolve_project_summary_language(config)
     comp_lang = resolve_compound_summary_language(config)
@@ -179,9 +192,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
                      f"Run `{commands['land']}`. Without --wait, exit 0 for HTTP 202 only confirms enqueue. "
                      "Check operation.state and task_completion.state (done or awaiting_acceptance). "
                      "On timeout retain and run follow_up_command.")
-    recovery_rule = ("Escalate task ambiguity with task escalate. For rework_arbitration read the current decision_id "
-                     f"and choose the corresponding task decision action. For an uncertain operation, run `{commands['status_operation']}`, "
-                     f"verify external side effects, then settle the observed version with `{commands['resolve']}`.")
+    recovery_rule = _recovery_rule(commands)
     prefix_summary = (
         ", ".join(f"`{it['label']}`->`{it['prefix']}`" for it in category_labels)
         if category_labels

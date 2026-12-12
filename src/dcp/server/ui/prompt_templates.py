@@ -48,9 +48,19 @@ def _path_instruction(capabilities):
     if caps.get("mode") == "strict":
         return "修改和新增文件都要在声明的 `paths` 范围内。"
     if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True:
-        return ("按任务需要修改相关文件，`paths` 可为空。DCP 在交付时自动检查，受保护路径仍须授权。"
-                "等锁期间无需重复提交。遇到合并冲突，请保留双方改动，复测后重新交付。")
+        return "按任务需要修改相关文件，`paths` 可为空。DCP 在交付时自动检查，受保护路径仍须授权。"
     return "参考任务的 `paths`，按项目指南核对允许修改与新增文件的范围。"
+
+
+def _recovery_instruction(pid):
+    return (
+        f"查看 `dcp status --project {pid} --operation <OP_ID>`。等锁或等待超时跟踪原操作，勿重复提交。"
+        "结果未明（`uncertain`）先核实外部效果，再按原回执处理。\n"
+        "   - 主干推进后先看自动复查结果。要求更新时同步主干。内容冲突由当前作者在原工作树整合双方改动。"
+        "可复现的返工按问题清单修复，复测后提交新版本。\n"
+        "   - 基础设施故障先排查，恢复后按预算重试。相同错误且无新证据时停止重试，记录恢复点，继续其他可做任务。"
+        "仅需求矛盾、缺少授权或必须人工签收时请求决策。已有仲裁沿用原决策单。"
+    )
 
 
 def _read_only_prompt(pid, task_id=""):
@@ -107,7 +117,7 @@ def build_worker_prompt(
         else ""
     )
     preland_line = (
-        "\n   - 若合入前预审返回返工意见，先在同分支修复、复测后再执行 `dcp land --wait`。"
+        "\n   - 合入前预审返回返工意见时，先核对当前认领和冻结问题。"
         if has_pre_land_review
         else ""
     )
@@ -138,7 +148,8 @@ def build_worker_prompt(
         f"{land_line}\n"
         f"   - 确认 `operation.state == \"succeeded\"` 且任务流转为 `done` 或 `awaiting_acceptance`。{preland_line}\n\n"
         f"4. 遇阻规范上报（禁止猜测需求或越界修改；操作已领取任务时必须携带本 Worker `task claim` 回执中的 `task.claim_token`，防止陈旧会话误伤其他 Worker 接管的任务）\n"
-        f"   - 歧义/方案取舍/重试仍失败：`dcp task escalate --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\"`。\n"
+        f"   - {_recovery_instruction(pid)}\n"
+        f"   - 需要新决策时执行 `dcp task escalate --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\"`。\n"
         f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"` 挂起并释放路径锁。"
     )
 
@@ -345,7 +356,7 @@ def build_goal_prompt(
         else ""
     )
     preland_line = (
-        "\n- 预审返工：若合入前预审返回返工意见，先在同分支修复复测再重新执行 `dcp land --wait`。"
+        "\n- 合入前预审返回返工意见时，先核对当前认领和冻结问题。"
         if has_pre_land_review
         else ""
     )
@@ -364,7 +375,8 @@ def build_goal_prompt(
         f"## 3. Controller（调度与 Multi-Agent 并行执行）\n"
         f"{controller_scope_line}\n"
         f"- 只要{fanout_scope}存在多项可并行的 `ready` 任务，并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。\n"
-        f"- 每次通过 `{land_cmd}` 合入后，持续追踪直至验证与独立验收全部流转为 `done`；若出现打回或失败立即归因修复，形成闭环。\n\n"
+        f"- 每次通过 `{land_cmd}` 合入后，跟踪验证和独立验收至 `done`。\n"
+        f"- {_recovery_instruction(pid)}\n\n"
         f"## 4. Constraints（运行约束）\n"
         f"- 严格遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`。{_path_instruction(path_capabilities)}严禁直接推送受保护分支 `{branch}`。"
         f"{compound_line}{catalog_line}{preland_line}\n"
@@ -373,7 +385,7 @@ def build_goal_prompt(
         f"  - **已领取任务（claimed）**：须由持有该任务的 Worker 携带其 `task claim` 回执中的 `task.claim_token` 执行：\n"
         f"    - 升级决策：`dcp task escalate --project {pid} --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\"`\n"
         f"    - 外部阻塞：`dcp task block --project {pid} --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"`\n"
-        f"  - **未领取任务的协调升级（unclaimed）**：需求歧义、方案取舍或人工签收门禁可直接不带 `--claim-token` 执行 `dcp task escalate --project {pid} --id <TASK_ID> --reason \"<原因>\" --question \"<问题>\"`（附证据、所需动作与恢复点），同时继续推进其他无阻塞并行任务。\n\n"
+        f"  - **未领取任务的协调升级（unclaimed）**：仅在需求矛盾、授权缺失或人工签收需要新决策时，才可不带 `--claim-token` 执行 `dcp task escalate --project {pid} --id <TASK_ID> --reason \"<原因>\" --question \"<问题>\"`（附证据、所需动作与恢复点），同时继续推进其他无阻塞并行任务。\n\n"
         f"## 5. Termination（终止条件）\n"
         f"仅在以下任一可验证条件满足时停止并输出终态报告：\n"
         f"{term_a}\n"
