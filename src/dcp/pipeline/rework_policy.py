@@ -43,8 +43,47 @@ def _prior_issues(ctx, prior, closed):
     return known, _count(blockers)
 
 
+def _repair_observation(ctx, inputs, *, known, current, closed, remaining, count, limit, rounds, signoff):
+    """Report the shadow result even when the legacy policy still owns the action."""
+    previous = ctx.get("review_feedback") or {}
+    baseline = ((previous.get("rework_decision") or {}).get("repair") or {}).get("scope_sha256")
+    used = inputs["spent"] or _count(ctx.get("auto_converge_rounds_used")) > 0
+    introduced = current - known
+    if count < limit:
+        reason = "within_budget"
+    elif signoff:
+        reason = "signoff_required"
+    elif used:
+        reason = "family_budget_exhausted"
+    elif not rounds:
+        reason = "no_extra_round"
+    elif not baseline or baseline != inputs["scope_sha256"]:
+        reason = "scope_changed_or_unknown"
+    elif not inputs["head"] or not previous.get("commit_sha") or inputs["head"] == previous["commit_sha"]:
+        reason = "unchanged_or_missing_candidate"
+    elif inputs["risk"] or any(f.get("requires_authorization") or f.get("severity") != "major" or f.get("scope") not in (
+            "previous_finding", "core_ac", "direct_regression") for f in remaining):
+        reason = "risk_or_unknown_scope"
+    elif not known or not current or not known.intersection(closed) or known - current - closed:
+        reason = "no_evidenced_progress"
+    elif introduced:
+        if known.issubset(closed) and current.issubset(inputs["confirmed_regressions"]):
+            reason = "corroborated_regression"
+        else:
+            reason = "unconfirmed_replacement"
+    elif current < known and current.issubset(inputs["reproduced"]):
+        reason = "verified_subset"
+    else:
+        reason = "unverified_remaining"
+    eligible = reason in ("verified_subset", "corroborated_regression")
+    granted = inputs["mode"] == "enabled" and eligible
+    return {"mode": inputs["mode"], "scope_sha256": inputs["scope_sha256"],
+            "root_task_id": inputs["root_task_id"], "family_key": inputs["family_key"], "reason": reason, "eligible": eligible,
+            "granted": granted, "remaining": int(not used and not granted and rounds > 0)}
+
+
 def decide_rework(ctx, *, prior, closed, remaining, reported, count, limit, extra_rounds,
-                  auto_lock, allow_split, needs_signoff, legacy_blockers=None):
+                  auto_lock, allow_split, needs_signoff, legacy_blockers=None, repair=None):
     """Classify evidence separately from permissions. Never authorizes landing."""
     current = {f["finding_id"] for f in remaining if f.get("finding_id")}
     closed = closed - current
@@ -56,6 +95,14 @@ def decide_rework(ctx, *, prior, closed, remaining, reported, count, limit, extr
     fallback = blockers if legacy_blockers is None else legacy_blockers
     progressing = bool(current) and current < known if known else 0 < fallback < previous_blockers
     extra = count >= limit and progressing and used < extra_rounds
+    observation = None
+    legacy_extra = extra
+    if repair is not None:
+        observation = _repair_observation(ctx, repair, known=known, current=current, closed=closed,
+                                          remaining=remaining, count=count, limit=limit, rounds=extra_rounds,
+                                          signoff=needs_signoff)
+        if repair["mode"] == "enabled":
+            extra = observation["granted"]
     can_split = not blockers and not needs_signoff and _count(ctx.get("rework_chain_depth")) < 2
     updates = {}
     if prior or auto_lock or extra:
@@ -69,6 +116,9 @@ def decide_rework(ctx, *, prior, closed, remaining, reported, count, limit, extr
         action, reason = "converging_rework", "shrinking_checklist" if known else "fewer_blockers"
         updates.update(lock_rework_rounds=_count(ctx.get("lock_rework_rounds")) + 1,
                        auto_converge_rounds_used=used + 1)
+    elif legacy_extra:
+        # Declining a retry must never turn what used to be a rejection into an automatic merge.
+        action, reason = "arbitrate", observation["reason"]
     elif allow_split and can_split and findings:
         action, reason = "split", "eligible_followup"
     else:
@@ -83,4 +133,9 @@ def decide_rework(ctx, *, prior, closed, remaining, reported, count, limit, extr
         "extra_rounds": extra_rounds, "blockers": blockers, "majors": majors,
         "signoff_required": needs_signoff, "split_enabled": allow_split,
     }
+    if observation is not None:
+        observation["next_action"] = action
+        record["repair"] = observation
+        if observation["granted"]:
+            record["reason"] = observation["reason"]
     return ReworkDecision(action, can_split, blockers, majors, previous_blockers, updates, record)

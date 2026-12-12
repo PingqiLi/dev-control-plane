@@ -43,6 +43,7 @@ from dcp.pipeline.review_policy import (
     pre_land_repo_path,
 )
 from dcp.pipeline.wake import build_rework_wake_event
+from dcp.server.services.repair_budget import consume_repair, repair_inputs
 from dcp.server.services.task_notifications import enqueue_task_operator_notification
 
 
@@ -417,6 +418,7 @@ def evaluate_pre_land_reject_settlement(
     policy: dict[str, Any],
     plugin: Any | None = None,
     allow_auto_split: bool = True,
+    repair=None,
 ) -> dict[str, Any]:
     """Evaluate unified max-reject circuit breaker, converging round, auto-split, and arbitration for pre-land gated rejects."""
     tid = task.task_id
@@ -443,7 +445,7 @@ def evaluate_pre_land_reject_settlement(
         remaining=remaining_list, reported=findings, count=rej_count, limit=max_rejects,
         extra_rounds=auto_converge_extra_rounds,
         auto_lock=review_post_land_cfg(spec.config).get("auto_lock_on_first_reject", True),
-        allow_split=auto_split_enabled, needs_signoff=needs_signoff,
+        allow_split=auto_split_enabled, needs_signoff=needs_signoff, repair=repair,
     )
     feedback = updates["review_feedback"]
     feedback["rework_decision"] = decision.record
@@ -603,7 +605,10 @@ def apply_pre_land_reject(app, conn, spec, task, op, report, now, *, allow_auto_
             pass
     settlement = evaluate_pre_land_reject_settlement(
         spec, task, evidence, updates, policy=policy, plugin=plugin, allow_auto_split=allow_auto_split,
+        repair=repair_inputs(app, conn, spec, task, evidence, policy, head=evidence["commit_sha"],
+                             runs=evidence.get("reviewer_runs"), profile=evidence.get("review_profile")),
     )
+    consume_repair(app, conn, task, updates["review_feedback"])
     updates.update(settlement.get("extra_updates", {}))
     if task.context.get("pre_land_auto_split_ready") is not None:
         updates["pre_land_auto_split_ready"] = None

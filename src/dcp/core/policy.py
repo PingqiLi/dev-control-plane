@@ -77,6 +77,8 @@ def validate_policy(config, provider, adapter):
     acceptance = review_post_land_cfg(config)
     if "enabled" in acceptance:
         require(type(acceptance["enabled"]) is bool, "review.post_land.enabled must be a boolean")
+    require(acceptance.get("bounded_repair", "off") in ("off", "shadow", "enabled"),
+            "review.post_land.bounded_repair must be off, shadow or enabled")
     _validate_reviewer_catalog(acceptance)
     candidate = candidate_reviewer_config(config)
     if candidate is not config:

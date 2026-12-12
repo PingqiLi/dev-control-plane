@@ -17,6 +17,7 @@ from dcp.pipeline.rework_policy import decide_rework
 from dcp.pipeline.goal_catalog import resolve_catalog_item_bindings
 from dcp.pipeline.milestone_views import evaluate_task_acceptance_rule, has_acceptance_rules
 from dcp.server.services.acceptance_service import _reject_requires_signoff, _remaining_rework_findings
+from dcp.server.services.repair_budget import consume_repair, repair_inputs
 from dcp.server.services.task_notifications import (
     enqueue_task_operator_notification,
     suppress_task_operator_notifications,
@@ -514,94 +515,92 @@ class ReviewedTask:
                 batch.proj.spec, task, completion_alignment(task, batch.all_tasks_by_id, batch.live_al_map),
                 batch.manual_tasks_set, batch.signoff_set, batch.plugin,
             )
-            decision = decide_rework(
-                task.context, prior=set(frozen), closed=closed_ids, remaining=list(remaining.values()),
-                reported=self.findings, count=self.rej_count, limit=batch.max_rejects,
-                extra_rounds=batch.auto_converge_extra_rounds,
-                auto_lock=batch.auto_lock_on_first_reject and bool(remaining),
-                allow_split=batch.auto_split_on_non_blocking_max_rejects, needs_signoff=needs_signoff,
-                legacy_blockers=self.finding_blocker_cnt,
-            )
-            self.review_record["rework_decision"] = decision.record
-            if meta["review_profile"] == "code_strict":
-                attach_diagnosis(task, self.review_record, self.res, decision.record, finding_fingerprint)
-            blocker_cnt, major_cnt = decision.blockers, decision.majors
-            lock_updates = decision.updates
-            reject_updates = {
-                "last_acceptance_review": self.review_record,
-                "review_feedback": self.review_record,
-                "review_reject_count": self.rej_count,
-                "first_reject_at": task.context.get("first_reject_at") or batch.ts,
-                "rework_priority": True,
-                "acceptance_infra_backoff": None,
-            }
-            if decision.action in ("rework", "converging_rework"):
-                with app.db.write() as conn:
-                    board = transaction_tasks(app, conn)
-                    check_rework_snapshot(app, task, board.get(pid, tid))
+            with app.db.write() as conn:
+                board = transaction_tasks(app, conn)
+                check_rework_snapshot(app, task, board.get(pid, tid))
+                decision = decide_rework(
+                    task.context, prior=set(frozen), closed=closed_ids, remaining=list(remaining.values()),
+                    reported=self.findings, count=self.rej_count, limit=batch.max_rejects,
+                    extra_rounds=batch.auto_converge_extra_rounds,
+                    auto_lock=batch.auto_lock_on_first_reject and bool(remaining),
+                    allow_split=batch.auto_split_on_non_blocking_max_rejects, needs_signoff=needs_signoff,
+                    legacy_blockers=self.finding_blocker_cnt,
+                    repair=repair_inputs(app, conn, batch.proj.spec, task, self.res, batch.policy,
+                                         head=self.head_sha, runs=batch.body.get("reviewer_runs"), profile=meta["review_profile"]),
+                )
+                self.review_record["rework_decision"] = decision.record
+                consume_repair(app, conn, task, self.review_record)
+                if meta["review_profile"] == "code_strict":
+                    attach_diagnosis(task, self.review_record, self.res, decision.record, finding_fingerprint)
+                blocker_cnt, major_cnt = decision.blockers, decision.majors
+                lock_updates = decision.updates
+                reject_updates = {
+                    "last_acceptance_review": self.review_record,
+                    "review_feedback": self.review_record,
+                    "review_reject_count": self.rej_count,
+                    "first_reject_at": task.context.get("first_reject_at") or batch.ts,
+                    "rework_priority": True,
+                    "acceptance_infra_backoff": None,
+                }
+                if decision.action in ("rework", "converging_rework"):
                     board.update_task_context(pid, tid, reject_updates, now=batch.ts)
                     board.requeue_task(pid, tid, note=f"独立验收打回(#{self.rej_count}): {fb_text}", now=batch.ts)
                     board.update_task_context(pid, tid, {
                         "rework_priority": True, "rework_arbitration_meta": None, **lock_updates,
                     }, now=batch.ts)
-                batch.settlements[tid] = {"action": "requeued_for_rework", "reject_count": self.rej_count}
-                if lock_updates:
-                    batch.settlements[tid]["auto_locked_findings_count"] = len(remaining)
-                if decision.action == "converging_rework":
-                    batch.settlements[tid].update(
-                        action="requeued_for_converging_rework", prev_blocker_count=decision.previous_blockers,
-                        blocker_count=self.finding_blocker_cnt, auto_converge_rounds_used=lock_updates["auto_converge_rounds_used"],
-                        locked_findings_count=len(remaining),
+                    batch.settlements[tid] = {"action": "requeued_for_rework", "reject_count": self.rej_count}
+                    if lock_updates:
+                        batch.settlements[tid]["auto_locked_findings_count"] = len(remaining)
+                    if decision.action == "converging_rework":
+                        batch.settlements[tid].update(
+                            action="requeued_for_converging_rework", prev_blocker_count=decision.previous_blockers,
+                            blocker_count=self.finding_blocker_cnt, auto_converge_rounds_used=lock_updates["auto_converge_rounds_used"],
+                            locked_findings_count=len(remaining),
+                        )
+                elif decision.action == "split":
+                    if task.context.get("pending_split_settlement"):
+                        raise ConflictError(f"task {tid} has a different pending split settlement")
+                    self.review_record.update(
+                        auto_split_input=self.input_fp, findings=open_findings, major_count=major_cnt, blocker_count=blocker_cnt,
                     )
-            elif decision.action == "split":
-                if task.context.get("pending_split_settlement"):
-                    raise ConflictError(f"task {tid} has a different pending split settlement")
-                self.review_record.update(
-                    auto_split_input=self.input_fp, findings=open_findings, major_count=major_cnt, blocker_count=blocker_cnt,
-                )
-                with app.db.write() as conn:
-                    check_rework_snapshot(app, task, app.tasks.get(pid, tid, conn=conn))
                     app.tasks.update_task_context(pid, tid, reject_updates, now=batch.ts, conn=conn)
-                self.split_review = self.review_record
-            else:
-                recommend_accept_split = decision.can_split and major_cnt > 0
-                recommend_lock_rework = not recommend_accept_split
-                recommended_action = (
-                    "accept_and_split_followup" if recommend_accept_split else "lock_rework_checklist"
-                )
-                arb_meta = {
-                    "reject_count": self.rej_count,
-                    "blocker_count": blocker_cnt,
-                    "major_count": major_cnt,
-                    "finding_count": len(open_findings),
-                    "recommended_action": recommended_action,
-                }
-                arb_options = [
-                    {
-                        "id": "accept_and_split_followup",
-                        "action": "accept_and_split_followup",
-                        "label": "验收通过主单，并将剩余缺陷拆分为独立 P2 follow-up 任务",
-                        "detail": f"主单标记完成（含关联验收节点核销），剩余 {len(open_findings)} 项缺陷自动生成 P2 跟踪单",
-                        "recommended": recommend_accept_split,
-                    },
-                    {
-                        "id": "lock_rework_checklist",
-                        "action": "lock_rework_checklist",
-                        "label": "锁定当前缺陷清单放回 Ready 返工（仅验本清单与回归）",
-                        "detail": fb_text[:180],
-                        "recommended": recommend_lock_rework,
-                    },
-                    {
-                        "id": "requeue",
-                        "action": "requeue",
-                        "label": "按严格全量口径继续返工",
-                        "detail": "不锁定复审范围，放回 Ready 做全量返工",
-                        "recommended": False,
-                    },
-                ]
-                with app.db.write() as conn:
-                    board = transaction_tasks(app, conn)
-                    check_rework_snapshot(app, task, board.get(pid, tid))
+                    self.split_review = self.review_record
+                else:
+                    recommend_accept_split = decision.can_split and major_cnt > 0
+                    recommend_lock_rework = not recommend_accept_split
+                    recommended_action = (
+                        "accept_and_split_followup" if recommend_accept_split else "lock_rework_checklist"
+                    )
+                    arb_meta = {
+                        "reject_count": self.rej_count,
+                        "blocker_count": blocker_cnt,
+                        "major_count": major_cnt,
+                        "finding_count": len(open_findings),
+                        "recommended_action": recommended_action,
+                    }
+                    arb_options = [
+                        {
+                            "id": "accept_and_split_followup",
+                            "action": "accept_and_split_followup",
+                            "label": "验收通过主单，并将剩余缺陷拆分为独立 P2 follow-up 任务",
+                            "detail": f"主单标记完成（含关联验收节点核销），剩余 {len(open_findings)} 项缺陷自动生成 P2 跟踪单",
+                            "recommended": recommend_accept_split,
+                        },
+                        {
+                            "id": "lock_rework_checklist",
+                            "action": "lock_rework_checklist",
+                            "label": "锁定当前缺陷清单放回 Ready 返工（仅验本清单与回归）",
+                            "detail": fb_text[:180],
+                            "recommended": recommend_lock_rework,
+                        },
+                        {
+                            "id": "requeue",
+                            "action": "requeue",
+                            "label": "按严格全量口径继续返工",
+                            "detail": "不锁定复审范围，放回 Ready 做全量返工",
+                            "recommended": False,
+                        },
+                    ]
                     board.update_task_context(pid, tid, {
                         **reject_updates, **lock_updates, "rework_arbitration_meta": arb_meta,
                     }, now=batch.ts)
@@ -628,6 +627,7 @@ class ReviewedTask:
                         actor="acceptance",
                         now=batch.ts,
                     )
+            if decision.action == "arbitrate":
                 enqueue_task_operator_notification(app,
                     pid,
                     app.tasks.get(pid, tid),
