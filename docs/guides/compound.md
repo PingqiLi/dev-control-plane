@@ -24,6 +24,6 @@ After collection, read `roi_summary.prevention` in `dcp compound status`. The au
 
 ## Interpret domain-aware matches
 
-An optional [domain map](domain-map.md) lets the matcher distinguish services sharing a directory. A direct code anchor or explicit file takes precedence. The matcher checks each inherited directory match against that file's domain. Cross-domain evidence remains eligible. A sibling in the same mapped submodule may appear in the bounded list of extra references. Domain membership alone cannot trigger a check. Match details include the basis and paths.
+An optional [domain map](domain-map.md) lets the matcher distinguish services sharing a directory. A direct code anchor or explicit file takes precedence. The matcher checks each inherited directory match against that file's domain. Cross-domain evidence remains eligible. A sibling that extends a complete module name in the same mapped subdirectory can appear in extra references. For example, a check for export.py can be suggested on export_queue.py. An unrelated file in that folder receives no suggestion. Domain membership alone cannot trigger a check. Match details include the basis and paths.
 
 Directory and total card counts are descriptive. Routine review still runs on schedule, on volume, or when aging, broken or invalid cards or pending work warrant it. Compare mechanisms and verification checks before adding a card. For a unique equivalent pair, adoption targets the existing file so the worker can extend its evidence. Keep independent risks on the same code separate.

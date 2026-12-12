@@ -31,11 +31,14 @@ def test_shared_api_scope_and_exact_peer_evidence():
 
 
 def test_related_files_are_bounded_hints_and_never_bypass_eligibility():
-    card = replace(CARD, domain="a", applies_to_paths=("modules/jobs/worker/one.py",))
-    paths = ["modules/jobs/worker/two.py"]
+    card = replace(CARD, domain="a", applies_to_paths=("modules/jobs/worker/submit.py",))
+    paths = ["modules/jobs/worker/submit_queue.py"]
     result = match(paths, [card, card])
     assert not result["lessons"] and len(result["more_cards"]) == 1
     assert result["more_cards"][0]["match_basis"] == "same_module"
+    for name in ("login.py", "submitter.py", "submission.py", "cancel_queue.py", "other/submit.py"):
+        unrelated = match(["modules/jobs/worker/" + name], [card])
+        assert not unrelated["lessons"] and not unrelated["more_cards"]
     assert not match(["modules/jobs/other.py"], [card])["more_cards"]
     assert not match(paths, [card], excluded_card_ids={"card"})["more_cards"]
     assert not match(paths, [replace(card, status="draft")])["more_cards"]
