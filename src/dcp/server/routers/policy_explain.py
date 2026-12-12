@@ -8,6 +8,7 @@ from ...core.policy import effective_config
 from ...core.review_policy import candidate_reviewer_config, gated_review_route, public_review_settings, review_post_land_cfg, review_route
 from ...core.schema import check_safe_relpath, loads_strict_json
 from ...core.tasks.models import paths_overlap
+from ...core.tasks.verification_plan import verification_plan
 from ...core.verify_policy import VerificationSkipped, matching_commands, require_selected_commands, string_list, validate_verify, verify_executor
 from ...executors.acceptance_reviewer import (
     acceptance_batch_policy, configured_reviewers, is_manual_acceptance_task, resolve_reviewer_profiles,
@@ -62,7 +63,16 @@ def task_land_checklist(spec, plugin, task):
     packet = task.to_dict()
     paths = task.delivery_scope or task.owned_paths
     basis = "delivery_scope" if task.delivery_scope else "owned_paths" if paths else "no_paths_declared"
-    return _plan(spec, plugin, paths, packet, basis)["land_checklist"]
+    checklist = _plan(spec, plugin, paths, packet, basis)["land_checklist"]
+    # A legacy project without a selector already has the error in summary.
+    # Keep unattended author packets compact instead of repeating empty mappings.
+    if not spec.config.get("verify") and checklist["verification_status"] == "unavailable":
+        checklist["verification_plan"] = {"version": 1, "status": "unavailable"}
+    else:
+        checklist["verification_plan"] = verification_plan(
+            task.acceptance, task.exploratory_acceptance, paths, checklist,
+        )
+    return checklist
 
 
 def _reviewer_families(config, packet, *, pre_land):
