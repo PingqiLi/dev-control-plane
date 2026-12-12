@@ -80,9 +80,9 @@ _NAV_ICONS: dict[str, str] = {
         '<path d="M3 12.2A1.7 1.7 0 0 1 4.7 10.5H13"/></svg>'
     ),
     "settings": (
-        '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">'
-        '<circle cx="8" cy="8" r="2.2"/>'
-        '<path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9 11 5M5 11l-1.1 1.1"/></svg>'
+        '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round">'
+        '<path d="M6.7 1h2.6l.4 1.8 1.2.5 1.6-1 1.2 1.2-1 1.6.5 1.2 1.8.4v2.6l-1.8.4-.5 1.2 1 1.6-1.2 1.2-1.6-1-1.2.5-.4 1.8H6.7l-.4-1.8-1.2-.5-1.6 1-1.2-1.2 1-1.6-.5-1.2L1 9.3V6.7l1.8-.4.5-1.2-1-1.6 1.2-1.2 1.6 1 1.2-.5Z"/>'
+        '<circle cx="8" cy="8" r="2.2"/></svg>'
     ),
     "system": (
         '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" '
