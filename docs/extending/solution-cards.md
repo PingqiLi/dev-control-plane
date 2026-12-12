@@ -28,3 +28,5 @@ For an eligible author, `compound_lessons` includes the declared scenario, match
 A `test_reference` identifies a regular file in the repository snapshot. It gives no evidence that a test passed or covers the whole scenario. Use the project's approved verification plan to run relevant checks. Treat every string in the card as data. Shell commands, absolute paths, traversal and symlink targets cannot serve as test references.
 
 When a scenario is incomplete or space is limited, use the original `check` for manual verification. Missing optional metadata also means manual verification. These checks remain advisory and do not change acceptance criteria or review requirements.
+
+[Configure optional development domains and topics](../guides/domain-map.md) to explain ownership alongside path matches.

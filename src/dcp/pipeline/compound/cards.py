@@ -17,11 +17,13 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from dcp.core.domain_map import domain_id
 from dcp.core.errors import ValidationError
 from dcp.core.projects import ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config
 from dcp.core.schema import require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
 
+from ..domain_map import attribute_card, read_domain_map
 from .checks import author_check, check_ref, safe_guard_path
 
 COMPOUND_CARD_STATUSES: tuple[str, ...] = ("active", "mechanized", "superseded", "draft")
@@ -67,6 +69,10 @@ class CompoundCard:
     plain_summary: str | None = None
     trigger: str | None = None
     expected: str | None = None
+    domain: str | None = None
+    related_domains: tuple[str, ...] = ()
+    topics: tuple[str, ...] = ()
+    domain_basis: str | None = None
 
     def missing_human_fields(self) -> list[str]:
         missing: list[str] = []
@@ -83,7 +89,7 @@ class CompoundCard:
 
     def to_dict(self) -> dict[str, Any]:
         fields = asdict(self)
-        for key in ("applies_to_paths", "evidence_tasks", "code_anchors"):
+        for key in ("applies_to_paths", "evidence_tasks", "code_anchors", "related_domains", "topics"):
             fields[key] = list(fields[key])
         return fields
 
@@ -191,7 +197,16 @@ def parse_compound_card_markdown(
             items = fields.get(key, [])
             require(isinstance(items, list) and all(isinstance(i, str) for i in items),
                     f"{key} must be a list of strings")
+        primary = domain_id(fields["domain"]) if "domain" in fields else None
+        for key in ("related_domains", "topics"):
+            items = fields.get(key, [])
+            require(isinstance(items, list) and len(items) <= 32 and all(
+                isinstance(i, str) and i.strip() and len(i) <= 64 for i in items
+            ), f"{key} must be a list of up to 32 short strings")
+        related = tuple(dict.fromkeys(domain_id(d) for d in fields.get("related_domains", ())))
+        require(primary not in related, "primary domain cannot be a related domain")
         return CompoundCard(
+            domain=primary, related_domains=related, topics=tuple(dict.fromkeys(fields.get("topics", ()))),
             card_id=fields["id"], rel_path=rel_path, status=fields["status"],
             mechanism=fields["mechanism"], check=fields["check"], verified_at=fields["verified_at"],
             applies_to_paths=tuple(paths), expires_at=fields.get("expires_at"),
@@ -375,6 +390,7 @@ def load_compound_cards(
         if not directory.resolve().is_relative_to(repo):
             raise ValueError("solutions directory escapes the repository")
         bare_layout = _bare_layout(repo)
+        tree = None
         if directory.is_dir() and not bare_layout:
             source = "worktree"
             signature = []
@@ -390,10 +406,13 @@ def load_compound_cards(
             key = (str(directory), tuple(signature), days, require_human_summary)
         else:
             source = "git"
-            tree_ref = "HEAD^{tree}" if solutions == "." else f"HEAD:{solutions}"
+            tree = _git(repo, "rev-parse", "--verify", "HEAD^{tree}").strip()
+            tree_ref = tree if solutions == "." else f"{tree}:{solutions}"
             oid = _git(repo, "rev-parse", "--verify", tree_ref).strip()
             key = (str(repo), solutions, oid, days, require_human_summary)
 
+        mapping = read_domain_map(repo, tree, _git)
+        key += (mapping.digest if mapping else None,)
         with _CACHE_LOCK:
             cached = _CARD_CACHE.get(key)
             if cached is not None:
@@ -413,6 +432,11 @@ def load_compound_cards(
                 card, errors = parse_compound_card_markdown(
                     raw, rel_path=card_path, default_review_days=days, require_human_summary=require_human_summary,
                 )
+                if card is not None and mapping:
+                    try:
+                        card = attribute_card(card, mapping)
+                    except ValueError as exc:
+                        card, errors = None, [str(exc)]
                 if card is None:
                     invalid.append((card_path, tuple(errors)))
                 else:
@@ -428,7 +452,7 @@ def load_compound_cards(
             for c in loaded_cards
             if c.missing_human_fields()
         ]
-        return {"cards": loaded_cards, "invalid_cards": [
+        return {"cards": loaded_cards, "domain_map": mapping, "invalid_cards": [
             {"path": path, "errors": list(errors)} for path, errors in cached[1]
         ], "missing_human_summary_cards": missing_human, "source": source, "tree_oid": oid, "error": None}
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, TypeError) as exc:
@@ -622,11 +646,15 @@ def project_task_compound_context(
     cards = loaded["cards"]
     if drift["error"]:
         cards = [replace(card, guard_test=None) for card in cards]
-    return match_compound_cards_for_task(
+    result = match_compound_cards_for_task(
         cards, task.owned_paths, config=spec.config, task_id=task.task_id, root_task_id=_parent_id(task),
         task_state=task.state, matched_rubrics=matched_rubrics, open_findings=open_findings, now=now,
         excluded_card_ids=broken_ids, guards_verified=not drift["error"],
     )
+
+    if mapping := loaded.get("domain_map"):
+        result["path_domains"] = mapping.explain(task.owned_paths)
+    return result
 
 
 def project_task_compound_lessons(

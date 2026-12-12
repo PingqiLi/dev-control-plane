@@ -423,6 +423,8 @@ def _cards(args: argparse.Namespace, client: CliClient, project_id: str, project
         if paths:
             unique_paths = list(dict.fromkeys(paths))
             result["query_paths"] = unique_paths
+            if mapping := loaded.get("domain_map"):
+                result["path_domains"] = mapping.explain(unique_paths)
             result["match"] = match_compound_cards_for_task(loaded["cards"], unique_paths, config=config)
         failed = strict and bool(result["error"] or result["invalid_cards"] or drift.get("broken_anchor_cards"))
         return result, (1 if failed else 0)

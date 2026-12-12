@@ -90,6 +90,8 @@ def attach_author_compound_lessons(
         matched_rubrics=ctx.get("matched_rubrics") or (),
         open_findings=ctx.get("open_findings") or (),
     )
+    if "path_domains" in projected:
+        ctx["path_domains"] = projected["path_domains"]
     mounts = projected.get("mounts", [])
     ctx["compound_mount"] = {"count": len(mounts), "message": f"本次已自动挂载 {len(mounts)} 条避坑经验卡",
                              "cards": mounts}
@@ -161,6 +163,8 @@ class CompoundRouterMixin:
         if query.get("paths"):
             paths = [path.strip() for path in query["paths"].split(",") if path.strip()]
             result["query_paths"] = paths
+            if mapping := loaded.get("domain_map"):
+                result["path_domains"] = mapping.explain(paths)
             result["match"] = match_compound_cards_for_task(loaded["cards"], paths, config=config)
         return HttpResponse(200, result)
 
