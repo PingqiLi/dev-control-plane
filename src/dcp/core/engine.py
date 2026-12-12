@@ -136,6 +136,9 @@ class OperationEngine:
                     f"operation '{operation_id}' already exists with different specification"
                 )
 
+            if kind == "deliver" and authority.get("mode") == "declarative_land" and isinstance(payload, dict):
+                self._supersede_path_wait(conn, project_id, payload, ts)
+
             if kind == "patrol":
                 active_patrol = conn.execute(
                     "SELECT * FROM operations WHERE project_id = ? AND aggregate_key = ? AND kind = 'patrol' "
@@ -196,6 +199,132 @@ class OperationEngine:
                 (project_id, operation_id),
             ).fetchone()
         return self.row_to_op(row), True
+
+    @staticmethod
+    def _change_queued_wait(conn, pid, row, result, status, ts):
+        """Versioned wake or retirement. A duplicate signal cannot change a claimed attempt."""
+        queued = status == "ready"
+        result["path_wait"]["status"] = status
+        result.pop("path_conflict", None)
+        result["path_wait"]["blockers"] = []
+        if not queued:
+            result["error_code"] = f"path_wait_{status}"
+        changed = conn.execute(
+            "UPDATE operations SET state=?, available_at=?, version=version+1, result_inline=?, "
+            "cancel_requested=?, error=?, updated_at=? "
+            "WHERE project_id=? AND operation_id=? AND state='queued' AND version=?",
+            ("queued" if queued else "cancelled", ts, canonical_text(result), int(not queued), result.get("error_code"),
+             ts, pid, row["operation_id"], row["version"]),
+        )
+        return changed.rowcount == 1
+
+    @classmethod
+    def notify_path_release(cls, conn, pid, holder, ts):
+        """Called in the transaction releasing leases, before any new writer can take them."""
+        from .path_wait import generation, queued_waits, task_at
+        from .tasks.path_reservations import _PathReservations
+
+        for row, result in list(queued_waits(conn, pid)):
+            wait, tid = result["path_wait"], result["task_id"]
+            if tid == holder:
+                task = task_at(conn, pid, tid)
+                if not task or generation(task) != wait["owner_gen"] or not task.claim_token:
+                    cls._change_queued_wait(conn, pid, row, result, "cancelled", ts)
+                continue
+            if (wait["status"] != "waiting" or wait["deadline"] <= ts
+                    or not any(b["holder_task_id"] == holder for b in wait["blockers"])):
+                continue
+            reservations = _PathReservations(conn, pid, excluding=tid, now=ts)
+            if any(reservations.conflict([b["path"]]) or b["path"] in reservations.shared
+                   for b in wait["blockers"]):
+                continue
+            cls._change_queued_wait(conn, pid, row, result, "ready", ts)
+
+    def _supersede_path_wait(self, conn, pid, payload, ts):
+        from .path_wait import matches_claim, queued_waits, task_at
+
+        tid = payload.get("task_id")
+        if not tid:
+            return
+        for row, result in list(queued_waits(conn, pid, tid=tid)):
+            task = task_at(conn, pid, tid)
+            if not matches_claim(task, payload, ts) or task.claim_token != payload.get("claim_token"):
+                raise StaleClaimError("current claim required to replace a waiting delivery")
+            wait = result["path_wait"]
+            if (wait["commit_sha"] == payload.get("commit_sha")
+                    and wait["owner_gen"] == payload["expected_owner_gen"]):
+                raise ConflictError(f"delivery already waiting for paths: {row['operation_id']}")
+            self._change_queued_wait(conn, pid, row, result, "superseded", ts)
+
+    def defer_for_paths(self, op, *, paths, added_paths=(), now=None):
+        """Suspend this attempt without holding a worker, an aggregate or a merge lock."""
+        return self._path_wait(op, tuple(paths), tuple(added_paths), now, defer=True)
+
+    def recheck_path_wait(self, op, *, paths, added_paths=(), now=None):
+        """A result means already transitioned. None means continue normal delivery checks."""
+        return self._path_wait(op, tuple(paths), tuple(added_paths), now, defer=False)
+
+    def _path_wait(self, op, paths, added, now, *, defer):
+        from .path_wait import limit_receipt, superseded_before_wait, validate_wait, wait_result, yield_candidate
+        from .tasks import TaskBoard
+
+        pid, oid = op.project_id, op.operation_id
+        with self.db.write() as conn:
+            ts = time.time() if now is None else float(now)
+            lookup = "SELECT * FROM operations WHERE project_id=? AND operation_id=?"
+            row = conn.execute(lookup, (pid, oid)).fetchone()
+            if (not row or not op.claim_token or row["claim_token"] != op.claim_token
+                    or row["state"] not in ("running", "cancel_requested") or row["lease_until"] <= ts):
+                raise StaleClaimError("path wait requires a live operation claim")
+            if row["cancel_requested"]:
+                return self.finish_in_tx(conn, pid, oid, op.claim_token, outcome="cancelled",
+                                         packed_result=(None, None), error="cancelled_by_request", now=ts)
+            if row["version"] != op.version:
+                raise StaleClaimError("path wait operation version changed")
+            op = self.row_to_op(row)
+            try:
+                task, blockers = validate_wait(conn, op, paths, added, ts)
+            except StaleClaimError as exc:
+                result = {"delivered": False, "error_code": "path_wait_stale", "ownership_lost": True}
+                return self.finish_in_tx(conn, pid, oid, op.claim_token, outcome="failed",
+                                         packed_result=(canonical_text(result), None), error=str(exc), now=ts)
+            if superseded_before_wait(self.db, conn, op, task, ts):
+                result = {"delivered": False, "task_id": task.task_id, "error_code": "path_wait_superseded"}
+                return self.finish_in_tx(conn, pid, oid, op.claim_token, outcome="cancelled", now=ts,
+                                         packed_result=(canonical_text(result), None), error="path_wait_superseded")
+            prior = (op.result or {}).get("path_wait")
+            if not blockers and not defer and (not prior or prior["deadline"] > ts):
+                return None
+            result, available = wait_result(op, task, blockers, ts)
+            wait = result["path_wait"]
+            if wait["status"] == "timed_out":
+                return self.finish_in_tx(conn, pid, oid, op.claim_token, outcome="failed", now=ts,
+                                         packed_result=(canonical_text(result), None), error="path_wait_timeout")
+            conn.execute(
+                "UPDATE operations SET state='queued',version=version+1,claim_token=NULL,worker_id=NULL,"
+                "lease_until=NULL,available_at=?,result_inline=?,result_cas_sha256=NULL,error=NULL,updated_at=? "
+                "WHERE project_id=? AND operation_id=? AND version=? AND claim_token=?",
+                (available, canonical_text(result), ts, pid, oid, op.version, op.claim_token),
+            )
+            conn.execute("UPDATE execution_attempts SET state='cancelled',ended_at=?,error='deferred_for_paths' "
+                         "WHERE claim_token=? AND state='running'", (ts, op.claim_token))
+            self.db.append_audit(project_id=pid, entity_type="task", entity_id=task.task_id, action="task.path_wait",
+                                 actor="dcp", reason=wait["status"], now=ts, conn=conn,
+                                 diff={"operation_id": oid, "commit_sha": wait["commit_sha"],
+                                       "holders": [b["holder_task_id"] for b in blockers], "retry": wait["retries"]})
+            candidate = yield_candidate(conn, pid, task.task_id, ts) if blockers else None
+            if candidate:
+                _, loser, prefix, loser_row, receipt = candidate
+                TaskBoard(self.db).release_task_paths(
+                    pid, loser.task_id, claim_token=loser.claim_token, paths=[prefix], conn=conn, now=ts,
+                    reason=f"Break delivery wait cycle for {loser_row['operation_id']}", actor="dcp",
+                )
+                receipt["path_wait"]["yielded_paths"] = [prefix]
+                limit_receipt(receipt)
+                conn.execute("UPDATE operations SET result_inline=?,version=version+1,updated_at=? WHERE project_id=? "
+                             "AND operation_id=? AND state='queued' AND version=?",
+                             (canonical_text(receipt), ts, pid, loser_row["operation_id"], loser_row["version"]))
+            return self.row_to_op(conn.execute(lookup, (pid, oid)).fetchone())
 
     def get(self, project_id: str, operation_id: str) -> OperationRecord:
         with self.db.read() as conn:
@@ -590,7 +719,11 @@ class OperationEngine:
             if row is None:
                 raise NotFoundError(f"operation not found: {project_id}/{operation_id}")
             state = row["state"]
-            if state == "queued":
+            result = loads_strict_json(row["result_inline"]) if row["result_inline"] and state == "queued" else None
+            if (state == "queued" and isinstance(result, dict) and isinstance(result.get("path_wait"), dict)
+                    and result["path_wait"].get("version") == 1):
+                self._change_queued_wait(conn, project_id, row, result, "cancelled", ts)
+            elif state == "queued":
                 conn.execute(
                     "UPDATE operations SET state = 'cancelled', cancel_requested = 1, "
                     "version = version + 1, updated_at = ? "

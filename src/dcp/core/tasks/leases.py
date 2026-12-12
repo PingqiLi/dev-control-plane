@@ -713,6 +713,7 @@ class TaskLeasesMixin:
         reason: str | None = None,
         actor: str = "agent",
         now: float | None = None,
+        conn: Connection | None = None,
     ) -> tuple[TaskRecord, list[str]]:
         """Surrender reservations for this claim while retaining its approved delivery scope."""
         check_text(claim_token, "claim_token", allow_whitespace=False)
@@ -722,7 +723,7 @@ class TaskLeasesMixin:
         clean_reason = str(reason or "").strip()[:500] or "Claiming agent released finished paths"
         ts = time.time() if now is None else float(now)
 
-        with self.db.write() as conn:
+        with (self.db.write() if conn is None else nullcontext(conn)) as conn:
             row = conn.execute(
                 "SELECT * FROM tasks WHERE project_id = ? AND task_id = ?",
                 (project_id, task_id),
@@ -1003,6 +1004,9 @@ class TaskLeasesMixin:
                     "UPDATE tasks SET context_json = ?, updated_at = ? WHERE project_id = ? AND task_id = ?",
                     (canonical_text(ctx), ts, project_id, task_id),
                 )
+                from ..coordination import CoordinationStore
+
+                CoordinationStore.notify_released(conn, project_id, task_id, ts)
                 row = conn.execute(
                     "SELECT * FROM tasks WHERE project_id = ? AND task_id = ?",
                     (project_id, task_id),

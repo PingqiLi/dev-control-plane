@@ -283,6 +283,9 @@ class CoordinationStore:
 
     @classmethod
     def notify_released(cls, conn, project_id, holder, ts):
+        from .engine import OperationEngine
+
+        OperationEngine.notify_path_release(conn, project_id, holder, ts)
         requests = conn.execute(
             "SELECT * FROM task_messages WHERE project_id = ? AND target_task_id = ? "
             "AND kind = 'path_release_request' AND release_notified = 0 AND expires_at > ?",

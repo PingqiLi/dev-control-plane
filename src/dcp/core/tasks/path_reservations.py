@@ -110,6 +110,18 @@ class _PathReservations:
                         return path, held, task_id, owner
         return None
 
+    def delivery_conflicts(self, changed, added, owned):
+        """Enumerate overlap with every active owner, including exact shared additions."""
+        for path in changed:
+            groups = (self.exclusive,) if self.is_shared(path) else (self.exclusive, self.shared)
+            for occupied in groups:
+                for held, (holder, owner) in occupied.items():
+                    if paths_overlap(path, held):
+                        yield path, held, holder, owner
+            if (path in added and path in self.shared and self.is_shared(path)
+                    and not is_shared_non_exclusive_path(path, shared_patterns=owned)):
+                yield path, path, *self.shared[path]
+
     def validate_delivery(self, task: TaskRecord, changed: tuple[str, ...], added: tuple[str, ...]) -> dict:
         """Check permission and live occupancy separately, then return the extra fence reservations."""
         owned = task.delivery_scope or ()

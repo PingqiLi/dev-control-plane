@@ -9,6 +9,18 @@ dcp msg inbox --task T-2
 dcp task release-paths --id T-2 --paths src/export.py --claim-token <TOKEN>
 ```
 
+## Wait for a delivery path
+
+When the server advertises automatic delivery for an adaptive project, a blocked Land operation can return to `queued`. Check the same operation with `dcp status --project <PROJECT> --operation <OP_ID>`. Its `result.path_conflict` identifies the file and current holder. The `result.path_wait` receipt records the candidate, owner generation, deadline, retry count and a bounded preview of blockers. The operation keeps its queue position and relinquishes its worker and execution lock.
+
+Releasing the last blocking path makes a waiter eligible immediately. A retry must still check the current claim, task revision, target and complete Git diff. If a release races registration, the engine checks again inside the registration transaction. Duplicate notifications cannot run a second attempt. A newer authenticated submission supersedes the old queued candidate. Cancelling a wait leaves the local worktree intact.
+
+For a circular wait, the engine can surrender a blocking prefix owned by a safely paused, authenticated candidate. Priority, waiting time and task ID determine which candidate yields. The saved plan, commit and worktree survive. The receipt lists `yielded_paths` and the audit log records the release. An active merge, an unsettled side effect, a missing claimant or an abbreviated path prevents automatic surrender.
+
+The fallback retry delay grows from 5 to 60 seconds. After 12 deferrals or 10 minutes the operation fails with `path_wait_timeout`. Inspect the holder and coordinate a release before submitting a new attempt. A temporary wait never creates a task dependency or a quality rejection.
+
+## Coordinate runtime resources
+
 For a shared database, build host or maintenance window, declare a resource under `[resources.<key>]`. Acquire shared or exclusive access and retain the returned grant token. With a fenced resource the managed entry point must check the epoch before acting. Advisory resources rely on the holder checking live conditions.
 
 ```sh
