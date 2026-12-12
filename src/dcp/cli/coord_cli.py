@@ -363,6 +363,9 @@ def _messages(args: argparse.Namespace, client: CliClient, path: str, registry) 
     message = result["message"]
     if args.action != "read":
         result["next_action"] = command(args, *shlex.split(message["read_cmd"])[1:])
+    elif (message.get("metadata") or {}).get("kind") == "dependency_ready":
+        result["next_action"] = command(args, "task", "context", "--project", message["project_id"],
+                                        "--id", message["target_task_id"])
     elif message.get("reply_cmd"):
         result["next_action"] = command(args, *shlex.split(message["reply_cmd"])[1:])
     elif message["state"] in ("pending", "delivered"):
@@ -462,7 +465,9 @@ def dispatch_coord_command(args: argparse.Namespace, client: CliClient, *, emit:
         else:
             result = _resources(args, client, base + "/resources", project)
     if result.get("wait_status") == "timeout":
-        return emit_error("wait_timeout", "Timed out waiting for a reply", retryable=True, details=result)
+        return emit_error("wait_timeout", "No reply yet. Confirm task state and coordinate before resuming.",
+                          retryable=True, details=result,
+                          next_action=command(args, "msg", "read", "--project", project, "--id", args.reply_to))
     if args.action == "check-window" and not result["ok"]:
         return emit_error("window_unavailable", result["reason"], details=result)
     if args.action == "verify-fence" and not result["valid"]:

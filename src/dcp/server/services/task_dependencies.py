@@ -2,6 +2,7 @@
 import time
 
 from ...core.coordination import _normalize_target_thread
+from ...core.dependency_notifications import contract_snapshot
 from ...core.errors import ConflictError, StaleClaimError, ValidationError
 from ...core.schema import check_exact_keys, check_git_sha, check_positive_int, check_text, require
 from ...core.tasks import GITHUB_SYNCED_TASK_FIELDS, normalize_depends_on
@@ -74,6 +75,9 @@ def discover_dependencies(app, pid, tid, body, *, actor):
                                      actor="dependency_discovered", now=now)
         point.update(spec_rev=get_task_spec_rev(released.context), owner_gen=released.context["owner_gen"],
                      prerequisites={dep.task_id: get_task_spec_rev(dep.context) for dep in upstream})
+        if "notify" in point:
+            snapshot = contract_snapshot(conn, pid, [tid, *new_ids])
+            point["contract_hashes"] = {key: digest for key, (_, digest) in snapshot.items()}
         rec = board.update_task_context(pid, tid, {"dependency_resume": point}, now=now)
         app.db.append_audit(project_id=pid, entity_type="task", entity_id=tid, actor=actor, now=now, conn=conn,
                             action="task.dependency_discovered", reason=reason, diff=point)

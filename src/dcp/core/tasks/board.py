@@ -1142,16 +1142,20 @@ class TaskBoard(
                 raise ConflictError(f"cannot transition {project_id}/{task_id}: expected {source}")
 
     def _unblock_dependents(self, conn: Connection, project_id: str, ts: float) -> list[str]:
+        from ..coordination import CoordinationStore
         unblocked: list[str] = []
         pending_rows = conn.execute(
-            "SELECT task_id, depends_on_json FROM tasks WHERE project_id = ? AND state = 'pending' "
-            "AND json_extract(context_json, '$.pending_split_settlement') IS NULL",
+            "SELECT task_id, depends_on_json, IIF(json_type(context_json,'$.dependency_resume.notify')='object', "
+            "json_extract(context_json, '$.owner_gen'), NULL) AS prior_gen "
+            "FROM tasks WHERE project_id=? AND state='pending' AND json_extract(context_json, '$.pending_split_settlement') IS NULL",
             (project_id,),
         ).fetchall()
         for prow in pending_rows:
             deps = tuple(loads_strict_json(prow["depends_on_json"]))
             if self._deps_satisfied(conn, project_id, deps):
                 self.transition_internal(project_id, prow["task_id"], "pending", "ready", conn=conn, now=ts)
+                if prow["prior_gen"] is not None:
+                    CoordinationStore.notify_ready(self, conn, project_id, prow["task_id"], ts, prow["prior_gen"])
                 unblocked.append(prow["task_id"])
         return unblocked
 

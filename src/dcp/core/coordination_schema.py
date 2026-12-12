@@ -38,11 +38,15 @@ TASK_MESSAGES_SCHEMA = """(
     CHECK (target_task_id IS NOT NULL OR (target_owner_thread IS NOT NULL AND target_harness IS NOT NULL))
 )"""
 
+# The colon keeps this internal sender distinct from API principal slugs.
+DEPENDENCY_SENDER = "dcp:dependency"
+
 # Unaddressed messages belong to the task inbox across claims. Session-addressed wakes
 # additionally require the same owner generation. Terminal tasks accept neither.
 LIVE_TASK_TARGET = (
     "EXISTS (SELECT 1 FROM tasks t WHERE t.project_id = task_messages.project_id "
     "AND t.task_id = task_messages.target_task_id AND t.state NOT IN ('done','cancelled') "
+    f"AND (task_messages.from_principal != '{DEPENDENCY_SENDER}' OR t.state = 'ready') "
     "AND (task_messages.target_owner_thread IS NULL OR task_messages.target_harness IS NULL OR "
     "COALESCE(json_extract(t.context_json, '$.owner_gen'), 0) = task_messages.target_owner_gen))"
 )

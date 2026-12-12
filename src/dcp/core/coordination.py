@@ -14,8 +14,9 @@ from datetime import datetime, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .coordination_schema import LIVE_TASK_TARGET, coordination_v2_ready, ensure_coordination_v2_schema
+from .coordination_schema import DEPENDENCY_SENDER, LIVE_TASK_TARGET, coordination_v2_ready, ensure_coordination_v2_schema
 from .db import StateDB
+from . import dependency_notifications
 from .tasks.models import TaskRecord, normalize_owned_paths, paths_overlap
 from .errors import CapacityError, ConflictError, NotFoundError, StaleClaimError, ValidationError
 from .harness_policy import SESSION_ADDRESS, canonical_name
@@ -313,6 +314,31 @@ class CoordinationStore:
                 conn.execute("UPDATE task_messages SET target_owner_thread = ?, target_harness = ? WHERE message_id = ?",
                              (req["from_thread"], req["from_harness"], msg["message_id"]))
 
+    @classmethod
+    def notify_ready(cls, board, conn, pid, tid, now, prior_gen):
+        dependency_notifications.notify_ready(board, conn, pid, tid, now, prior_gen, cls._enqueue_resume)
+
+    @classmethod
+    def _enqueue_resume(cls, conn, pid, tid, *, address, message_id, linked_message_id, now, body):
+        """Address an unclaimed ready task at its explicitly registered session for this generation."""
+        ensure_coordination_v2_schema(conn)
+        harness = _validate_harness_name(address["harness"])
+        thread = _normalize_target_thread(address["thread"], harness)
+        # A handoff may outlive retention of the original correspondence.
+        parent = conn.execute(
+            "SELECT message_id FROM task_messages WHERE project_id=? AND message_id=?",
+            (pid, linked_message_id),
+        ).fetchone() if linked_message_id else None
+        msg = cls._send_in_tx(
+            conn, pid, target_task_id=tid, target_thread=None, target_harness=None,
+            body=body, kind="note", from_principal=DEPENDENCY_SENDER,
+            from_task_id=None, from_harness=None, from_thread=None, subject=f"Prerequisites complete for {tid}",
+            in_reply_to=parent[0] if parent else None, message_id=message_id, ttl_seconds=DEFAULT_TTL_SECONDS,
+            commitment=None, now=now,
+        )
+        conn.execute("UPDATE task_messages SET target_owner_thread=?, target_harness=? WHERE seq=?",
+                     (thread, harness, msg["seq"]))
+
     def reply_message(
         self, project_id: str, orig_message_id: str, *, body: str, kind: str = "reply",
         from_principal: str = "operator", from_task_id: str | None = None, from_harness: str | None = None,
@@ -546,8 +572,10 @@ class CoordinationStore:
     def read_message(self, project_id: str, message_id: str, *, mark_read: bool = False,
                      now: float | None = None) -> dict[str, Any]:
         with self.db.read() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
             ts = _clock(now)
-            message = _public(_get(conn, project_id, message_id), ts)
+            message = self._read_in_tx(conn, project_id, message_id, ts)
         if mark_read and message["state"] in ("pending", "delivered"):
             return self.ack_message(project_id, message_id, now=now)
         return message
@@ -560,7 +588,14 @@ class CoordinationStore:
             ts = _clock(now)
             _expire(conn, ts)
             self._ack_in_tx(conn, project_id, message_id, actor, ts)
-            return _public(_get(conn, project_id, message_id), ts)
+            return self._read_in_tx(conn, project_id, message_id, ts)
+
+    @staticmethod
+    def _read_in_tx(conn, project_id, message_id, ts):
+        message = _public(_get(conn, project_id, message_id), ts)
+        if message["from_principal"] == DEPENDENCY_SENDER:
+            message["metadata"] = dependency_notifications.resume_metadata(conn, message, ts)
+        return message
 
     def _ack_in_tx(self, conn, project_id, message_id, actor, ts):
         changed = conn.execute(
