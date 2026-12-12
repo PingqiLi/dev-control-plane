@@ -67,3 +67,34 @@ def test_legacy_empty_scope_and_unavailable_verification(tmp_path):
     plan = read(app)
     assert "entrypoint" in plan["criteria"][0]["missing"]
     assert plan["advisory"] and "not_applicable" in plan["instructions"]
+
+
+def test_no_plan_can_open_from_a_real_entry_without_getting_a_lease(tmp_path):
+    from test_land_fencing import _init_bare_and_work, _push_branch_commit
+
+    bare, work, base = _init_bare_and_work(tmp_path)
+    first_sha = _push_branch_commit(work, base, "main", {"bin/run": "real"}, "deploy")
+    app = make_app(tmp_path)
+    spec = app.projects.get("demo").spec
+    spec.config["verify"]["repo_path"] = str(bare)
+    app.projects.update_config(spec)
+    app.tasks.add_task("demo", TaskSpec("T", "Deploy",
+                                      acceptance=("Use `./bin/run`", "Do not guess from `src/missing.py`")))
+    original = app.tasks.claim_task("demo", "T", owner_thread="worker", harness="codex")
+    plan = read(app)
+    assert plan["basis"] == "opening_paths"
+    assert plan["criteria"][0]["referenced_paths"] == ["bin/run"]
+    assert plan["criteria"][0]["checks"] == ["entry"]
+    assert plan["criteria"][0]["evidence"] == "unknown"
+    assert plan["criteria"][1]["missing"] == ["entrypoint", "check"]
+    packet = app.tasks.build_task_context("demo", "T", author_view=True)
+    assert packet["land_checklist"]["path_evidence"]["base_sha"] == first_sha
+    assert not packet["land_checklist"]["path_evidence"]["verified"]
+    assert not packet["owned_paths"] and not packet["reserved_paths"]
+    assert not app.tasks.active_leases("demo")
+    _push_branch_commit(work, first_sha, "main", {"src/missing.py": "ready"}, "new baseline")
+    second = read(app)
+    assert second["criteria"][1]["checks"] == ["unit"]
+    assert second["fingerprint"] != plan["fingerprint"]
+    assert second["contract_sha256"] == plan["contract_sha256"]
+    assert app.tasks.get("demo", "T") == original

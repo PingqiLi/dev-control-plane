@@ -693,9 +693,14 @@ class TaskRecord:
         return is_claim_holding_task(self.state, self.context, owner_thread=self.owner_thread, claim_token=self.claim_token)
 
     @property
+    def planned_paths(self) -> tuple[str, ...]:
+        """The explicit task plan survives releases, including legacy receipts."""
+        return self.delivery_scope if self.delivery_scope is not None else self.owned_paths
+
+    @property
     def reserved_paths(self) -> tuple[str, ...]:
         if self._holds_claim:
-            return remaining_claim_paths(self.delivery_scope or (), self.context)
+            return remaining_claim_paths(self.planned_paths, self.context)
         return ()
 
     @property

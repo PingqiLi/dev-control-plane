@@ -11,6 +11,7 @@ from ...core.policy import effective_config
 from ...core.review_policy import candidate_reviewer_config, gated_review_route, public_review_settings, review_post_land_cfg, review_route
 from ...core.schema import check_safe_relpath, loads_strict_json
 from ...core.tasks.models import paths_overlap
+from ...core.tasks.path_inputs import candidate_paths
 from ...core.tasks.verification_plan import verification_plan
 from ...core.verify_policy import VerificationSkipped, matching_commands, require_selected_commands, string_list, validate_verify, verify_executor
 from ...executors.acceptance_reviewer import (
@@ -19,12 +20,13 @@ from ...executors.acceptance_reviewer import (
 )
 from ...harnesses import HarnessRegistry
 from ...pipeline.milestone_views import evaluate_task_acceptance_rule
+from ...pipeline.path_evidence import opening_paths
 from ...plugins.protocol import resolve_merge_lock_key
 from ...plugins.strict_review import effective_review_mode
 from ...pipeline.review_policy import pre_land_config
 
 
-def _verification(spec, plugin, files, target):
+def _verification(spec, plugin, files, target, *, baseline=None):
     cfg = spec.config.get("verify", {})
     if spec.adapter == "generic.v1" and cfg.get("strategy", "commands") == "commands":
         validate_verify(cfg, generic=True)
@@ -40,11 +42,13 @@ def _verification(spec, plugin, files, target):
         if not repo:
             raise ValidationError("verify.repo_path required to inspect the workspace for this strategy")
         ref = f"refs/heads/{target}"
-        rev = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", ref],
-                             timeout=10, capture_output=True, text=True)
-        if rev.returncode:
-            raise ValidationError(f"cannot resolve verify.repo_path {repo!r} at {ref!r}")
-        commit = rev.stdout.strip()
+        commit = baseline
+        if not commit:
+            rev = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", ref],
+                                 timeout=10, capture_output=True, text=True)
+            if rev.returncode:
+                raise ValidationError(f"cannot resolve verify.repo_path {repo!r} at {ref!r}")
+            commit = rev.stdout.strip()
         run = plugin.verify.build_run_spec(spec, aggregate_key="explain", commit_sha=commit,
                                            source_repo_path=repo, changed_files=files)
         commands, reasons, executor = run.commands, list(run.reasons), run.executor
@@ -64,11 +68,13 @@ def explain_policy(spec, plugin, query):
 
 def preview_task_checks(spec, plugin, task, packet, query):
     """Project only. A preview is not a recorded exposure or a delivery attempt."""
-    raw = loads_strict_json(query.get("files", "[]"))
-    if not isinstance(raw, list) or not raw or len(raw) > 1000:
-        raise ValidationError("preview requires 1 to 1000 changed files")
-    paths = tuple(check_safe_relpath(path, "candidate path") for path in raw)
+    raw = loads_strict_json(query.get("files", "null"))
+    if not isinstance(raw, list) or len(raw) > 1000:
+        raise ValidationError("preview requires a list of at most 1000 changed files")
+    evidence = candidate_paths(raw, base_sha=query.get("base_sha"), commit_sha=query.get("commit_sha"))
+    paths = evidence.paths
     checklist = _plan(spec, plugin, paths, task.to_dict(), "changed_files")["land_checklist"]
+    checklist["path_evidence"] = evidence.as_dict(include_paths=False)
     checklist["verification_plan"] = verification_plan(task.acceptance, task.exploratory_acceptance, paths, checklist)
     packet["candidate_checklist"] = checklist
     attach_author_compound_lessons(packet, spec, replace(task, owned_paths=paths), author_view=True)
@@ -76,9 +82,14 @@ def preview_task_checks(spec, plugin, task, packet, query):
 
 def task_land_checklist(spec, plugin, task):
     packet = task.to_dict()
-    paths = task.delivery_scope or task.owned_paths
-    basis = "delivery_scope" if task.delivery_scope else "owned_paths" if paths else "no_paths_declared"
-    checklist = _plan(spec, plugin, paths, packet, basis)["land_checklist"]
+    evidence = opening_paths(spec, task)
+    paths = evidence.paths
+    basis = "opening_paths" if evidence.entrypoints else "delivery_scope" if paths else "no_paths_declared"
+    checklist = _plan(spec, plugin, paths, packet, basis, baseline=evidence.base_sha)["land_checklist"]
+    if evidence.entrypoints or not evidence.complete:
+        checklist["path_evidence"] = evidence.as_dict(include_paths=False)
+        if evidence.entrypoints:
+            checklist["summary"][0] = "按基线已核实的验收入口及预计路径推荐，合入时以实际改动为准"
     # A legacy project without a selector already has the error in summary.
     # Keep unattended author packets compact instead of repeating empty mappings.
     if not spec.config.get("verify") and checklist["verification_status"] == "unavailable":
@@ -114,12 +125,12 @@ def _signoff(spec, plugin, files, packet):
     return {"requires_human_signoff": bool(reasons), "reasons": reasons}
 
 
-def _plan(spec, plugin, files, packet, basis):
+def _plan(spec, plugin, files, packet, basis, *, baseline=None):
     config = effective_config(spec)
     packet = {**packet, "changed_files": list(files)}
     target = config.get("merge", {}).get("target_branch", spec.default_branch)
     try:
-        verify = _verification(spec, plugin, files, target)
+        verify = _verification(spec, plugin, files, target, baseline=baseline)
     except (ValidationError, OSError, subprocess.SubprocessError) as exc:
         verify = {"status": "skipped" if isinstance(exc, VerificationSkipped) else "unavailable",
                   "commands": [], "reason": str(exc)}

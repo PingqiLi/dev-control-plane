@@ -468,7 +468,7 @@ class TaskBoardViewsMixin:
             if contract["status"] in ("truncated", "missing_cas"):
                 packet["full_contract_hint"] = f"dcp task show --project {project_id} --id {task_id}"
             config = ProjectRegistry(self.db).get(project_id).spec.config
-            matched = _matched_path_rubrics(config, task.owned_paths)
+            matched = _matched_path_rubrics(config, task.planned_paths)
             if matched:
                 packet["matched_rubrics"] = matched
             warning = spec_thin_warning(task)
