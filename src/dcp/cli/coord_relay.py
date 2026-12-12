@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -21,6 +20,7 @@ from urllib.parse import quote, urlencode
 
 from ..harnesses.protocol import AgentHarness, CAP_OBSERVED_WAKE, MessageWakeRef, WakeAttemptResult, format_fixed_wake_prompt
 from ..harnesses.registry import HarnessRegistry, default_harness_registry, hook_host
+from ..harnesses.codex_coord import cache_name, hinted_projects
 from ..harnesses.hook_files import _locked_directory, _read_json, _write_json, _inspect_json
 from .coord_service import SIDECAR_NAME, setup_antigravity_sidecar
 from .workspace_guard import (
@@ -258,13 +258,17 @@ def _fetch_inbox(args: argparse.Namespace, payload: Mapping[str, Any], host: str
         workspaces = payload.get("workspacePaths") or []
         cwd = payload.get("cwd") or (workspaces[0] if workspaces else Path.cwd())
         root = find_workspace_root(Path(cwd), set())
-        if root is None or not any((root / f).is_file() for f in (".dcp.toml", ".dcp.json")):
+        if root is None:
             return None
         from .client import _read_project_from_local_config
 
         project = _read_project_from_local_config(root, root)
     if not project:
         return None
+    return _project_inbox(args, project, host, thread)
+
+
+def _project_inbox(args, project, host, thread):
     query = urlencode(
         {
             "harness": host,
@@ -285,12 +289,12 @@ def _next_notice(
     thread: str,
     project: str,
     messages: list[dict[str, Any]],
+    *,
+    limit: int = 1,
 ) -> dict[str, Any]:
     from ..core.errors import ValidationError
 
-    name = (
-        hashlib.sha256(json.dumps([project, adapter.name, thread]).encode()).hexdigest() + ".json"
-    )
+    name = cache_name(project, adapter.name, thread)
     path = Path.home() / ".local/state/dcp/coord-watch"
     phase = "stop" if event == "Stop" else "pre"
     # seq is the Core's immutable insertion order. Separate high-water marks
@@ -299,6 +303,7 @@ def _next_notice(
         state = _read_json(directory, name, cache=True)
         seen = state.get("seen", {})
         through = state.get(phase, 0)
+        notices = []
         for row in sorted(messages, key=lambda m: m.get("seq", 0)):
             if (
                 row.get("project_id"),
@@ -317,16 +322,20 @@ def _next_notice(
                 notice = format_fixed_wake_prompt(_wake_ref(row))
             except (TypeError, ValidationError):
                 continue
-            output = adapter.hooks.format_hook_output(event, notice, payload=payload)
-            if not output:
-                return {}
+            notices.append(notice)
             flags = seen.pop(mid, [])
             seen[mid] = [*flags, phase]
+            through = seq
+            if len(notices) >= limit:
+                break
+        if not notices:
+            return {}
+        output = adapter.hooks.format_hook_output(event, "\n\n".join(notices), payload=payload)
+        if output:
             state["seen"] = dict(list(seen.items())[-_CACHE_LIMIT:])
-            state[phase] = seq
+            state[phase] = through
             _write_json(directory, name, state)
-            return output
-    return {}
+        return output
 
 
 def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> int:
@@ -360,15 +369,29 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
                     if result:
                         inbox.append(result)
                 except Exception:
-                    pass
+                    result = None
+                if host != "codex" or args.project or os.getenv("DCP_PROJECT"):
+                    return
+                for project in hinted_projects(thread):
+                    if result and project == result[0]:
+                        continue
+                    try:
+                        inbox.append(_project_inbox(args, project, host, thread))
+                    except Exception:
+                        # An inaccessible project must not hide another inbox.
+                        continue
 
             worker = threading.Thread(target=fetch, daemon=True)
             worker.start()
             worker.join(min(2.0, max(0.001, args.timeout)))
-            if inbox and not worker.is_alive():
-                project, messages = inbox[0]
+            # An extra hinted project must not starve a completed primary lookup.
+            # A Stop hook may be the only opportunity to report a burst of mail.
+            for project, messages in tuple(inbox):
                 if messages:
-                    output = _next_notice(adapter, event, payload, thread, project, messages)
+                    limit = 8 if host == "codex" and event == "Stop" else 1
+                    output = _next_notice(adapter, event, payload, thread, project, messages, limit=limit)
+                    if output:
+                        break
     except SystemExit as exc:
         if exc.code == 0:
             return 0

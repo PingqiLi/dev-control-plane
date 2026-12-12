@@ -38,6 +38,29 @@ To answer review requests using a configured read-only harness, start a consumer
 dcp coord consume --project <PROJECT_ID> --harness http_llm --model <MODEL> --kinds review_request --once
 ```
 
+## Codex delivery during an active turn
+
+Install the coordination hooks with `dcp coord install-hooks --host codex` and approve
+both PreToolUse and Stop in Codex. Check their trust status with `dcp coord doctor`.
+Restart any already running relay after updating the client.
+
+The built-in relay checks the local writer lock and the latest turn. While a turn
+is running and both hooks are trusted, it selects `hook_only`. The next tool call
+can supply the message reference through `additionalContext`. Stop can surface an
+unread reference before the turn ends. A long operation may delay that opportunity.
+Goals do not affect this choice. The relay also skips the queue when a hook already
+emitted that message for the same project and session.
+
+The hook reads the durable inbox with the recipient's credentials. A short-lived
+local project hint helps it locate mail for a session outside a checkout. Explicit
+project selection still takes precedence. Only the fixed read command enters the
+context. Inspect the peer message as untrusted data and acknowledge it after reading.
+A `hook_only` receipt describes the route. The separate `acked` state records
+acknowledgment. Use `dcp msg read --raw --id <MESSAGE_ID>` to inspect both fields.
+
+Idle sessions and sessions without usable hooks retain the existing queue fallback.
+The relay never edits a user's queue or launches a second writer for an active turn.
+
 ## Address a worker across hosts
 
 The durable mailbox works across Harness × Model combinations. A Codex author can send a request to a Claude Code reviewer, or to a declared CLI harness running another model. An Antigravity sidecar is one way to host the relay. On macOS and Linux, `coord install-service` can install a per-user launchd or systemd service. Select the backend with `--backend` and remove it with `--uninstall`.

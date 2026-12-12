@@ -441,14 +441,22 @@ class CodexAdapter:
         timeout_seconds: float = 15.0,
         allow_headless_resume: bool = False,
     ) -> WakeAttemptResult:
-        binary = resolve_codex_binary()
+        from .codex_coord import active_turn, hook_route, hooks_ready
+
         thread = _uuid(target_thread)
-        if not binary or not thread:
-            return WakeAttemptResult(
-                "failed", "Missing codex or invalid target UUID", capability=self.capability
-            )
+        if not thread or thread != ref.target_owner_thread:
+            return WakeAttemptResult("failed", "Invalid target UUID", capability=self.capability)
         prompt = format_fixed_wake_prompt(ref)
-        if allow_headless_resume and _writer_idle(thread):
+        idle = _writer_idle(thread)
+        active = (not idle and hooks_ready(self)
+                  and active_turn(_codex_home(), thread, _session_files, _new_steps))
+        reason = hook_route(ref, active)
+        if reason:
+            return WakeAttemptResult("hook_only", reason)
+        binary = resolve_codex_binary()
+        if not binary:
+            return WakeAttemptResult("failed", "Missing codex", capability=self.capability)
+        if allow_headless_resume and idle:
             # A resume already carries the prompt. Queueing it first would deliver twice.
             result, stdout = _invoke(
                 [binary, "exec", "resume", "--json", thread, prompt], timeout_seconds
