@@ -1,8 +1,10 @@
 """Authorize task delivery from server Git evidence and resume a suspended operation."""
 from dataclasses import replace
 from pathlib import Path
+import time
 
 from ...core.errors import ConflictError, DetailedConflictError, StaleClaimError
+from ...core.policy import resolve_path_mode
 from ...core.tasks.path_scope import find_paths_outside_owned, path_capabilities, resolve_path_scope_policy
 from ...core.tasks.models import get_task_spec_rev
 from ...pipeline.merge import GitRefMissing, candidate_delivery_path_changes, projected_pr_tree, task_delivery_path_changes
@@ -18,6 +20,18 @@ class Deferred(Exception):
 
 def adaptive(config):
     return path_capabilities(config)["automatic_delivery"]
+
+
+def enforces_identity(config):
+    return resolve_path_mode(config) in ("strict", "adaptive")
+
+
+def require_owner(config, task, claim_token):
+    if enforces_identity(config) and (
+        task.state not in ("claimed", "verifying") or not claim_token or task.claim_token != claim_token
+        or task.claim_lease_until is not None and task.claim_lease_until <= time.time()
+    ):
+        raise StaleClaimError("task delivery requires an active claim and its matching claim_token")
 
 
 def preflight(app, spec, task, paths, added):
@@ -53,6 +67,9 @@ def validate(app, spec, op, paths, added):
 def prepare(app, spec, plugin, op, task):
     """Reconstruct the exact candidate without trusting the client or mutating its receipt."""
     payload = op.payload
+    require_owner(spec.config, task, payload.get("claim_token"))
+    if enforces_identity(spec.config) and not payload.get("expected_path_spec_rev"):
+        raise StaleClaimError("task revision is not pinned; submit a fresh candidate")
     base, head = payload.get("authoritative_base_sha"), payload["commit_sha"]
     repo = (spec.config.get("verify") or {}).get("repo_path")
     if not base or not repo:
@@ -92,22 +109,28 @@ def prepare(app, spec, plugin, op, task):
     return op
 
 
-def check_unbound(db, pid, paths, governance):
+def check_unbound(db, spec, paths, governance, base, head):
     from ...core.tasks.unbound_delivery import check_unbound as check
-    check(db, pid, paths, governance=bool(governance))
+    repo = (spec.config.get("verify") or {}).get("repo_path")
+    added = None
+    if adaptive(spec.config) and paths and repo and base:
+        paths, added = candidate_delivery_path_changes(Path(repo), base, head)
+    check(db, spec.project_id, paths, governance=bool(governance), added_paths=added)
 
 
-def reserve_unbound(db, op, paths, *, unknown=False):
+def reserve_unbound(db, op, paths, *, added=None, unknown=False):
     from ...core.tasks.unbound_delivery import reserve_unbound as reserve
-    reserve(db, op, paths, governance=bool(op.payload.get("catalog_governance")), unknown=unknown)
+    reserve(db, op, paths, governance=bool(op.payload.get("catalog_governance")),
+            added_paths=added, unknown=unknown)
 
 
-def reserve_pr(db, op, repo, base, head, strategy, paths=None):
+def reserve_pr(db, op, repo, base, head, strategy, projection=None):
     """Only legacy, unbound PRs can fall back to a repository-wide reservation."""
+    paths, added = projection or (None, None)
     if paths is None and repo:
         try:
             tree = projected_pr_tree(Path(repo), base, head, strategy)
-            paths, _ = task_delivery_path_changes(Path(repo), base, tree)
+            paths, added = task_delivery_path_changes(Path(repo), base, tree)
         except GitRefMissing:
             pass
-    reserve_unbound(db, op, paths or (), unknown=paths is None)
+    reserve_unbound(db, op, paths or (), added=added, unknown=paths is None)

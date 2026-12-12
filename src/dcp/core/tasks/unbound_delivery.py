@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 
+from .path_scope import requires_path_declaration
 from ..errors import ConflictError, DetailedConflictError, StaleClaimError, ValidationError
 
 OPERATION_PREFIX = "operation:"  # A colon is never valid in a task identifier.
@@ -65,15 +66,24 @@ def _files(paths):
     return sorted(files)
 
 
-def _check(conn, project_id, files, governance, ts, *, operation_id=None, unknown=False):
+def _check(conn, project_id, files, governance, ts, *, operation_id=None, unknown=False, added_paths=None):
     from .path_reservations import _PathReservations, delivery_conflict
 
     records = _PathReservations(conn, project_id, now=ts, excluding_operation=operation_id)
     if records.policy.mode == "read_only":
         raise ConflictError("read_only project prohibits unbound delivery")
     catalog = (records.config.get("goal_catalog") or {}).get("repo_relpath")
-    if records.policy.mode == "strict" and (governance is not True or not catalog or files != [catalog]):
+    authorized_catalog = governance is True and catalog and files == [catalog]
+    if records.policy.mode == "strict" and not authorized_catalog:
         raise ConflictError("strict project requires task-linked delivery or validated catalog governance")
+    if records.policy.mode == "adaptive" and not authorized_catalog:
+        # A taskless change has no explicit grants. Treat missing add/delete
+        # classification conservatively if the project restricts additions.
+        additions = set(files if added_paths is None else added_paths)
+        outside = [path for path in files if requires_path_declaration(
+            path, records.policy, added=path in additions)]
+        if outside:
+            raise ConflictError("adaptive delivery: explicit task paths required for " + ", ".join(outside[:16]) + ". Use /land.")
     if unknown:
         if unknown is not True or files or governance or records.policy.mode != "legacy":
             raise ConflictError("uninspectable remote delivery requires a legacy project and no known paths")
@@ -93,16 +103,16 @@ def _check(conn, project_id, files, governance, ts, *, operation_id=None, unknow
     return records
 
 
-def check_unbound(db, pid, paths, *, governance=False, unknown=False, now=None):
+def check_unbound(db, pid, paths, *, governance=False, unknown=False, added_paths=None, now=None):
     """Read-only preflight. This result never authorizes a later write."""
     files = _files(paths)
     with db.read() as conn:
         if not conn.in_transaction:
             conn.execute("BEGIN")
-        _check(conn, pid, files, governance, time.time() if now is None else now, unknown=unknown)
+        _check(conn, pid, files, governance, time.time() if now is None else now, unknown=unknown, added_paths=added_paths)
 
 
-def reserve_unbound(db, op, paths, *, governance=False, unknown=False, now=None):
+def reserve_unbound(db, op, paths, *, governance=False, unknown=False, added_paths=None, now=None):
     """Check authoritative exact paths and publish the entire reservation before CAS/PUT."""
     files = _files(paths)
     pid, oid = op.project_id, op.operation_id
@@ -132,7 +142,7 @@ def reserve_unbound(db, op, paths, *, governance=False, unknown=False, now=None)
         ).fetchone()
         if not row or tuple(row)[1:] != tuple(raw):
             raise StaleClaimError("unbound delivery attempt expired, changed or was cancelled")
-        records = _check(conn, pid, files, governance, ts, operation_id=oid, unknown=unknown)
+        records = _check(conn, pid, files, governance, ts, operation_id=oid, unknown=unknown, added_paths=added_paths)
         if unknown:
             files = ["."]
         if not files:

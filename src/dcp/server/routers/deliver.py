@@ -496,6 +496,8 @@ class DeliverRouterMixin:
         if delivery_mode_for(proj.spec.provider, proj.spec.config) == "github_pr":
             snapshot = self._land_candidate_snapshot(proj.spec, head, target_branch, pr_number, expected_base)
         diff_base = snapshot.get("authoritative_base_sha") or expected_base
+        if not diff_base and path_delivery.adaptive(proj.spec.config):
+            diff_base = self._resolve_authoritative_base_sha(proj.spec, base_sha=None, head_sha=head)
         changed, verified = self._authoritative_changed_files(proj.spec, base_sha=diff_base, head_sha=head)
         catalog_governance = self._validate_and_attest_catalog_governance(
             proj.spec,
@@ -509,7 +511,7 @@ class DeliverRouterMixin:
         )
 
         if verified:
-            path_delivery.check_unbound(self.db, pid, changed, catalog_governance)
+            path_delivery.check_unbound(self.db, proj.spec, changed, catalog_governance, diff_base, head)
         # Serialized resource locks serialize end-to-end; ordinary branch delivers verify in parallel
         # and serialize only during the narrow CAS merge critical section in worker.py.
         plugin = self.plugins.get(proj.spec.adapter)
@@ -813,6 +815,7 @@ class DeliverRouterMixin:
                 raise ConflictError(
                     f"task '{clean_task_id}' has merged_pending_settlement; settle it instead of re-landing"
                 )
+            path_delivery.require_owner(proj.spec.config, task_rec, clean_claim_token)
             if clean_claim_token is not None:
                 if task_rec.state not in ("claimed", "verifying") or task_rec.claim_token != clean_claim_token:
                     raise StaleClaimError(
@@ -880,10 +883,10 @@ class DeliverRouterMixin:
                         return _candidate_diff_error(exc)
                 path_delivery.preflight(self, proj.spec, task_rec, paths, added_files)
                 snapshot["delivery_sources"] = sorted(set(paths).difference(changed))
-            if path_delivery.adaptive(proj.spec.config):
+            if path_delivery.enforces_identity(proj.spec.config):
                 snapshot["expected_path_spec_rev"] = get_task_spec_rev(task_rec.context)
         elif verified:
-            path_delivery.check_unbound(self.db, pid, changed, catalog_governance)
+            path_delivery.check_unbound(self.db, proj.spec, changed, catalog_governance, diff_base, head)
 
         skip_reason = body.get("skip_ci_reason")
         skip_attestation: dict[str, Any] | None = None

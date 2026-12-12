@@ -56,7 +56,11 @@ An adaptive task may land directly without an observation or editor hook. The se
 
 A clean merge can redirect an edit through an upstream rename. The server requests an updated candidate if the projected result introduces new targets outside the reviewed change. A content conflict returns `merge_conflict`. Keep the same worktree, reconcile both changes against the reported base and submit the new commit. An uncertain external publication must be reconciled before any retry.
 
-Use `/land` for all task-linked changes. The lower-level `/deliver` endpoint rejects task identity and claim fields. Operations without a task must also respect active reservations. A strict project requires a task or explicitly authorized catalog governance. A project can return to its previous mode without rewriting stored plans. Previously waiting operations lose automatic expansion when it is disabled.
+Use `/land` for all task-linked changes. Strict and adaptive projects require the current claim token. The bound CLI provides it automatically. A task ID alone cannot stand in for an active claim. The worker checks the original task revision again before publishing, even if a newer revision was acknowledged while checks were running. Resubmit against the updated contract if the revision changes.
+
+A delivery without a task has no explicit grants. Under adaptive coordination, it can touch only ordinary files that satisfy the configured expansion and addition rules. A verified catalog-only governance change uses its own approval. The server rechecks these conditions against the actual result before publication.
+
+The lower-level `/deliver` endpoint rejects task identity and claim fields. Operations without a task must also respect active reservations. A strict project requires a task or explicitly authorized catalog governance. A project can return to its previous mode without rewriting stored plans. Previously waiting operations lose automatic expansion when it is disabled.
 
 ## Client profile and checkout
 

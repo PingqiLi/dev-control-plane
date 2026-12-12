@@ -200,10 +200,12 @@ def test_uninspectable_pr_requires_an_exclusive_repository_window(tmp_path):
         check_unbound(app.db, "demo", (), unknown=True)
 
 
-@pytest.mark.parametrize("mode", ["strict", "read_only"])
+@pytest.mark.parametrize("mode", ["strict", "read_only", "adaptive"])
 def test_unbound_policy_requires_a_validated_governance_exception(tmp_path, mode):
     app = make_app(tmp_path, {"tasks": {"path_mode": mode}, "goal_catalog": {"repo_relpath": "catalog.json"}})
-    for path in ["other", "catalog.json"]:
+    if mode == "adaptive":
+        check_unbound(app.db, "demo", ["other"])
+    for path in (["catalog.json"] if mode == "adaptive" else ["other", "catalog.json"]):
         with pytest.raises(ConflictError, match=mode):
             check_unbound(app.db, "demo", [path])
     with pytest.raises(ConflictError):
@@ -302,3 +304,54 @@ def test_taskless_copy_does_not_bypass_peer_lease(tmp_path):
     op = app.ops.get("demo", queued.body["operation"]["operation_id"])
     assert op.state == "failed" and "init.txt" in op.error
     assert _git(bare, "rev-parse", "main") == base
+
+
+@pytest.mark.parametrize("endpoint", ["land", "deliver"])
+@pytest.mark.parametrize("path", ["secret/policy.py", "src/__init__.py", "other/path.py",
+                                  "src/new.py", "tests/test_example.py", ".github/workflows/build.yml"])
+@pytest.mark.parametrize("trusted_preflight", [True, False])
+def test_unbound_adaptive_respects_declarations_and_addition_policy(
+    tmp_path, monkeypatch, endpoint, path, trusted_preflight,
+):
+    bare, work, base = _init_bare_and_work(tmp_path)
+    head = _push_branch_commit(work, base, "candidate", {path: "change"}, "new file")
+    app = _setup_app(tmp_path, bare, extra_cfg={"protected_paths": ["secret"], "tasks": {
+        "path_mode": "adaptive", "adaptive_paths": ["src", "tests", "secret", ".github"],
+        "allow_new_test_files": False, "allow_new_sibling_splits": False,
+    }})
+    if not trusted_preflight:
+        monkeypatch.setattr(app, "_authoritative_changed_files", lambda *a, **kw: ((), False))
+    response = request(app, "POST", endpoint, {"commit_sha": head, "aggregate_key": "release",
+                       "added_files": [], "changed_files": ["one.txt"], "changed_files_verified": True})
+    if trusted_preflight:
+        assert response.status == 409 and path in response.body["message"], response.body
+        assert app.ops.list(project_id="demo") == []
+    else:
+        assert response.status == 202, response.body
+        assert WorkerPool(app).run_once(run_maintenance=False)
+        op = app.ops.get("demo", response.body["operation"]["operation_id"])
+        assert op.state == "failed" and path in op.error, op.error
+    assert _git(bare, "rev-parse", "main") == base
+
+
+@pytest.mark.parametrize("endpoint", ["land", "deliver"])
+@pytest.mark.parametrize("change", ["allowed", "policy_change"])
+def test_unbound_adaptive_modification_rechecked_on_current_policy(tmp_path, endpoint, change):
+    bare, work, base = _init_bare_and_work(tmp_path)
+    head = _push_branch_commit(work, base, "candidate", {"init.txt": "edit existing"}, "change")
+    app = _setup_app(tmp_path, bare, extra_cfg={"tasks": {
+        "path_mode": "adaptive", "adaptive_paths": ["init.txt"], "allow_new_sibling_splits": False}})
+    queued = request(app, "POST", endpoint, {"commit_sha": head, "aggregate_key": "release"})
+    assert queued.status == 202, queued.body
+    if change == "policy_change":
+        config = app.projects.get("demo").spec
+        config.config["tasks"]["adaptive_paths"] = []
+        app.projects.update_config(config)
+    assert WorkerPool(app).run_once(run_maintenance=False)
+    op = app.ops.get("demo", queued.body["operation"]["operation_id"])
+    if change == "allowed":
+        assert op.state == "succeeded", op.error
+        assert _git(bare, "show", "main:init.txt") == "edit existing"
+    else:
+        assert op.state == "failed" and "init.txt" in op.error
+        assert _git(bare, "rev-parse", "main") == base

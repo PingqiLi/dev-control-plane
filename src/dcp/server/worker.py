@@ -1346,6 +1346,7 @@ def _execute_operation(
                     proj.spec.project_id, task_id, operation_id=op.operation_id, commit_sha=head,
                     claim_token=expected_ct, expected_owner_gen=owner_receipt["expected_owner_gen"],
                     expected_task_state=owner_receipt["expected_task_state"], changed_paths=paths,
+                    expected_spec_rev=payload.get("expected_path_spec_rev"), operation_claim_token=op.claim_token,
                     added_paths=added_paths, project_config=proj.spec.config, ack_spec_rev=payload.get("ack_spec_rev"),
                 )
             except DetailedConflictError as exc:
@@ -1486,7 +1487,8 @@ def _execute_operation(
                             )
                     else:
                         path_delivery.reserve_pr(app.db, op, verify_repo_path, pr.base_sha, head,
-                                                 decision.merge["strategy"], projected_paths if validate_candidate else None)
+                                                 decision.merge["strategy"],
+                                                 (projected_paths, projected_added) if validate_candidate else None)
                     mres = app.github.merge_pr_exact_sha(
                         proj.spec,
                         pr_number,
@@ -1577,11 +1579,11 @@ def _execute_operation(
                         merged_commit_sha=merged_sha,
                         changed_files=paths,
                     )
+                    added = task_delivery_added_paths(Path(str(repo_path)), f"refs/heads/{merge_target_branch}", merged_sha) if paths else ()
                     if task_id:
-                        added = task_delivery_added_paths(Path(str(repo_path)), f"refs/heads/{merge_target_branch}", merged_sha) if paths else ()
                         acquire_task_fence(paths, added_paths=added)
                     else:
-                        path_delivery.reserve_unbound(app.db, op, paths)
+                        path_delivery.reserve_unbound(app.db, op, paths, added=added)
                     if gated and report:
                         pre_ref_match = _validate_pre_land_merge(
                             app, op, merged_sha, verify_repo_path, report, review_cfg, verification_summary, owner_receipt,
