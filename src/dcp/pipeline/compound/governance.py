@@ -19,6 +19,7 @@ from dcp.core.projects import (
 from dcp.core.schema import check_exact_keys, require, sha256_json
 from dcp.core.tasks import TaskBoard, TaskSpec, resolve_prefix_for_labels
 from dcp.pipeline.goal_catalog import resolve_goal_catalog_track_policy, resolve_task_track_label
+from .backlog import archived, balance_proposals, merge_evidence
 from .cadence import (
     _MERGE, _PROPOSAL, _RENEW, _RETIRE, _card_health,
     _cohort_totals, _group_evidence, _normalized_distill_report,
@@ -64,6 +65,7 @@ def _mark_proposal(state: dict, proposal: dict, status: str, **details: Any) -> 
 
 
 def _persist(db, conn, pid, version, state, action, entity_id, actor, ts, diff):
+    balance_proposals(db, conn, pid, state, ts)
     new_version = db.kv_cas_put_in_tx(conn, pid, COMPOUND_KV_NAMESPACE, COMPOUND_KV_KEY, state,
                                       expected_version=version, now=ts)
     db.append_audit(project_id=pid, entity_type="compound", entity_id=entity_id, action=action,
@@ -453,7 +455,7 @@ def drain_pending_compound_governance(
             return None
         if open_governance_count(db, spec.project_id) >= cfg["max_open_governance_tasks"]:
             return None
-        if any(p["kind"] == "solution_card" for p in pending):
+        if any(p["kind"] == "solution_card" and p.get("recorded_at") == pending[0].get("recorded_at") for p in pending):
             items = _curation_items(state, spec, repo_dir, ts)
             created = _submit_curation(db, spec, version, state, items, enforce_budget=True, actor=actor, ts=ts)
             return {"task_id": created["task_id"], "kind": "curate"}
@@ -464,7 +466,7 @@ def drain_pending_compound_governance(
         return None
 
 
-def _consume_batch(state: dict, batch: dict, refs: set[str]) -> list[str]:
+def _consume_batch(state: dict, batch: dict, refs: set[str], withheld: set[str]) -> list[str]:
     pending = state["pending_evidence"]
     distilled = []
     for root, fingerprint in batch["families"].items():
@@ -472,7 +474,7 @@ def _consume_batch(state: dict, batch: dict, refs: set[str]) -> list[str]:
         shown = set(batch["cases"][root])
         if family is None or sha256_json(family) != fingerprint:
             continue
-        if batch["mode"] == "fast" and not refs.intersection(shown):
+        if withheld.intersection(shown) or (batch["mode"] == "fast" and not refs.intersection(shown)):
             continue
         unseen = set(family["task_ids"]) - shown
         if "pattern" in family or not unseen:
@@ -528,6 +530,10 @@ def record_compound_distill_run(
         accepted_proposals: list[dict[str, Any]] = []
         suppressed_proposals: list[dict[str, Any]] = []
         min_ev = cfg["min_evidence_tasks_for_proposal"]
+        withheld = set()
+        roots = (batch or {}).get("member_roots") or {
+            tid: root for root, tids in (batch or {}).get("cases", {}).items()
+            if not root.startswith("history/") for tid in tids}
         for proposal in report["proposals"]:
             if not cfg["allow_guard_test_proposals"] and proposal["kind"] == "guard_test":
                 suppressed_proposals.append({
@@ -535,13 +541,17 @@ def record_compound_distill_run(
                 })
                 continue
             distinct_ev = {str(t).strip() for t in (proposal.get("evidence_tasks") or ()) if str(t).strip()}
-            if len(distinct_ev) < min_ev:
+            if len({roots.get(tid, tid) for tid in distinct_ev}) < min_ev:
+                withheld.update(distinct_ev)
                 suppressed_proposals.append({
                     "kind": proposal["kind"], "title": proposal["title"][:120],
                     "reason": "insufficient_evidence_tasks",
                 })
                 continue
-            accepted_proposals.append(proposal)
+            candidate = merge_evidence([*state["pending_proposals"], *accepted_proposals], proposal,
+                                       batch.get("member_mechanisms", {}))
+            if candidate not in accepted_proposals:
+                accepted_proposals.append(candidate)
         receipt = {
             "run_id": run_id, "mode": run_mode, "recorded_at": ts, "proposals_count": len(accepted_proposals),
             "retire_candidates_count": len(report["retire_candidates"]), "open_governance_tasks": open_count,
@@ -551,8 +561,12 @@ def record_compound_distill_run(
         if suppressed_proposals:
             receipt["suppressed_proposals_count"] = len(suppressed_proposals)
             receipt["suppressed_proposals"] = suppressed_proposals[:8]
-        refs = {tid for proposal in report["proposals"] for tid in proposal["evidence_tasks"]}
-        distilled = _consume_batch(state, batch, refs) if batch else []
+        refs = {tid for proposal in accepted_proposals for tid in proposal["evidence_tasks"]}
+        if batch and min_ev > 1:
+            # A compliant distiller can decline to propose anything for an
+            # isolated failure. Preserve its evidence for the next recurrence.
+            withheld.update(batch.get("member_mechanisms", {}))
+        distilled = _consume_batch(state, batch, refs, withheld - refs) if batch else []
         if run_mode == "fast":
             state["fast_run_timestamps"] = [t for t in state["fast_run_timestamps"] if t >= ts - _DAY] + [ts]
         state["distilled_family_ids"] = sorted(set(state["distilled_family_ids"]).union(distilled))
@@ -566,12 +580,11 @@ def record_compound_distill_run(
         seen.update(p["proposal_id"] for p in state["pending_proposals"])
         for proposal in accepted_proposals:
             proposal_id = compute_proposal_id(proposal)
-            if proposal_id not in seen:
+            if proposal_id not in seen and not archived(db, conn, pid, proposal_id):
                 state["pending_proposals"].append({**proposal, "proposal_id": proposal_id, "status": "pending",
                                                    "adopted_task_id": None, "dismissed_reason": None, "run_id": run_id,
                                                    "recorded_at": ts, "governance_budget_available": remaining > 0})
                 seen.add(proposal_id)
-        state["pending_proposals"] = state["pending_proposals"][-20:]
         version = _persist(db, conn, pid, version, state, "distill_recorded", run_id, actor, ts, receipt)
         if digest:
             db.kv_cas_put_in_tx(conn, pid, RUN_RECEIPTS, digest, receipt, expected_version=0, now=ts)
@@ -675,6 +688,7 @@ def build_compound_status_view(
         **(index if include_cards else {}),
         "triggers": evaluate_compound_triggers(state, spec.config, now=ts, open_governance_tasks=len(open_tasks)),
         "open_governance_tasks": len(open_tasks),
+        "pending_overflow_count": state.get("pending_overflow_count", 0),
         "open_governance_items": [_governance_item(t) for t in open_tasks[:10]],
         "pending_proposals": [
             {**p, "evidence_task_titles": {tid: task_map[tid].title[:120]

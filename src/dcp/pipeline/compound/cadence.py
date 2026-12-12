@@ -18,6 +18,7 @@ from dcp.core.schema import check_exact_keys, require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
 from dcp.pipeline.patrol_signals import extract_historical_patterns
 from dcp.pipeline.rework_evidence import read_rework_facts
+from .backlog import evidence_dossier, recurring_roots, retain_examples
 from .cards import (
     COMPOUND_CARD_STATUSES, CompoundCard, _DAY, _iso_timestamp, _parent_id,
     is_narrow_compound_path, load_compound_cards, scan_compound_card_drift,
@@ -447,6 +448,7 @@ def collect_compound_evidence(
     if state["first_seen_at"] is None:
         state["first_seen_at"] = ts
     pending = _group_evidence(members, roots) | _historical_families(patterns, state, tasks, ts)
+    retain_examples(pending, state["pending_evidence"], tasks)
     state.update(
         last_collect_at=ts, observed_done_task_ids=sorted(done), last_rejected_at=rejected,
         context_signal_fingerprints=fingerprints, velocity=velocity, kpis=kpis, card_health=health,
@@ -500,6 +502,7 @@ def evaluate_compound_triggers(
     if cadence_due:
         reasons.append("slow_max_interval")
     pending = sum(p.get("status", "pending") == "pending" for p in state.get("pending_proposals") or [])
+    pending += state.get("pending_overflow_count", 0)
     pause_on_backlog = bool(cfg["pause_distill_on_backlog"])
     hygiene_checks = {
         "broken_anchors": health.get("broken_anchor_count", 0) >= 1,
@@ -681,7 +684,9 @@ def _case_paths(task: TaskRecord) -> list[str]:
 
 def _case_batch(tasks: list[TaskRecord], pending: dict, mode: str, limit: int) -> list[dict]:
     by_id = {t.task_id: t for t in tasks if not _governance(t)}
+    recurrent = recurring_roots(pending)
     ranked = sorted(pending.items(), key=lambda item: (
+        item[0] not in recurrent,
         not (item[1]["has_rejection"] or item[1]["has_decision"]), -item[1]["last_seen_at"], item[0],
     ))
     cases = []
@@ -779,6 +784,9 @@ def build_compound_distill_dossier(
                           for gap in state["coverage_gaps"][-20:]],
         "open_governance_tasks": open_gov, "max_open_governance_tasks": cfg["max_open_governance_tasks"],
     }
+    body.update(evidence_dossier(body["cases"], state["pending_evidence"]))
+    family_map = _root_ids({t.task_id: t for t in tasks})
+    body["member_roots"] = {tid: family_map[tid] for case in body["cases"] for tid in case["task_ids"]}
     families = {}
     for case in body["cases"]:
         key = case["root_task_id"]
@@ -793,8 +801,15 @@ def build_compound_distill_dossier(
     # Trigger diagnostics follow the clock. Only the resolved mode belongs to the batch identity.
     digest = sha256_json(body)
     if not dry_run:
+        mechanisms = {}
+        for samples in body["failure_examples"].values():
+            for item in samples:
+                if item["mechanism_id"] and item["trigger"]:
+                    mechanisms.setdefault(item["task_id"], []).append(item["mechanism_id"])
         freeze_batch(db, spec.project_id, digest, {
-            "mode": mode, "families": families, "cases": {c["root_task_id"]: c["task_ids"] for c in body["cases"]},
+            "member_mechanisms": mechanisms,
+            "mode": mode, "families": families, "member_roots": body["member_roots"],
+            "cases": {c["root_task_id"]: c["task_ids"] for c in body["cases"]},
             **counters,
         })
     return {**body, "triggers": triggers, "dossier_sha256": digest}

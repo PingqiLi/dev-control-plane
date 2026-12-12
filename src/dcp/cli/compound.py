@@ -185,7 +185,9 @@ def _distill_report(
     recurrence_clause = (
         f" Cross-task recurrence gate: emit a proposal ONLY when the failure mechanism recurs across at least "
         f"{min_evidence_tasks} distinct task IDs in evidence_tasks (len(set(evidence_tasks)) >= {min_evidence_tasks}). "
-        "Single-task slips must NOT generate proposals — leave proposals empty and explain in no_action_reason."
+        "Those IDs must represent distinct roots in member_roots. Use failure_examples and recurrences to verify "
+        "the same failure condition, entrypoint, fix and guard. A common title or path is not evidence of recurrence. "
+        "Prefer updating an existing card or candidate. Leave proposals empty when evidence is missing."
         if min_evidence_tasks > 1
         else ""
     )
@@ -280,6 +282,8 @@ def _distill(
         collected = client.request("POST", f"{base}/collect", {})
         triggers = collected.get("triggers") or triggers
 
+    if triggers.get("paused_for_backlog"):
+        return {"skipped": True, "reason": "backlog_paused", "triggers": triggers}
     mode = args.mode
     cadence = triggers if mode == "auto" else triggers.get(mode) or {}
     if not args.force and not cadence.get("due"):
