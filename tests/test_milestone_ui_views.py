@@ -28,9 +28,10 @@ def _html(resp: Any) -> str:
 def _assert_strict_csp(html_doc: str) -> None:
     assert 'style="' not in html_doc
     assert "onclick=" not in html_doc
-    # Only the external app.js script tag is permitted; zero inline <script> blocks.
     scripts = re.findall(r"<script\b[^>]*>", html_doc, re.IGNORECASE)
-    assert len(scripts) == 1 and re.fullmatch(r'<script src="/ui/assets/app\.js\?v=[0-9a-f]{16}" defer>', scripts[0])
+    assert len(scripts) == 2
+    assert re.fullmatch(r'<script src="/ui/assets/theme\.js\?v=[0-9a-f]{16}">', scripts[0])
+    assert re.fullmatch(r'<script src="/ui/assets/app\.js\?v=[0-9a-f]{16}" defer>', scripts[1])
 
 
 def _make_app(tmp_path: Path, spec: ProjectSpec) -> ControlPlaneApp:

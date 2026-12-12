@@ -162,7 +162,7 @@ class ControlPlaneApp(
             Route("HEAD", re.compile(r"^/ui/projects/(?P<pid>[^/]+)$"), self._handle_ui_board),
             Route("GET", re.compile(r"^/app\.webmanifest$"), self._handle_ui_manifest),
             Route("HEAD", re.compile(r"^/app\.webmanifest$"), self._handle_ui_manifest),
-            *(Route(method, re.compile(r"^/ui/assets/(?P<name>(?:app|dag|settings)\.(?:js|css)|(?:favicon|apple-touch-icon)\.png)$"),
+            *(Route(method, re.compile(r"^/ui/assets/(?P<name>(?:app|dag|settings)\.(?:js|css)|theme\.js|(?:favicon|apple-touch-icon)\.png)$"),
                     self._handle_ui_asset) for method in ("GET", "HEAD")),
             Route("GET", re.compile(r"^/ui/assets/projects/(?P<pid>[^/]+)/logo$"), self._handle_ui_project_logo),
             Route("HEAD", re.compile(r"^/ui/assets/projects/(?P<pid>[^/]+)/logo$"), self._handle_ui_project_logo),

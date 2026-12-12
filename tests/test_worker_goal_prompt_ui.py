@@ -23,8 +23,9 @@ def _assert_strict_csp(doc: str) -> None:
     assert 'style="' not in doc
     assert "onclick=" not in doc
     scripts = re.findall(r"<script\b[^>]*>", doc, re.IGNORECASE)
-    assert len(scripts) == 1
-    assert re.fullmatch(r'<script src="/ui/assets/app\.js\?v=[0-9a-f]{16}" defer>', scripts[0])
+    assert len(scripts) == 2
+    assert re.fullmatch(r'<script src="/ui/assets/theme\.js\?v=[0-9a-f]{16}">', scripts[0])
+    assert re.fullmatch(r'<script src="/ui/assets/app\.js\?v=[0-9a-f]{16}" defer>', scripts[1])
 
 
 def _extract_prompt_config(doc: str) -> dict:

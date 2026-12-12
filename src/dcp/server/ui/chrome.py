@@ -359,6 +359,15 @@ def _render_portal_nav_bar(
 """
 
 
+def render_head_assets(*, settings_css: bool = True) -> str:
+    """Apply the saved theme before CSS can paint with the system preference."""
+    extra = f'<link rel="stylesheet" href="{asset_url("settings.css")}">' if settings_css else ""
+    return f"""<script src="{asset_url('theme.js')}"></script>
+  <link rel="icon" type="image/png" sizes="128x128" href="{asset_url('favicon.png')}">
+  <link rel="apple-touch-icon" type="image/png" sizes="180x180" href="{asset_url('apple-touch-icon.png')}">
+  <link rel="stylesheet" href="{asset_url('app.css')}">{extra}"""
+
+
 def render_error_page(
     *,
     status: int,
@@ -377,9 +386,7 @@ def render_error_page(
   <link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
   <meta name="apple-mobile-web-app-title" content="TaskBoard">
   <title>{_esc(status)} · {_esc(title)} · DCP TaskBoard</title>
-  <link rel="icon" type="image/png" sizes="128x128" href="{asset_url('favicon.png')}">
-  <link rel="apple-touch-icon" type="image/png" sizes="180x180" href="{asset_url('apple-touch-icon.png')}">
-  <link rel="stylesheet" href="{asset_url('app.css')}">
+  {render_head_assets(settings_css=False)}
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳至主要内容</a>

@@ -5,7 +5,8 @@
   const root = document.documentElement;
   let theme = "system";
   try {
-    const saved = localStorage.getItem("dcp_ui_theme");
+    // Reuse the pre-paint choice, falling back if the early script failed to load.
+    const saved = root.dataset.theme || localStorage.getItem("dcp_ui_theme");
     if (themes.includes(saved)) theme = saved;
   } catch (_) {}
   const media = window.matchMedia?.("(prefers-color-scheme: dark)");

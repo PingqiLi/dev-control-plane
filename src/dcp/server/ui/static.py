@@ -30,6 +30,7 @@ for name, content_type in {
     "apple-touch-icon.png": "image/png",
     "dag.css": "text/css; charset=utf-8",
     "app.css": "text/css; charset=utf-8",
+    "theme.js": "application/javascript; charset=utf-8",
     "settings.js": "application/javascript; charset=utf-8",
     "settings.css": "text/css; charset=utf-8",
     "dag.js": "application/javascript; charset=utf-8",

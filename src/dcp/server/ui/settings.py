@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 from ...core.projects import COMPOUND_SUBFEATURES
-from .chrome import DCP_MARK_SVG, render_theme_toggle_button
+from .chrome import DCP_MARK_SVG, render_head_assets, render_theme_toggle_button
 from .common import _esc, _fmt_bytes, _fmt_duration_compact
 from .goal_views import render_milestone_editor_modal
 from .static import asset_url
@@ -190,11 +190,9 @@ def _heading(section, title):
 
 
 def _page(title, back, back_label, nav, main, attrs=""):
-    return f"""<!doctype html><html lang="zh-CN" data-theme="system"><head><meta charset="utf-8">
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{_esc(title)} · DCP</title>
-<link rel="icon" type="image/png" sizes="128x128" href="{asset_url('favicon.png')}">
-<link rel="apple-touch-icon" type="image/png" sizes="180x180" href="{asset_url('apple-touch-icon.png')}">
-<link rel="stylesheet" href="{asset_url('app.css')}"><link rel="stylesheet" href="{asset_url('settings.css')}">
+{render_head_assets()}
 <script defer src="{asset_url('settings.js')}"></script></head><body class="settings-page" {attrs}>
 <header><div class="settings-header-inner"><div class="settings-header-left"><a class="settings-back-link" href="{_esc(back)}">{DCP_MARK_SVG}<span>‹ {_esc(back_label)}</span></a><span class="settings-crumb-sep" aria-hidden="true">/</span><span class="settings-crumb-curr">{_esc(title)}</span></div>{render_theme_toggle_button("btn btn-sm")}</div></header>
 <main><div class="settings-title-bar"><h1>{_esc(title)}</h1></div><div class="settings-layout"><nav aria-label="{_esc(title)}">{nav}</nav>

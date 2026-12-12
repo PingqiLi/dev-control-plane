@@ -1,7 +1,7 @@
 """Comprehensive tests for UI-32: Interactive Task DAG Visualization & Active Assignee Visibility.
 
 Covers:
-- Strict CSP compliance (zero inline style/onclick, single `/ui/assets/app.js` script tag).
+- Strict CSP compliance (zero inline style/onclick, only external theme and app scripts).
 - Server-side authoritative assignee & lease-expiry semantics across >12 tasks (lazy-detail mode):
   claimed (active), claimed (expired lease -> '租约已到期，待核实'), verifying (separate state & assignee),
   and non-active states (no stale active assignee).
@@ -50,7 +50,9 @@ def _assert_strict_csp(html_doc: str) -> None:
     assert 'style="' not in html_doc
     assert "onclick=" not in html_doc
     scripts = re.findall(r"<script\b[^>]*>", html_doc, re.IGNORECASE)
-    assert len(scripts) == 1 and re.fullmatch(r'<script src="/ui/assets/app\.js\?v=[0-9a-f]{16}" defer>', scripts[0])
+    assert len(scripts) == 2
+    assert re.fullmatch(r'<script src="/ui/assets/theme\.js\?v=[0-9a-f]{16}">', scripts[0])
+    assert re.fullmatch(r'<script src="/ui/assets/app\.js\?v=[0-9a-f]{16}" defer>', scripts[1])
 
 
 def _make_app(tmp_path: Path, pid: str = "demo") -> ControlPlaneApp:

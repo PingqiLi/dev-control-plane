@@ -14,7 +14,13 @@ from ...pipeline.milestone_views import build_dependency_graph
 from .bottlenecks import render_bottlenecks
 from .cards import build_live_task_datasets, render_attention_section, render_filter_controls, render_task_groups
 from .category_progress import compose_scorecard_body_html
-from .chrome import _render_project_inline_logo, _render_portal_nav_bar, render_modals, render_sidebar_and_cross_project
+from .chrome import (
+    _render_project_inline_logo,
+    _render_portal_nav_bar,
+    render_head_assets,
+    render_modals,
+    render_sidebar_and_cross_project,
+)
 from .prompt_templates import collect_goal_prompt_targets
 from .common import (
     _PREFIX_TOKEN_RE,
@@ -581,9 +587,7 @@ def render_board_page(
   <link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
   <meta name="apple-mobile-web-app-title" content="TaskBoard">
   <title>DCP TaskBoard</title>
-  <link rel="icon" type="image/png" sizes="128x128" href="{asset_url('favicon.png')}">
-  <link rel="apple-touch-icon" type="image/png" sizes="180x180" href="{asset_url('apple-touch-icon.png')}">
-  <link rel="stylesheet" href="{asset_url('app.css')}"><link rel="stylesheet" href="{asset_url('settings.css')}">
+  {render_head_assets()}
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳至主要内容</a>
@@ -998,9 +1002,7 @@ def render_board_page(
   <link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
   <meta name="apple-mobile-web-app-title" content="TaskBoard">
   <title>{_esc(active_pid)} · DCP TaskBoard</title>
-  <link rel="icon" type="image/png" sizes="128x128" href="{asset_url('favicon.png')}">
-  <link rel="apple-touch-icon" type="image/png" sizes="180x180" href="{asset_url('apple-touch-icon.png')}">
-  <link rel="stylesheet" href="{asset_url('app.css')}"><link rel="stylesheet" href="{asset_url('settings.css')}">
+  {render_head_assets()}
 </head>
 <body data-active-project="{_esc(active_pid)}" data-view="{board_view}" data-layout="list" data-project-task-count="{len(tasks)}" data-group-by="{_esc(eff_group_by)}"{milestone_panel_attr}{board_rev_attr} data-attention-count="{att_cnt}" data-blocked-heads-count="{blocked_heads_cnt}" data-manual-count="{manual_cnt}" data-other-attention-count="{other_attn_total}" data-rendered-at="{int(ts_now)}">
   <a class="skip-link" href="#main-content">跳至主要内容</a>

@@ -103,7 +103,7 @@ def test_hashed_assets_over_http_and_lazy_panel(app, monkeypatch):
     for query in ("", "?layout=list", "?layout=dag", "?view=compound"):
         headers, page = request("/ui/projects/alpha" + query)
         assert "Cache-Control: no-store" in headers
-        assert re.findall(rb'<script src="([^"]+)"', page) == [asset_url("app.js").encode()]
+        assert re.findall(rb'<script src="([^"]+)"', page) == [asset_url(name).encode() for name in ("theme.js", "app.js")]
         assert asset_url("app.css").encode() in page and b"dag.js" not in page
         assert b'data-compound-scope-panel="project"' not in page
     build.assert_not_called()
