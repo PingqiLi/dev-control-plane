@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -10,12 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from dcp.core.db import StateDB
-from dcp.core.errors import ConflictError
+from dcp.core.engine import OperationEngine
+from dcp.core.errors import ConflictError, ControlPlaneError
 from dcp.core.projects import (
     ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config, resolve_compound_summary_language,
 )
 from dcp.core.schema import check_exact_keys, require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
+from dcp.core.tasks.path_inputs import delivered_paths
+from dcp.pipeline.path_evidence import git_delivery_paths
 from dcp.pipeline.patrol_signals import extract_historical_patterns
 from dcp.pipeline.rework_evidence import parent_task_id, read_rework_facts, task_family_roots
 from .backlog import evidence_dossier, recurring_roots, retain_examples
@@ -657,11 +661,44 @@ def _case_summary(task: TaskRecord) -> str:
     return task.title[:300]
 
 
-def _case_paths(task: TaskRecord) -> list[str]:
-    return [path for path in task.owned_paths if is_narrow_compound_path(path)][:8]
+def _case_paths(task: TaskRecord, db: StateDB, repo) -> dict:
+    """Use a bound delivery receipt or recover the exact target diff for sampled cases."""
+    plan = [p for p in task.planned_paths if is_narrow_compound_path(p)][:8]
+    if task.state not in ("done", "awaiting_acceptance"):
+        return {"owned_paths": plan}  # Unfinished case, keep its legacy planning-only schema.
+    result = {"owned_paths": [], "planned_paths": plan, "path_basis": "unknown"}
+    operation_id = task.context.get("last_settled_operation_id")
+    if not isinstance(operation_id, str) or not operation_id:
+        return result
+    try:
+        operation = OperationEngine(db).get(task.project_id, operation_id)
+        if (operation.kind != "deliver" or operation.state != "succeeded"
+                or not isinstance(operation.payload, dict) or operation.payload.get("task_id") != task.task_id
+                or not isinstance(operation.result, dict) or operation.result.get("delivered") is not True):
+            return result
+        merge = operation.result.get("merge")
+        if not isinstance(merge, dict) or merge.get("merged") is not True:
+            return result
+        commit = merge.get("new_head_sha") or merge.get("sha")
+        if not commit:
+            return result
+        evidence = delivered_paths(task, expected_commit=commit, trusted=True)
+        if evidence.status == "stale":
+            return result
+        if not evidence.verified:
+            if not repo or not merge.get("old_base_sha"):
+                return result
+            evidence = git_delivery_paths(repo, base_sha=merge["old_base_sha"], commit_sha=commit)
+        sample = [p for p in evidence.paths if is_narrow_compound_path(p)][:8]
+        result.update(owned_paths=sample, path_basis="delivery", delivered_commit=evidence.commit_sha,
+                      omitted_paths=len(evidence.paths) - len(sample))
+    except (ControlPlaneError, OSError, ValueError, subprocess.SubprocessError):
+        # Incomplete or pruned receipts cannot be replaced by today's task plan.
+        pass
+    return result
 
 
-def _case_batch(tasks: list[TaskRecord], pending: dict, mode: str, limit: int) -> list[dict]:
+def _case_batch(tasks: list[TaskRecord], pending: dict, mode: str, limit: int, *, db, repo) -> list[dict]:
     by_id = {t.task_id: t for t in tasks if not _governance(t)}
     recurrent = recurring_roots(pending)
     ranked = sorted(pending.items(), key=lambda item: (
@@ -685,7 +722,7 @@ def _case_batch(tasks: list[TaskRecord], pending: dict, mode: str, limit: int) -
         signals = {s for t in members for s in records.get(t.task_id, family)["signals"]}
         sample = max(members, key=lambda t: (t.updated_at, t.task_id))
         cases.append({"root_task_id": root, "task_ids": [t.task_id for t in members],
-                      "summary": _case_summary(sample), "owned_paths": _case_paths(sample), "signals": [
+                      "summary": _case_summary(sample), **_case_paths(sample, db, repo), "signals": [
                           s for s in ("review_rejected", "human_decision", "rework") if s in signals
                       ],
                       "has_rejection": "review_rejected" in signals, "has_decision": "human_decision" in signals})
@@ -700,7 +737,7 @@ def _case_batch(tasks: list[TaskRecord], pending: dict, mode: str, limit: int) -
             if root not in included:
                 included.add(root)
                 cases.append({"root_task_id": root, "task_ids": [task.task_id], "summary": task.title[:300],
-                              "owned_paths": _case_paths(task), "signals": ["done"],
+                              **_case_paths(task, db, repo), "signals": ["done"],
                               "has_rejection": False, "has_decision": False})
                 if len(cases) >= limit:
                     break
@@ -750,7 +787,9 @@ def build_compound_distill_dossier(
             "min_evidence_tasks_for_proposal": cfg["min_evidence_tasks_for_proposal"],
             "pause_distill_on_backlog": cfg["pause_distill_on_backlog"],
         },
-        "cases": _case_batch(tasks, state["pending_evidence"], mode, cfg["max_cases_per_batch"]),
+        "cases": _case_batch(tasks, state["pending_evidence"], mode, cfg["max_cases_per_batch"], db=db,
+                             repo=repo_dir or (spec.config.get("verify") or {}).get("repo_path")
+                             or (spec.config.get("goal_catalog") or {}).get("repo_path")),
         "card_drift": {key: drift[key][:20] for key in ("broken_anchor_cards", "crowded_dirs")},
         "roi_summary": {**roi_totals, "evaluation": roi["evaluation"] if "prevention" in roi else _roi_evaluation({}),
                         **{key: roi.get(key, [])[:20] for key in ("low_effectiveness_cards", "zero_hit_cards")}},

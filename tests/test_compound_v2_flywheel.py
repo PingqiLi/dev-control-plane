@@ -320,15 +320,20 @@ def test_author_receipts_require_active_work(db, tmp_path, task_state, holdout):
     for cid in ("one", "two"):
         write_card(tmp_path, cid, verified=datetime.now(UTC).date().isoformat())
     task = TaskBoard(db).add_task("demo", TaskSpec("T-1", "Task", owned_paths=("src/module.py",)))
+    if task_state == "claimed":
+        task = TaskBoard(db).claim_task("demo", task.task_id, owner_thread="author", harness="codex")
+    else:
+        # A synthetic rework projection lacks an active claim and must not record exposure.
+        task = replace(task, state=task_state)
     ctx = {}
-    attach_author_compound_lessons(ctx, spec, replace(task, state=task_state), author_view=True, db=db)
+    attach_author_compound_lessons(ctx, spec, task, author_view=True, db=db)
     if holdout:  # T-1 is in the first half of the holdout buckets.
         assert ctx == {"compound_mount": {"count": 0, "cards": [], "message": "本次已自动挂载 0 条避坑经验卡"}}
     else:
         assert [item["id"] for item in ctx["compound_lessons"]] == ["one"]
         assert [item["id"] for item in ctx["compound_more_cards"]] == ["two"]
     receipts = c.load_compound_telemetry(db, "demo")["receipts"]
-    if task_state == "ready":
+    if task_state != "claimed":
         assert receipts == {}
     else:
         assert receipts["T-1"]["holdout"] is holdout

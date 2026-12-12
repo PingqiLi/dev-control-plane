@@ -1,7 +1,6 @@
 """Explain the plan on the same host and plugin registry that execute it."""
 
 import subprocess
-from dataclasses import replace
 
 from .compound import attach_author_compound_lessons
 
@@ -77,7 +76,7 @@ def preview_task_checks(spec, plugin, task, packet, query):
     checklist["path_evidence"] = evidence.as_dict(include_paths=False)
     checklist["verification_plan"] = verification_plan(task.acceptance, task.exploratory_acceptance, paths, checklist)
     packet["candidate_checklist"] = checklist
-    attach_author_compound_lessons(packet, spec, replace(task, owned_paths=paths), author_view=True)
+    attach_author_compound_lessons(packet, spec, task, author_view=True, path_evidence=evidence)
 
 
 def task_land_checklist(spec, plugin, task):
@@ -170,7 +169,11 @@ def _plan(spec, plugin, files, packet, basis, *, baseline=None):
         if mode == "shadow" or (mode == "gated" and not skip):
             pre_config = candidate_reviewer_config(config)
             route["pre_land"] = _reviewer_families(pre_config, packet, pre_land=True)
-    signoff = _signoff(spec, plugin, files, packet)
+    # An acceptance reference can suggest a check but cannot impose signoff.
+    # Likewise a narrow preview cannot erase signoff on the declared plan.
+    declared = packet.get("delivery_scope") or packet.get("owned_paths") or ()
+    signoff_paths = tuple(dict.fromkeys((*declared, *files))) if basis == "changed_files" else declared
+    signoff = _signoff(spec, plugin, signoff_paths, packet)
     result["land_checklist"] = land_checklist(verify, result["review"], result["protected_paths"], signoff, route,
                                               basis=basis)
     return result

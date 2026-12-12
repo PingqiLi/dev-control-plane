@@ -22,8 +22,10 @@ from dcp.core.errors import ValidationError
 from dcp.core.projects import ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config
 from dcp.core.schema import require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
+from dcp.core.tasks.path_inputs import PathEvidence
 
 from ..domain_map import attribute_card, read_domain_map
+from ..path_evidence import opening_paths
 from .relevance import MATCH_KINDS, relevance
 from .checks import author_check, check_ref, safe_guard_path
 
@@ -510,6 +512,7 @@ def match_compound_cards_for_task(
     matched_rubrics: Sequence[Any] = (), open_findings: Sequence[Any] = (), now: float | None = None,
     domain_map: DomainMap | None = None,
     excluded_card_ids: Collection[str] = (), guards_verified: bool = False,
+    used: dict | None = None, incremental: bool = False,
 ) -> dict[str, Any]:
     cfg = resolve_compound_config(config)
     lessons: list[dict[str, Any]] = []
@@ -528,9 +531,15 @@ def match_compound_cards_for_task(
     owned = {_normalized_scope(p) for p in owned_paths if p}
     ranked = []
     hints = []
+    spent = dict(used or {})
+    seen = {item["check_ref"] for item in spent.values()}
+    if incremental and len(spent) >= cfg["max_injected_cards"]:
+        return _empty_match("session_budget")
     excluded = set(excluded_card_ids)
     for card in cards:
         if card.status != "active" or card.is_expired(ts, default_review_days=cfg["card_review_days"]):
+            continue
+        if incremental and (card.card_id in spent or check_ref(card) in seen):
             continue
         # A short ID embedded in a different word or path is not a card reference.
         reference = rf"(?<![\w./-]){re.escape(card.card_id.casefold())}(?![\w/-]|\.[\w-])"
@@ -562,7 +571,6 @@ def match_compound_cards_for_task(
 
     mounts = []
     versions = {}
-    budget = cfg["max_injected_bytes"]
     ranked.sort(key=lambda item: item[0])
     remaining = list(ranked)
     selected = set()
@@ -575,12 +583,20 @@ def match_compound_cards_for_task(
         ))
         rank, card, paths = remaining.pop(index)
         ref = check_ref(card)
-        if card.card_id in selected or (ref in emitted_checks and card.trigger and card.expected):
+        if card.card_id in selected or (ref in emitted_checks and (incremental or (card.trigger and card.expected))):
             continue
+        if card.card_id not in spent and len(spent) >= cfg["max_injected_cards"]:
+            if not lessons:
+                reason = "session_budget"
+            continue
+        # Re-reading a packet may show a previously charged card again.
+        # Charge only new cards against the *total* bytes of this claim.
+        used_elsewhere = sum(v["bytes"] for k, v in spent.items() if k != card.card_id and k not in selected)
+        budget = cfg["max_injected_bytes"] - used_elsewhere
         lesson = {"id": card.card_id, "path": card.rel_path, "mechanism": card.mechanism,
                   "check": card.check, "verified_at": card.verified_at, "evidence_tasks": list(card.evidence_tasks[:3])}
         if _json_size([*lessons, lesson]) > budget:
-            if lessons:
+            if lessons or incremental:
                 continue
             if not _fit_first_lesson(lesson, budget):
                 reason = "byte_budget"
@@ -602,7 +618,10 @@ def match_compound_cards_for_task(
                 minimal = {"check_ref": ref, "verification": "manual"}
                 if _json_size([*lessons, {**lesson, **minimal}]) <= budget:
                     lesson.update(minimal)
+            if incremental and "check_ref" not in lesson:
+                continue
             emitted_checks.add(ref)
+        spent[card.card_id] = {"check_ref": ref, "bytes": _json_size([lesson])}
         heading = next((line[2:].strip() for line in card.summary.splitlines() if line.startswith("# ")), "")
         mount = {"id": card.card_id, "title": card.title or heading or card.card_id, "matched_paths": matched,
                  "path": card.rel_path, "check": lesson["check"]}
@@ -618,7 +637,7 @@ def match_compound_cards_for_task(
         reason = None
     pointers = []
     for rank, card, _ in [*ranked, *sorted(hints, key=lambda row: row[0])]:
-        if len(pointers) >= cfg["max_overflow_pointers"]:
+        if incremental or len(pointers) >= cfg["max_overflow_pointers"]:
             break
         if card.card_id in selected or (card.trigger and card.expected and check_ref(card) in emitted_checks):
             continue
@@ -650,33 +669,71 @@ def _empty_match(reason: str) -> dict[str, Any]:
 
 def preview_compound_match(loaded: dict, paths: Sequence[str], config: dict, drift: dict) -> dict:
     broken = {item["card_id"] for item in drift["broken_anchor_cards"]}
-    return match_compound_cards_for_task(
+    match = match_compound_cards_for_task(
         loaded["cards"], paths, config=config, domain_map=loaded.get("domain_map"),
         excluded_card_ids=broken, guards_verified=not drift["error"],
     )
+    return {**match, "basis": "simulation"}
 
 
 def project_task_compound_context(
     spec: ProjectSpec, task: TaskRecord, *, matched_rubrics: Sequence[Any] = (),
     open_findings: Sequence[Any] = (), repo_dir: str | Path | None = None, now: float | None = None,
+    path_evidence: PathEvidence | None = None, previous_receipt: dict | None = None,
 ) -> dict[str, Any]:
     if not is_compound_subfeature_enabled(spec.config, "inject_author"):
         return _empty_match("disabled")
+    if path_evidence is None:
+        if not isinstance(task, TaskRecord) or (
+            task.owned_paths != task.planned_paths and not task.context.get("released_claim_paths")
+        ):
+            # Legacy projections supplied a record with only owned_paths replaced.
+            path_evidence = PathEvidence("plan", tuple(task.owned_paths))
+        else:
+            path_evidence = opening_paths(spec, task, repo_dir=repo_dir)
+    if path_evidence.source not in ("opening", "plan", "candidate") or (
+        path_evidence.source == "candidate" and not path_evidence.complete
+    ):
+        return _empty_match("unavailable_paths")
+    incremental = path_evidence.source == "candidate" and previous_receipt is not None
+    old = previous_receipt or {}
+    session = old.get("session", {})
+    held = old.get("holdout") or (old.get("first_assignment") or {}).get("holdout")
+    if incremental and held:
+        return _empty_match("holdout")
+    used = session.get("cards", {}) if session.get("owner_gen") == task.context.get("owner_gen") else {}
     loaded = load_compound_cards(spec, repo_dir=repo_dir, now=now)
+    if held:
+        result = _empty_match("holdout")
+        if mapping := loaded.get("domain_map"):
+            result["path_domains"] = mapping.explain(path_evidence.paths)
+        return result
     drift = scan_compound_card_drift(spec, loaded["cards"], repo_dir=repo_dir)
     broken_ids = {item["card_id"] for item in drift["broken_anchor_cards"]}
     # Keep legacy guidance readable on I/O errors, without unverified test links.
     cards = loaded["cards"]
     if drift["error"]:
+        if incremental:
+            return _empty_match("unverified_anchors")
         cards = [replace(card, guard_test=None) for card in cards]
     result = match_compound_cards_for_task(
-        cards, task.owned_paths, config=spec.config, task_id=task.task_id, root_task_id=_parent_id(task),
+        cards, path_evidence.paths, config=spec.config, used=used, incremental=incremental,
+        task_id=task.task_id, root_task_id=_parent_id(task),
         task_state=task.state, matched_rubrics=matched_rubrics, open_findings=open_findings, now=now,
         excluded_card_ids=broken_ids, guards_verified=not drift["error"], domain_map=loaded.get("domain_map"),
     )
 
     if mapping := loaded.get("domain_map"):
-        result["path_domains"] = mapping.explain(task.owned_paths)
+        result["path_domains"] = mapping.explain(path_evidence.paths)
+    result["basis"] = path_evidence.source
+    result["path_evidence"] = path_evidence.as_dict(include_paths=False)
+    if previous_receipt is not None:
+        charged = dict(used)
+        refs = {card.card_id: check_ref(card) for card in cards}
+        for lesson in result["lessons"]:
+            cid = lesson["id"]
+            charged[cid] = {"check_ref": refs[cid], "bytes": _json_size([lesson])}
+        result["session"] = {"owner_gen": task.context.get("owner_gen"), "cards": charged}
     return result
 
 

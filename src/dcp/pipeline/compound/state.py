@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from dcp.core.db import DatabaseBusyError, StateDB
@@ -86,7 +86,8 @@ def card_exposures(receipt: dict) -> dict:
 def record_compound_injection_receipt(
     db: StateDB, project_id: str, task_id: str, *, card_ids: Sequence[str],
     holdout: bool = False, now: float | None = None, card_versions: dict | None = None,
-    mounts: Sequence[dict] = (),
+    mounts: Sequence[dict] = (), session: dict | None = None, presentation: dict | None = None,
+    expected_receipt: dict | None = None, validate: Callable | None = None,
 ) -> bool:
     ts = time.time() if now is None else now
     ids = sorted(set(card_ids))
@@ -98,10 +99,22 @@ def record_compound_injection_receipt(
             if previous is None:
                 archived = db.kv_get_in_tx(conn, project_id, _ARCHIVED_RECEIPTS, task_id)
                 previous = archived[1] if archived else {}
+            # Git reads and matching happen outside this transaction. Debit only
+            # the exact claim, observation and budget used for that projection.
+            if expected_receipt is not None and previous != expected_receipt:
+                return False
+            if validate is not None and not validate(conn):
+                return False
             exposures = card_exposures(previous)
             refs = {m.get("id"): m["check_ref"] for m in mounts
                     if isinstance(m, dict) and isinstance(m.get("check_ref"), str)}
             current = {"card_ids": ids, "holdout": holdout, "exposures": exposures, "mounts": list(mounts)}
+            if session is not None:
+                current["session"] = session
+            elif "session" in previous:
+                current["session"] = previous["session"]
+            if presentation and ids:
+                current["presentation"] = presentation
             # Keep assignment independent from the latest presentation. For an
             # injected first read the immutable exposure already records its time.
             if previous.get("first_assignment"):
@@ -118,6 +131,8 @@ def record_compound_injection_receipt(
                 exposure = {"first_injected_at": ts, "card_version": (card_versions or {}).get(cid)}
                 if cid in refs:
                     exposure["check_ref"] = refs[cid]
+                if presentation:
+                    exposure["presentation"] = presentation
                 exposures.setdefault(cid, exposure)
             if previous and all(previous.get(k) == v for k, v in current.items()):
                 return False

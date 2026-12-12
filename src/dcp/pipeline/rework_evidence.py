@@ -367,7 +367,10 @@ def _assignment(receipt, first):
         exposures = {cid: {"first_injected_at": receipt.get("recorded_at")} for cid in receipt.get("card_ids", ())}
     dates = {k: _time(v.get("first_injected_at")) for k, v in exposures.items() if isinstance(v, dict)}
     exposure = min((at for at in dates.values() if at is not None), default=None)
-    versions = {k: exposures[k].get("card_version") for k, at in dates.items() if at is not None and at == exposure}
+    # Count all checks seen before submission, including a later path expansion.
+    # A late-only or unorderable first display remains diagnostic, never preventive.
+    versions = {k: exposures[k].get("card_version") for k, at in dates.items()
+                if at is not None and (at == exposure or (first is not None and at < first))}
     assignment = receipt.get("first_assignment") or {}
     holdout = assignment.get("holdout", receipt.get("holdout", False))
     at = _time(assignment.get("at", receipt.get("recorded_at"))) if holdout else exposure

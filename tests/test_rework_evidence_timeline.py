@@ -158,3 +158,20 @@ def test_tied_holdout_and_submission_cannot_be_a_pass(db):
     deliver(db)
     TaskBoard(db).complete_task("demo", "T", now=NOW + 12)
     assert facts(db)["T"].first_pass is None
+
+
+def test_scope_expansion_checks_before_and_after_submission_have_distinct_attribution(db):
+    task(db)
+    expose(db, 1, ("opening",), version="initial")
+    for when, name in ((3, "before"), (10, "tied"), (12, "after")):
+        compound.record_compound_injection_receipt(
+            db, "demo", "T", card_ids=[name], card_versions={name: name},
+            mounts=[{"id": name, "check_ref": "risk-" + name}], now=NOW + when)
+    deliver(db)
+    fact = facts(db)["T"]
+    assert fact.cohort == "injected" and fact.first_exposure == NOW + 1
+    assert fact.versions == {"opening": "initial", "before": "before"}
+    assert fact.check_refs == {"risk-before"}
+    assert set(compound.load_task_receipts(db, "demo", ["T"])["T"]["exposures"]) == {
+        "opening", "before", "tied", "after",
+    }

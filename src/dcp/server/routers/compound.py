@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 from ...core.errors import ConflictError, ValidationError
@@ -14,6 +15,8 @@ from ...core.projects import (
     resolve_compound_summary_language,
 )
 from ...core.schema import check_exact_keys, loads_strict_json, require
+from ...core.tasks.models import TaskRecord, get_task_spec_rev
+from ...core.tasks.path_inputs import PathEvidence
 from ...pipeline.compound import (
     adopt_compound_proposal,
     backfill_compound_proposal_summaries,
@@ -24,6 +27,7 @@ from ...pipeline.compound import (
     create_compound_curate_task,
     dismiss_compound_proposal,
     load_compound_cards,
+    load_task_receipts,
     preview_compound_match,
     scan_compound_card_drift,
     project_task_compound_context,
@@ -79,40 +83,108 @@ def append_compound_guide_rule(rules: list[str], config: dict[str, Any], command
         )
 
 
+def _author_fields(projected: dict) -> dict:
+    mounts = projected.get("mounts", [])
+    result = {"compound_mount": {"count": len(mounts), "message": f"本次已自动挂载 {len(mounts)} 条避坑经验卡",
+                                 "cards": mounts}}
+    if projected.get("lessons"):
+        result["compound_lessons"] = projected["lessons"]
+    if projected.get("more_cards"):
+        result["compound_more_cards"] = projected["more_cards"]
+    return result
+
+
+def _record_presentation(db, spec, task, projected, previous, *, observation_rev=None, validate_observation=None,
+                         paths=()):
+    def validate(conn):
+        row = conn.execute("SELECT * FROM tasks WHERE project_id = ? AND task_id = ?",
+                           (spec.project_id, task.task_id)).fetchone()
+        if not row:
+            return False
+        live = TaskRecord.from_row(row)
+        if (not task.claim_token or live.claim_token != task.claim_token or live.state != task.state
+                or live.owner_thread != task.owner_thread or task.project_id != spec.project_id
+                or live.context.get("owner_gen") != task.context.get("owner_gen")
+                or get_task_spec_rev(live.context) != get_task_spec_rev(task.context)
+                or (live.claim_lease_until is not None and live.claim_lease_until <= time.time())):
+            return False
+        return observation_rev is None or (
+            validate_observation is not None and validate_observation(conn, live, observation_rev, paths) is True)
+
+    refs = {item["id"]: item["check_ref"] for item in projected["lessons"] if "check_ref" in item}
+    mounts = [{**item, "check_ref": refs[item["id"]]} if item["id"] in refs else item
+              for item in projected.get("mounts", ())]
+    provenance = dict(projected.get("path_evidence") or {})
+    if observation_rev is not None:
+        provenance.update(source="observation", observation_rev=observation_rev, verified=False)
+    if mapping := projected.get("path_domains"):
+        provenance["mapping_sha256"] = mapping["sha256"]
+    return record_compound_injection_receipt(
+        db, spec.project_id, task.task_id, card_ids=projected.get("matched_card_ids") or (),
+        holdout=bool(projected.get("holdout")), card_versions=projected.get("card_versions"), mounts=mounts,
+        expected_receipt=previous, session=projected.get("session"), presentation=provenance, validate=validate,
+    )
+
+
+def present_candidate_compound(
+    db, spec, task_rec, evidence: PathEvidence, *, observation_rev=None, validate_observation=None,
+    matched_rubrics=(), open_findings=(),
+) -> dict:
+    """Return only new checks to an authenticated active author, never on a passive report.
+
+    Callers provide either trusted Git evidence or an atomic validation callback
+    checking the observed paths and revision in the claim's transaction. Losing
+    the receipt race means another response got the budget first.
+    """
+    if (not is_compound_subfeature_enabled(spec.config, "inject_author") or task_rec.state != "claimed"
+            or not task_rec.claim_token or task_rec.project_id != spec.project_id
+            or evidence.source != "candidate" or not evidence.complete or not evidence.paths):
+        return {}
+    if observation_rev is None:
+        if not evidence.verified or not evidence.base_sha or not evidence.commit_sha:
+            return {}
+    elif type(observation_rev) is not int or observation_rev < 1 or validate_observation is None:
+        return {}
+    previous = load_task_receipts(db, spec.project_id, [task_rec.task_id]).get(task_rec.task_id, {})
+    projected = project_task_compound_context(
+        spec, task_rec, path_evidence=evidence, previous_receipt=previous,
+        matched_rubrics=matched_rubrics, open_findings=open_findings,
+    )
+    if projected.get("holdout") or not projected.get("lessons"):
+        return {}
+    if not _record_presentation(db, spec, task_rec, projected, previous, observation_rev=observation_rev,
+                                validate_observation=validate_observation, paths=evidence.paths):
+        return {}
+    return _author_fields(projected)
+
+
 def attach_author_compound_lessons(
     ctx: dict[str, Any], spec: Any, task_rec: Any, *, author_view: bool, db: Any = None,
+    path_evidence: PathEvidence | None = None,
 ) -> None:
-    """Attach bounded compound lessons to author task context only when enabled and non-empty."""
+    """Attach a normal opening packet or a read-only candidate projection."""
     if not author_view or not is_compound_subfeature_enabled(spec.config, "inject_author"):
         return
+    present = (db is not None and path_evidence is None and task_rec.state in ("claimed", "rework")
+               and "notes" not in ctx)  # Full diagnostic reads are not author presentations.
+    previous = None
+    if present:
+        try:
+            previous = load_task_receipts(db, spec.project_id, [task_rec.task_id]).get(task_rec.task_id, {})
+        except Exception:
+            pass  # Telemetry is best-effort on the existing context read path.
     projected = project_task_compound_context(
-        spec,
-        task_rec,
-        matched_rubrics=ctx.get("matched_rubrics") or (),
-        open_findings=ctx.get("open_findings") or (),
+        spec, task_rec, matched_rubrics=ctx.get("matched_rubrics") or (),
+        open_findings=ctx.get("open_findings") or (), path_evidence=path_evidence, previous_receipt=previous,
     )
     if "path_domains" in projected:
         ctx["path_domains"] = projected["path_domains"]
-    mounts = projected.get("mounts", [])
-    ctx["compound_mount"] = {"count": len(mounts), "message": f"本次已自动挂载 {len(mounts)} 条避坑经验卡",
-                             "cards": mounts}
-    if projected.get("lessons"):
-        ctx["compound_lessons"] = projected["lessons"]
-    if projected.get("more_cards"):
-        ctx["compound_more_cards"] = projected["more_cards"]
-    if db is not None and task_rec.state in ("claimed", "rework"):
+    ctx.update(_author_fields(projected))
+    if previous is not None:
         try:
-            # Preserve the original display schema for legacy mounts. Carry only
-            # the deduplicated identifier into the existing telemetry receipt.
-            refs = {item["id"]: item["check_ref"] for item in projected["lessons"] if "check_ref" in item}
-            receipt_mounts = [{**item, "check_ref": refs[item["id"]]} if item["id"] in refs else item
-                              for item in mounts]
-            record_compound_injection_receipt(
-                db, spec.project_id, task_rec.task_id, card_ids=projected.get("matched_card_ids") or (),
-                holdout=bool(projected.get("holdout")), card_versions=projected.get("card_versions"), mounts=receipt_mounts,
-            )
+            _record_presentation(db, spec, task_rec, projected, previous)
         except Exception:
-            pass  # Telemetry is best-effort on the context read path.
+            pass  # A telemetry failure must not hide the original author guidance.
 
 
 def _parse_enforce_budget(body: dict[str, Any]) -> bool:

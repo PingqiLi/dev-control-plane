@@ -27,3 +27,35 @@ After collection, read `roi_summary.prevention` in `dcp compound status`. The au
 An optional [domain map](domain-map.md) lets the matcher distinguish services sharing a directory. A direct code anchor or explicit file takes precedence. The matcher checks each inherited directory match against that file's domain. Cross-domain evidence remains eligible. A sibling that extends a complete module name in the same mapped subdirectory can appear in extra references. For example, a check for export.py can be suggested on export_queue.py. An unrelated file in that folder receives no suggestion. Domain membership alone cannot trigger a check. Match details include the basis and paths.
 
 Directory and total card counts are descriptive. Routine review still runs on schedule, on volume, or when aging, broken or invalid cards or pending work warrant it. Compare mechanisms and verification checks before adding a card. For a unique equivalent pair, adoption targets the existing file so the worker can extend its evidence. Keep independent risks on the same code separate.
+
+## Distinguish suggestions, previews and actual presentations
+
+An opening packet uses the task's planned files and concrete entry points
+that hard acceptance criteria name and the target tree confirms. A verified
+file supersedes its broad planned ancestor for matching. A task without
+planned files can therefore receive a useful check. Changing a reservation
+does not change its subject. See [path evidence](path-coordination.md).
+
+For a candidate, match the current change set alone. Previewing an empty
+change set clears candidate suggestions. The candidate view, full diagnostics
+and `compound cards --paths` are read-only simulations. A simulation with an
+old plan and today's catalog cannot reconstruct a past author packet.
+
+Only an active author's opening response or explicit display of additional
+checks may record presentation. An uncommitted observation needs the same
+claim, current revision and exact reported paths. Merely observing files,
+renewing a lease or looking at the board cannot create an exposure. An
+incremental response omits previously shown checks and consumes the remaining
+card and byte budget for that claim. A holdout receives no incremental cards.
+The first presentation of each card retains its timestamp, card version,
+matching source and available mapping digest. These records show which
+suggestions the service supplied. They cannot prove that a test ran or that
+the author followed the advice.
+
+The prevention calculation includes distinct checks first shown strictly
+before the first submission. A later correction cannot improve the original
+prevention result. For completed distillation cases, `path_basis=delivery`
+identifies a verified settlement and an abbreviated sample of shipped files.
+The historical plan stays separate. A missing settlement or an unresolved
+truncated diff produces `path_basis=unknown`. For an unfinished case, the legacy
+`owned_paths` field without a delivery basis is only a plan.
