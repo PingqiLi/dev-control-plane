@@ -1,8 +1,10 @@
 """Pure task ordering. Scope membership is supplied by the application."""
 from collections.abc import Callable, Iterable, Mapping, Set
+from dataclasses import replace
 from typing import Any
 
 from .models import TaskRecord, _matches_label_filters
+from .scheduling import order_key
 
 
 def goal_critical(alignment: Any) -> bool:
@@ -20,7 +22,7 @@ def rank_candidates(
     candidates: Iterable[TaskRecord], dependents: Mapping[str, set[str]], goal_ids: Set[str], *,
     is_rework: Callable[[dict[str, Any]], bool], backpressure: bool, urgent_priority_cutoff: int,
     match_labels: tuple[str, ...], avoid_labels: tuple[str, ...], env_tag: str | None,
-    exclude_env_tags: tuple[str, ...],
+    exclude_env_tags: tuple[str, ...], impacts: Mapping[str, dict] | None = None,
 ) -> list[TaskRecord]:
     """Honor the existing rework, goal, ordinary priority layers and backlog exceptions."""
     if env_tag and env_tag.strip():
@@ -45,5 +47,9 @@ def rank_candidates(
         weight = int(alignment.get("remaining_weight", 0)) if isinstance(alignment, dict) else 0
         layer = 0 if rework else (1 if blocks_goal else 2)
         key = (layer, task.priority > 15, -weight, task.priority, -len(waiting), task.created_at, task.task_id)
+        if impacts is not None:
+            fact = impacts[task.task_id]
+            key = order_key(fact, (not rework, task.created_at, task.task_id))
+            task = replace(task, context={**task.context, "scheduling": fact})
         ranked.append((key, task))
     return [task for _, task in sorted(ranked, key=lambda pair: pair[0])]

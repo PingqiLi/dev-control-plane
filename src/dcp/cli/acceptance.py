@@ -28,6 +28,7 @@ from typing import Any, Callable
 from ..core.review_policy import review_post_land_cfg, review_pre_land_cfg
 from ..core.schema import sha256_json
 from ..core.tasks import acceptance_contract_sha256
+from ..core.tasks.scheduling import order_key
 from ..executors import (
     AcceptanceCheckpointStore,
     ReviewerCooldownStore,
@@ -192,7 +193,7 @@ _DEFAULT_REWORK_WAIT_S = 15 * 60
 
 def select_acceptance_batch_tasks(
     tasks: list[dict[str, Any]], *, batch_size: int, now: float | None = None,
-    rework_wait_threshold_s: float = _DEFAULT_REWORK_WAIT_S,
+    rework_wait_threshold_s: float = _DEFAULT_REWORK_WAIT_S, impacts: dict[str, dict] | None = None,
 ) -> list[dict[str, Any]]:
     """Select eligible tasks oldest first, promoting overdue rework and reserving one aged ordinary slot."""
     if batch_size <= 0:
@@ -212,13 +213,17 @@ def select_acceptance_batch_tasks(
         since = float(next((value for value in timestamps if value is not None), ts))
         rework = bool(ctx.get("rework_priority") or task.get("rework_priority")
                       or int(ctx.get("review_reject_count") or task.get("review_reject_count") or 0) >= 1)
-        rank = (not (rework and since <= cutoff), since, task.get("priority", 50), str(task["task_id"]))
-        ranked.append((rank, not rework and since <= cutoff, task))
+        age_rank = (since, task.get("priority", 50), str(task["task_id"]))
+        rank = (not (rework and since <= cutoff), *age_rank)
+        if impacts is not None:
+            rank = order_key(impacts[task["task_id"]], rank)
+        ranked.append((rank, age_rank if not rework and since <= cutoff else None, task))
 
     ranked.sort(key=lambda entry: entry[0])
     batch = ranked[:batch_size]
     if batch_size >= 2 and not any(ordinary for _, ordinary, _ in batch):
-        oldest_ordinary = next((entry for entry in ranked[batch_size:] if entry[1]), None)
+        oldest_ordinary = min((entry for entry in ranked[batch_size:] if entry[1]),
+                              key=lambda entry: entry[1], default=None)
         if oldest_ordinary is not None:
             batch[-1] = oldest_ordinary
     return [task for _, _, task in batch]
@@ -285,7 +290,7 @@ def _run_single_acceptance_batch(
         wait_hours = policy.get("rework_max_wait_hours")
         selected = select_acceptance_batch_tasks(
             [task_map.get(tid, {"task_id": tid}) for tid in task_ids],
-            batch_size=max_tasks if max_tasks > 0 else len(task_ids),
+            batch_size=max_tasks if max_tasks > 0 else len(task_ids), impacts=trigger.get("scheduling"),
             rework_wait_threshold_s=float(wait_hours) * 3600 if wait_hours is not None else _DEFAULT_REWORK_WAIT_S,
         )
         task_ids = [str(task["task_id"]) for task in selected]

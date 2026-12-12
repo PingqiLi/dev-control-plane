@@ -33,6 +33,34 @@ and `--env` filters narrow the result further. An empty scope yields no tasks.
 An unknown milestone or explicit anchor returns an error. Omit the scope
 options to query project-wide work.
 
+## Prefer work that can unblock another task
+
+Set `impact_scheduling = true` in the project manifest's `[tasks]` section to
+apply one ordering rule to ready work, remote pre-land claims and automatic
+acceptance batches. The setting requires the boolean value `true`. Omitting it
+keeps the existing queue order.
+
+A pending task counts toward a candidate only if that candidate is its last
+unfinished prerequisite. A separate external block or a second unresolved
+prerequisite contributes zero. Candidates that unlock goals come first, then
+goals themselves, then candidates that unlock other work. Priority and the
+stage's tie-breakers resolve ties. After an hour waiting, eligible items take
+precedence in arrival order within their lane. Ready queue age uses the task's
+last update as an estimate. Remote review uses queue creation time and
+acceptance uses entry into the acceptance queue.
+
+Remote reviewers compare the first 32 eligible queue entries, keeping gated
+work ahead of shadow work and excluding the reviewer's own submissions.
+The usual claim, path, signoff, retry and cooldown checks still apply.
+The post-land batch keeps a place for an aged ordinary task when there are
+at least two slots.
+
+Inspect `context.scheduling` in the next-task response, `scheduling` in a
+remote review claim or `trigger.scheduling` in `dcp acceptance status` for
+the reason, age and counts of directly unlocked tasks and goals. These are
+read-only estimates. Selecting a candidate never reserves a path or completes
+a dependency.
+
 ## Layouts, DAG tray and keyboard shortcuts
 
 Inside **全部任务 (Tasks)**, switch freely between three layouts (and group by status, dependency/milestone, or domain category):

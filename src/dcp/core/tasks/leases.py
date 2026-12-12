@@ -49,6 +49,7 @@ from .models import (
 )
 from .path_reservations import _PathReservations
 from .selection import goal_critical, rank_candidates
+from . import scheduling
 from .path_scope import find_paths_outside_owned, resolve_path_scope_policy
 
 
@@ -495,12 +496,17 @@ class TaskLeasesMixin:
                     (project_id,),
                 ).fetchone()[0]
                 backpressure = count >= max_awaiting_acceptance
-        now_ts = time.time()
+            now_ts = time.time()
+            impact = None
+            if scheduling.enabled(reservations.config):
+                since = {r["task_id"]: r["updated_at"] for r in ready_rows
+                         if allowed_task_ids is None or r["task_id"] in allowed_task_ids}
+                impact = scheduling.impacts(conn, project_id, since, now_ts)
         candidates = (TaskRecord.from_row(row) for row in ready_rows
                       if allowed_task_ids is None or row["task_id"] in allowed_task_ids)
         ranked = rank_candidates(
             (t for t in candidates if is_task_ready_for_claim(t, done_ids=done_ids, now_ts=now_ts)),
-            dependents, goal_ids, is_rework=self._is_effective_rework_priority,
+            dependents, goal_ids, is_rework=self._is_effective_rework_priority, impacts=impact,
             backpressure=backpressure, urgent_priority_cutoff=urgent_priority_cutoff,
             match_labels=match_labels, avoid_labels=avoid_labels, env_tag=env_tag, exclude_env_tags=exclude_env_tags,
         )

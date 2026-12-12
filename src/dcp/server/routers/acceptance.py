@@ -13,6 +13,7 @@ from dcp.server.services import (
     acceptance_service,
     acceptance_snapshots,
     acceptance_verdicts,
+    pre_land_selection,
     task_workflow,
     verdict_support,
 )
@@ -26,8 +27,6 @@ from dcp.server.services.acceptance_service import (
     _stale_pending_reason,
     _worker_project_config,
     active_reviewer_cooldowns,
-    expire_pre_land_job,
-    expire_pre_land_leases,
     fail_pre_land_job,
     record_reviewer_cooldowns_from_runs,
 )
@@ -38,7 +37,6 @@ from ...core.acceptance_runs import (
 
 import logging
 import re
-import secrets
 import subprocess
 import sys
 import time
@@ -59,6 +57,7 @@ from ...core.review_policy import (
 from ...core.db import PRE_LAND_ATTEMPT, PRE_LAND_QUEUE
 from ...core.schema import check_sha256, check_text, sha256_json
 from ...core.tasks import review_snapshot_fingerprint
+from ...core.tasks import scheduling
 from ...executors import acceptance_batch_policy, evaluate_batch_trigger
 from ...executors.acceptance_reviewer import (
     blocking_finding_reason,
@@ -232,67 +231,11 @@ class AcceptanceRouterMixin:
         attempts = body.get("max_attempts", cfg["max_claim_attempts"])
         if type(attempts) is not int or not 1 <= attempts <= 20:
             raise ValidationError("max_attempts must be an integer in [1, 20]")
-        with self.db.write() as conn:
-            now = time.time()
-            def complete_from_cache(candidate):
-                fp = candidate["fingerprint"]
-                report = self.db.reusable_pre_land_report(conn, pid, fp, now)
-                if not report:
-                    return False
-                candidate.update(status="completed", verdict=report["verdict"], completed_at=now, updated_at=now)
-                self.db.after_commit(lambda: _delete_pre_land_refs(spec, candidate))
-                self.db.kv_cas_put_in_tx(conn, pid, PRE_LAND_QUEUE, fp, candidate)
-                return True
-
-            expire_pre_land_leases(self.db, conn, spec, cfg, now)
-
-            job = None
-            while True:
-                row = conn.execute(
-                    "SELECT value_inline,value_cas_sha256,created_at FROM pre_land_records "
-                    "WHERE project_id=? AND namespace=? AND status='pending' AND "
-                    "(? IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(authors_json) WHERE value=?)) "
-                    "ORDER BY gated DESC, created_at, key LIMIT 1",
-                    (pid, PRE_LAND_QUEUE, principal.name if self.auth else None, principal.name),
-                ).fetchone()
-                if not row:
-                    break
-                candidate = self.db.unpack_json(row["value_inline"], row["value_cas_sha256"])
-                now = time.time()
-                if expire_pre_land_job(self.db, conn, spec, candidate, cfg, now) or complete_from_cache(candidate):
-                    continue
-                reason = _stale_pending_reason(conn, pid, candidate, row["created_at"])
-                if candidate.get("attempts", 0) - candidate.get("prior_attempts", 0) >= attempts:
-                    reason = "lease_expired"
-                if reason:
-                    fail_pre_land_job(self.db, conn, spec, candidate, reason, now)
-                    continue
-                job = candidate
-                break
-            if job:
-                attempt_id = job.setdefault("attempt_id", secrets.token_hex(16))
-                # Validate the same route even if a cooldown expires or is cleared during the lease.
-                active = active_reviewer_cooldowns(self.db, pid, conn=conn, now=now)
-                job["cooldown_profiles"] = sorted(active)
-                exec_deadline = min(now + cfg.get("timeout_seconds", 300), job.get("exec_deadline", float("inf")))
-                job.update(status="claimed", claimed_by=owner, claimed_principal=principal.name,
-                           claim_token=f"plr-{attempt_id}-{secrets.token_hex(16)}",
-                           claimed_at=now, exec_deadline=exec_deadline, lease_until=min(now + lease, exec_deadline),
-                           claim_generation=int(job.get("claim_generation") or 0) + 1,
-                           max_claim_attempts=min(job.get("max_claim_attempts", cfg.get("max_claim_attempts", 2)), attempts),
-                           attempts=int(job.get("attempts") or 0) + 1, updated_at=now)
-                self.db.kv_cas_put_in_tx(conn, pid, PRE_LAND_QUEUE, job["fingerprint"], job)
-                packet = self.db.cas.get_json(job["task_packet_cas_sha256"])
-                worker_cfg = cfg
-                if "routing_policy" in job:
-                    worker_cfg = {**{k: v for k, v in cfg.items() if k not in _ROUTING_FIELDS}, **job["routing_policy"]}
-                config = _worker_project_config(spec, worker_cfg, cooldown_profiles=tuple(active),
-                                                review_profile=job.get("review_profile"))
-        if not job:
-            return HttpResponse(200, {"claimed": False, "job": None})
-        remaining = max(0.0, job["exec_deadline"] - time.time())
-        return HttpResponse(200, {"claimed": True, "job": job, "task_packet": packet,
-                                  "project_config": config, "remaining_exec_seconds": remaining})
+        result = pre_land_selection.claim_review(
+            self.db, spec, cfg, owner=owner, principal=principal.name, authenticated=self.auth is not None,
+            attempts=attempts, lease=lease, clock=time.time,
+        )
+        return HttpResponse(200, result)
 
     def _pre_land_live_base(self, spec, job, heads):
         branch = job.get("target_branch")
@@ -646,15 +589,26 @@ class AcceptanceRouterMixin:
             for dep in task.depends_on:
                 if dep in awaiting_id_set and len(downstream.setdefault(dep, [])) < 5:
                     downstream[dep].append({"task_id": task.task_id, "state": task.state, "title": task.title})
+        use_impact = scheduling.enabled(proj.spec.config)
+        manual = set(policy.get("manual_acceptance_tasks") or ())
+        if use_impact:
+            manual.update(t["task_id"] for t in awaiting if isinstance(t["context"].get("human_signoff_pending"), dict))
         trigger = evaluate_batch_trigger(
             [review_queue_packet(packet) for packet in awaiting],
             batch_size=policy["batch_size"],
             max_wait_hours=policy["max_wait_hours"],
             rework_max_wait_hours=policy.get("rework_max_wait_hours"),
-            manual_task_ids=policy.get("manual_acceptance_tasks") or (),
+            manual_task_ids=manual,
             in_progress_task_ids=active_ip_ids,
             now=ts_now,
         )
+        if use_impact:
+            eligible_ids = set(trigger["task_ids"])
+            since = {t["task_id"]: t["context"].get("awaiting_acceptance_since") or t["updated_at"]
+                     for t in awaiting if t["task_id"] in eligible_ids}
+            with self.db.read() as conn:
+                conn.execute("BEGIN")
+                trigger["scheduling"] = scheduling.impacts(conn, pid, since, ts_now)
         requests = self.db.kv_get(pid, "acceptance_review", "requested")
         if requests:
             explicitly_requested = {t["task_id"] for t in awaiting if requests[1].get(t["task_id"]) == t["updated_at"]}
