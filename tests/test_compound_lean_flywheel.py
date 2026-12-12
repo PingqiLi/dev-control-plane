@@ -326,7 +326,7 @@ def test_roi_evaluation_verdicts() -> None:
         "holdout_done_30d": 15, "holdout_first_pass_rate": 0.60,
     })
     assert pos["sample_ready"] is True
-    assert pos["verdict"] == "positive"
+    assert pos["verdict"] == "inconclusive"
     assert pos["delta_first_pass_rate"] == 0.12
 
     neg = _roi_evaluation({
@@ -334,5 +334,5 @@ def test_roi_evaluation_verdicts() -> None:
         "holdout_done_30d": 16, "holdout_first_pass_rate": 0.52,
     })
     assert neg["sample_ready"] is True
-    assert neg["verdict"] == "neutral_or_negative"
+    assert neg["verdict"] == "inconclusive"
     assert neg["delta_first_pass_rate"] == -0.02

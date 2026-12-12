@@ -22,6 +22,7 @@ from .cards import (
     COMPOUND_CARD_STATUSES, CompoundCard, _DAY, _iso_timestamp, _parent_id,
     is_narrow_compound_path, load_compound_cards, scan_compound_card_drift,
 )
+from .evaluation import evaluate_lift as _roi_evaluation, prevention_metrics
 from .state import (
     _governance, _open_governance, active_task_rows, archived_context_fingerprints, card_exposures,
     freeze_batch, load_compound_state, load_task_receipts, save_collection,
@@ -262,7 +263,6 @@ def _task_metrics(tasks: dict, rejected: dict, ts: float, ratio: float) -> tuple
 
 
 _COHORTS = ("injected", "holdout", "unmatched")
-_ROI_MIN_SAMPLES_PER_COHORT = 15
 
 
 def _cohort_totals(summaries: Sequence[dict]) -> dict:
@@ -274,30 +274,6 @@ def _cohort_totals(summaries: Sequence[dict]) -> dict:
         passed = totals[pass_key] = sum(s.get(pass_key, 0) for s in summaries)
         totals[f"{cohort}_first_pass_rate"] = round(passed / done, 3) if done else None
     return totals
-
-
-def _roi_evaluation(totals: dict[str, Any]) -> dict[str, Any]:
-    """Objective A/B sample-readiness & lift verdict comparing injected vs holdout cohorts."""
-    inj_done = int(totals.get("injected_done_30d") or 0)
-    hold_done = int(totals.get("holdout_done_30d") or 0)
-    inj_rate = totals.get("injected_first_pass_rate")
-    hold_rate = totals.get("holdout_first_pass_rate")
-    delta = round(inj_rate - hold_rate, 3) if (inj_rate is not None and hold_rate is not None) else None
-    ready = inj_done >= _ROI_MIN_SAMPLES_PER_COHORT and hold_done >= _ROI_MIN_SAMPLES_PER_COHORT
-    if not ready or delta is None:
-        verdict = "insufficient_samples"
-    elif delta > 0.02:
-        verdict = "positive"
-    else:
-        verdict = "neutral_or_negative"
-    return {
-        "min_samples_per_cohort": _ROI_MIN_SAMPLES_PER_COHORT,
-        "injected_done_30d": inj_done,
-        "holdout_done_30d": hold_done,
-        "sample_ready": ready,
-        "delta_first_pass_rate": delta,
-        "verdict": verdict,
-    }
 
 
 def _roi_summary(cards: Sequence[CompoundCard], tasks: dict, rejected_ids: set[str], rework_times: dict,
@@ -344,7 +320,8 @@ def _roi_summary(cards: Sequence[CompoundCard], tasks: dict, rejected_ids: set[s
                       zero_hit_30d=card.status == "active" and counts["hit_tasks_30d"] == 0
                       and ts - _iso_timestamp(card.verified_at) >= 14 * _DAY)
     totals = _cohort_totals([cohorts])
-    return {**totals, "card_metrics": metrics, "evaluation": _roi_evaluation(totals),
+    prevention = prevention_metrics(facts.values(), cards, now=ts)
+    return {**totals, "card_metrics": metrics, "prevention": prevention, "evaluation": prevention["evaluation"],
             "low_effectiveness_cards": sorted(cid for cid, m in metrics.items() if m["low_effectiveness"]),
             "zero_hit_cards": sorted(cid for cid, m in metrics.items() if m["zero_hit_30d"])}
 
@@ -774,6 +751,12 @@ def build_compound_distill_dossier(
               "expired": c.is_expired(ts, default_review_days=cfg["card_review_days"])}
              for c in loaded["cards"] if c.status == "active"]
     roi_totals = _cohort_totals([roi])
+    if "prevention" in roi:
+        for label in _COHORTS:
+            group = roi["prevention"]["cohorts"][label]
+            roi_totals[label + "_done_30d"] = group["completed"]
+            roi_totals[label + "_first_pass_30d"] = group["first_pass"]
+            roi_totals[label + "_first_pass_rate"] = group["first_pass_rate"]
     body = {
         "project_id": spec.project_id, "mode": mode,
         "summary_language": resolve_compound_summary_language(spec.config),
@@ -784,7 +767,7 @@ def build_compound_distill_dossier(
         },
         "cases": _case_batch(tasks, state["pending_evidence"], mode, cfg["max_cases_per_batch"]),
         "card_drift": {key: drift[key][:20] for key in ("broken_anchor_cards", "crowded_dirs")},
-        "roi_summary": {**roi_totals, "evaluation": _roi_evaluation(roi_totals),
+        "roi_summary": {**roi_totals, "evaluation": roi["evaluation"] if "prevention" in roi else _roi_evaluation({}),
                         **{key: roi.get(key, [])[:20] for key in ("low_effectiveness_cards", "zero_hit_cards")}},
         "pending_proposals": [{key: p.get(key) for key in ("proposal_id", "kind", "title", "target_paths", "status")}
                               for p in state["pending_proposals"]],

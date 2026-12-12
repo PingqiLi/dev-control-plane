@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import PurePosixPath
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -454,7 +455,37 @@ def _drift_notice(broken):
     return f'<div class="compound-notice compound-drift"><strong>锚点漂移告警</strong><ul>{"".join(rows)}</ul></div>'
 
 
+def _prevention_panel(data):
+    groups, evaluation = data["cohorts"], data["evaluation"]
+    dates = [datetime.fromtimestamp(data[k], UTC).strftime("%Y-%m-%d") for k in ("window_start", "window_end")]
+    subtitle = f"{dates[0]} 至 {dates[1]} UTC，按首次提交归组。一个根任务及其拆单合计一个任务族。"
+    cards = []
+    for key, label in (("injected", "注入组"), ("holdout", "对照组"), ("unmatched", "未命中组")):
+        group = groups[key]
+        note = (f'共 {group["families"]} 个任务族，已完成 {group["completed"]}，在途 {group["unfinished"]}。'
+                f'首拒率 {_pass_rate(group["first_reject_rate"])}，重提 {group["resubmissions"]} 次。'
+                f'可归因的拒绝中同类复发 {_pass_rate(group["same_defect_rate"])}，'
+                f'另有 {group["unknown_defect"]} 个证据不足。')
+        cards.append(_metric(label + "一次通过率", _pass_rate(group["first_pass_rate"]), note))
+    verdict = {"positive": "有改善证据", "negative": "有退化证据", "insufficient_samples": "样本不足",
+               "inconclusive": "结论不确定"}.get(evaluation["verdict"], "结论不确定")
+    delta = evaluation["delta_first_pass_rate"]
+    effect = "—" if delta is None else f"{100*delta:+.1f}"
+    interval = evaluation["interval_95"]
+    bounds = "—" if interval is None else " 至 ".join(f"{v*100:+.1f}" for v in interval)
+    intervention = data["intervention"]
+    result = (f'注入组与对照组已完成任务族的一次通过率相差 {effect} 个百分点，95% 区间为 {bounds} 个百分点。'
+              f'每组至少 {evaluation["min_samples_per_cohort"]} 个完成样本，区间整体超过 ±{100*evaluation["min_effect"]:g} 个百分点才判定方向。')
+    detail = (f'首提后才读卡的任务族有 {intervention["families"]} 个，其中 {intervention["rejected_after"]} 个读卡后再被拒，'
+              f'{intervention["unfinished"]} 个在途。另有 {groups["unknown"]["families"]} 个任务族无法确定首提分组。')
+    body = (f'<div class="compound-roi-grid">{"".join(cards)}</div>'
+            f'<p class="compound-sample-note"><strong>{verdict}</strong>。{_esc(result)}</p><p class="muted">{_esc(detail)}</p>')
+    return _section("实证效果（30 天）", body, subtitle=subtitle)
+
+
 def _roi_panel(roi):
+    if roi and roi.get("prevention"):
+        return _prevention_panel(roi["prevention"])
     subtitle = "比较命中并注入、命中后留作对照及未命中任务的完成情况。"
     if not roi:
         return _section("实证效果（30 天）", _empty("尚无近 30 天的效果数据。"), subtitle=subtitle)
@@ -538,6 +569,11 @@ def _project_pulse_strip(p, pending_count):
     inj_rate = _pass_rate(roi.get("injected_first_pass_rate"))
     hold_rate = _pass_rate(roi.get("holdout_first_pass_rate"))
     roi_sub = f"对照 {hold_rate} · 已完 {roi.get('injected_done_30d', 0)} 项" if roi else "30 天样本积累中"
+    if roi.get("prevention"):
+        groups = roi["prevention"]["cohorts"]
+        inj_rate = _pass_rate(groups["injected"]["first_pass_rate"])
+        hold_rate = _pass_rate(groups["holdout"]["first_pass_rate"])
+        roi_sub = f'对照 {hold_rate} · 注入组已完成 {groups["injected"]["completed"]} 个任务族'
     health_val = f"失锚 {broken}" if broken else "健康"
     return (
         '<div class="compound-pulse-grid" aria-label="知识沉淀关键指标">'
