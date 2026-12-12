@@ -43,6 +43,12 @@ def author_hints(args, pid, packet):
         packet["next_action"] = task_command(args, pid, tid, "decision", "--decision-id",
                                              packet["decision_id"], "--action", "<chosen-action>")
     elif packet.get("open_findings"):
-        finding = packet["open_findings"][0]
-        packet["next_action"] = task_command(args, pid, tid, "rebuttal", "--finding-id", finding["finding_id"],
-                                             "--commit", "<candidate-sha>", "--evidence", "<verified-evidence>")
+        # The packet already carries the repair and retest instructions.
+        # Counter-evidence is optional and must refer to a specific open ID.
+        for finding in packet["open_findings"]:
+            if finding.get("status") == "insufficient_evidence":
+                packet["optional_rebuttal"] = task_command(
+                    args, pid, tid, "rebuttal", "--finding-id", finding["finding_id"],
+                    "--commit", "<candidate-sha>", "--evidence", "<verified-evidence>",
+                )
+                break

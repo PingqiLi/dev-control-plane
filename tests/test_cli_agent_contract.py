@@ -243,10 +243,12 @@ def test_rework_hint_uses_open_finding_and_quotes_target(app, capsys):
     app.tasks.update_task_context("demo", "T-1", {
         "review_reject_count": 1, "last_acceptance_review": {
             "verdict": "reject", "open_finding_ids": ["open finding"],
+            "locked_finding_statuses": [{"finding_id": "open finding", "status": "insufficient_evidence"}],
             "findings": [{"finding_id": "closed"}, {"finding_id": "open finding"}]}})
     assert main(["--db", str(app.db.path), "task", "context", "--full", "--project", "demo", "--id", "T-1"]) == 0
     ctx = json.loads(capsys.readouterr().out)["context"]
-    args = build_parser().parse_args(shlex.split(ctx["next_action"])[1:])
+    assert "next_action" not in ctx
+    args = build_parser().parse_args(shlex.split(ctx["optional_rebuttal"])[1:])
     assert (args.db, args.action, args.finding_id) == (app.db.path, "rebuttal", "open finding")
 
 

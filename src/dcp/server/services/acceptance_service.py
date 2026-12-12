@@ -17,7 +17,7 @@ from dcp.core.review_policy import (
     review_signoff_cfg,
 )
 from dcp.core.schema import check_git_sha, check_sha256, sha256_json
-from dcp.core.tasks import TERMINAL_TASK_STATES, has_active_delivery_fence
+from dcp.core.tasks import TERMINAL_TASK_STATES, get_task_spec_rev, has_active_delivery_fence
 from dcp.executors import acceptance_batch_policy
 from dcp.executors.rework_diagnosis import attach_diagnosis, review_findings
 from dcp.executors.review_delta import review_delta_evidence
@@ -392,6 +392,13 @@ def pre_land_rework_updates(
         "review_feedback": {
             "at": ts,
             "verdict": "reject", "commit_sha": review["commit_sha"], "review_fingerprint": fingerprint,
+            "spec_rev": get_task_spec_rev(task.context),
+            "locked_finding_statuses": [
+                {"finding_id": check["finding_id"], "status": check["status"]}
+                for check in review.get("locked_finding_statuses") or [] if isinstance(check, dict)
+                and isinstance(check.get("finding_id"), str) and check["finding_id"] in remaining
+                and check.get("status") in ("insufficient_evidence", "reproducible")
+            ],
             "open_finding_ids": sorted(remaining), "findings": remaining_values,
             **{key: review[key] for key in ("review_profile", "review_path_evidence") if key in review},
             "blocker_count": blocker_cnt, "major_count": major_cnt,

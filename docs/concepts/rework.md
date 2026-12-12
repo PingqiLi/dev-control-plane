@@ -18,3 +18,12 @@ To use the rule, set `bounded_repair = "enabled"` and `auto_converge_extra_round
 A grant is shared by the root task and its split follow-ups. The decision and consumption commit together. Replays, edits, reassignments and a larger numeric budget do not create a second grant. Pre-land review retains a valid claim. Post-land review returns work to the normal claim queue. A released token cannot be reused. CI, candidate checks, approval and split requirements still apply.
 
 Inspect `review_feedback.rework_decision.repair` for the root, mode, eligibility, reason, grant, remaining allowance and next action. When a previously available legacy retry becomes ineligible under the stricter rule, the task goes to arbitration. An exhausted retry cannot authorize an otherwise forbidden split.
+
+
+## Which findings to work on
+
+The author context and independent reviewer use the same round selection. The latest applicable pre-land or post-land review supplies the checklist. A diagnosis is optional. A result from a different recorded task revision or a retryable infrastructure failure cannot replace a valid review. For legacy records without reliable timestamps, an explicit revision, a known candidate, a settled outcome and a recorded list of open IDs help identify the applicable feedback. Raw records remain in the full context history.
+
+A later pass or an explicitly empty open list removes stale repair instructions. The reviewer still requires evidence to close a frozen check. A repeated finding ID keeps the latest description and location. Reproduced defects come first. Reproduce each at the named entry point, fix it and run the relevant regression checks against the revised candidate. An outstanding specification acknowledgement or an existing arbitration decision takes priority.
+
+For an `insufficient_evidence` disposition the CLI can include an `optional_rebuttal` command. Supply verified evidence bound to the finding and candidate SHA if it addresses the concern. This command is optional. It does not settle the review, grant another attempt or change signoff requirements.

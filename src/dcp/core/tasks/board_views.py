@@ -1,12 +1,12 @@
 """Task context packets and progress summaries."""
 from __future__ import annotations
 
-import re
 import time
 from typing import Any
 from ..review_policy import review_post_land_cfg
 from ..projects import ProjectRegistry
-from ..schema import loads_strict_json, sha256_json
+from ..schema import loads_strict_json
+from .review_feedback import cleared, open_items, select_feedback
 from .interface_contracts import interface_view
 from .fsm import get_blocked_since, get_effective_block_kind, get_escalation_kind, get_escalation_source
 from .models import (TASK_CONTEXT_TEXT_LIMIT, TaskRecord, build_spec_status, spec_thin_warning,
@@ -77,7 +77,7 @@ def _compact_rework_finding(item: Any) -> dict[str, Any] | str | None:
         return s[:200] if s else None
     if not isinstance(item, dict):
         return None
-    file_val = str(item.get("file") or "").strip()
+    file_val = str(item.get("file") or item.get("path") or "").strip()
     raw_line = item.get("line")
     line_val: int | str | None = None
     if isinstance(raw_line, int) and not isinstance(raw_line, bool):
@@ -143,53 +143,44 @@ def _matched_path_rubrics(config: dict[str, Any], paths: tuple[str, ...]) -> lis
 
 def _author_open_findings(task: TaskRecord) -> list[dict[str, Any]]:
     ctx = task.context
-    review = ctx.get("last_acceptance_review") or ctx.get("review_feedback") or {}
-    feedback = ctx.get("review_feedback")
-    if isinstance(feedback, dict) and feedback.get("diagnosis") and isinstance(review, dict):
-        if (feedback.get("at") or 0) > (review.get("at") or 0):
-            review = feedback
-    if not isinstance(review, dict):
-        review = {}
-    if review.get("verdict") == "pass" or review.get("infra_retryable"):
+    review = select_feedback(ctx)
+    if cleared(review):
         return []
     locked = ctx.get("locked_rework_findings") or []
-    open_ids = review.get("open_finding_ids")
-    # The settled open-ID list, including an empty list, takes precedence over older checklists.
-    findings = locked or review.get("findings") or []
-    if isinstance(open_ids, list):
-        findings = [*(review.get("findings") or []), *locked]
-    by_id = {}
-    for item in findings:
-        if isinstance(item, str):
-            item = {"detail": item}
-        if not isinstance(item, dict) or item.get("status") in ("closed", "resolved"):
+    ids = review.get("open_finding_ids")
+    if locked and not isinstance(ids, list):
+        # Historical operator-frozen checklists predate open-ID receipts.
+        items = open_items({**review, "findings": locked})
+    else:
+        items = open_items(review, locked=locked)
+    status = {}
+    for check in review.get("locked_finding_statuses") or ():
+        if isinstance(check, dict) and isinstance(fid := check.get("finding_id"), str):
+            if check.get("status") in ("reproducible", "insufficient_evidence"):
+                if status.get(fid) != "reproducible":
+                    status[fid] = check["status"]
+    result = []
+    for item in items:
+        if not locked and ids is None and item.get("severity") == "minor":
             continue
-        if not locked and open_ids is None and item.get("severity") == "minor":
-            continue
+        fid = item["finding_id"]
         detail = item.get("detail") or item.get("summary") or item.get("title") or ""
         location = str(item.get("location") or item.get("file") or item.get("path") or "")
-        fid = item.get("finding_id")
-        if not fid:
-            # Reproduce the review fingerprint for legacy checklist entries without a stored ID.
-            path = location.strip().strip("`'\"").replace("\\", "/")
-            path = re.sub(r":\d+(?::\d+)?(?:-\d+)?$", "", path).strip()
-            if " (" in path and path.endswith(")"):
-                path = path.split(" (", 1)[0].strip()
-            path = re.sub(r"^(?:\./)+", "", path).strip("/")
-            rule = " ".join(str(item.get("rule") or detail).casefold().split())
-            fid = "F-" + sha256_json([path, rule])[:16]
-        by_id[fid] = {"finding_id": fid, "summary": str(detail)[:300], "location": location[:160]}
-        for key in ("ac", "ac_ref", "acceptance_criterion", "recheck_hint"):
+        if not item.get("location") and item.get("line"):
+            location += ":" + str(item["line"])
+        entry = {"finding_id": fid, "summary": str(detail)[:300], "location": location[:160]}
+        for key in ("ac", "ac_ref", "acceptance_criterion", "recheck_hint", "evidence_quote"):
             if item.get(key):
-                by_id[fid][key] = item[key]
-    if isinstance(open_ids, list):
-        return [by_id.get(fid, {"finding_id": fid}) for fid in dict.fromkeys(open_ids)]
-    return list(by_id.values())
+                entry[key] = str(item[key])[:240]
+        if fid in status:
+            entry["status"] = status[fid]
+        result.append(entry)
+    return sorted(result, key=lambda f: f.get("status") == "insufficient_evidence")
 
 
 def _active_diagnosis(task: TaskRecord, open_findings: list[dict]) -> dict | None:
     ctx = task.context
-    feedback = ctx.get("review_feedback") or {}
+    feedback = select_feedback(ctx)
     dx = feedback.get("diagnosis") if isinstance(feedback, dict) else None
     if not isinstance(dx, dict) or feedback.get("verdict") != "reject" or feedback.get("infra_retryable"):
         return None
@@ -263,11 +254,10 @@ def _build_rework_guidance(ctx: dict[str, Any]) -> tuple[dict[str, Any] | None, 
     if reject_count < 1:
         return None, False
 
-    raw_latest: list[Any] = []
-    if isinstance(last_rev, dict) and isinstance(last_rev.get("findings"), list) and last_rev["findings"]:
-        raw_latest = list(last_rev["findings"])
-    elif isinstance(rev_fb, dict) and isinstance(rev_fb.get("findings"), list) and rev_fb["findings"]:
-        raw_latest = list(rev_fb["findings"])
+    chosen = select_feedback(ctx)
+    if cleared(chosen) or (not chosen and (last_rev or rev_fb) and not ctx.get("locked_rework_findings")):
+        return None, False
+    raw_latest = open_items(chosen)
 
     latest_findings: list[Any] = []
     for item in raw_latest:
@@ -280,6 +270,11 @@ def _build_rework_guidance(ctx: dict[str, Any]) -> tuple[dict[str, Any] | None, 
     locked_findings: list[Any] = []
     raw_locked = ctx.get("locked_rework_findings")
     if isinstance(raw_locked, list):
+        ids = chosen.get("open_finding_ids")
+        if isinstance(ids, list) and raw_locked:
+            current = open_items(chosen, locked=raw_locked)
+            frozen = {item["finding_id"] for item in open_items({}, locked=raw_locked)}
+            raw_locked = [item for item in current if item["finding_id"] in frozen]
         for item in raw_locked:
             comp = _compact_rework_finding(item)
             if comp is not None:
@@ -287,7 +282,7 @@ def _build_rework_guidance(ctx: dict[str, Any]) -> tuple[dict[str, Any] | None, 
                 if len(locked_findings) >= _MAX_REWORK_FINDINGS:
                     break
 
-    requires_deep_refactor = bool(reject_count >= 2 and not (rev_fb or {}).get("diagnosis"))
+    requires_deep_refactor = bool(reject_count >= 2 and not chosen.get("diagnosis"))
     try:
         lock_rounds = max(0, int(ctx.get("lock_rework_rounds") or 0))
     except (TypeError, ValueError):
@@ -448,7 +443,7 @@ class TaskBoardViewsMixin:
                 "issue_body_status": body_info["status"],
                 "issue_body_truncated": body_info["status"] == "truncated",
                 "issue_body_cas_sha256": body_info["cas_sha256"],
-                "review_feedback": task.context.get("review_feedback"),
+                "review_feedback": select_feedback(task.context) or None,
                 "notes": task.context,
             })
             if desc_info["status"] in ("truncated", "missing_cas") or body_info["status"] in ("truncated", "missing_cas"):
@@ -483,7 +478,8 @@ class TaskBoardViewsMixin:
                     if diagnosis := _active_diagnosis(task, findings):
                         packet["rework_diagnosis"] = diagnosis
                     packet["rebuttal_endpoint"] = f"POST /v1/projects/{project_id}/tasks/{task_id}/rebuttals"
-                    packet["recheck_hint"] = "Recheck each open finding against its acceptance criterion at the submitted commit."
+                    packet["recheck_hint"] = ("Reproduce each open defect at its entry point, fix it and rerun the "
+                                              "affected checks against the acceptance criteria on the revised candidate.")
         return packet
 
     def project_state_counts(self) -> dict[str, dict[str, int]]:

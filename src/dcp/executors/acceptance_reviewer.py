@@ -29,6 +29,10 @@ from typing import Any
 from ..core.review_policy import candidate_reviewer_config, review_post_land_cfg, review_pre_land_cfg
 from ..core.errors import ValidationError
 from ..core.schema import check_git_sha, sha256_json
+from ..core.tasks.review_feedback import (
+    cleared, closed_finding_ids, finding_fingerprint, normalize_location as _normalize_rel_path,
+    open_items, select_feedback,
+)
 from ..core.tasks.fsm import completion_review_scope
 from ..core.tasks import acceptance_contract_sha256, find_paths_outside_owned
 from ..harnesses.registry import HarnessRegistry as ReviewerHarnessRegistry, get_reviewer_harness_registry
@@ -191,7 +195,6 @@ _INFRA_FAILOVER_CATEGORIES: frozenset[str] = frozenset(
     }
 )
 
-_LINE_SUFFIX_RE = re.compile(r":\d+(?::\d+)?(?:-\d+)?$")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _SEVERITY_RANK: dict[str, int] = {"blocker": 0, "major": 1, "minor": 2}
 _VALID_FINDING_SCOPES: tuple[str, ...] = ("core_ac", "previous_finding", "direct_regression", "edge_case", "data_integrity")
@@ -333,22 +336,6 @@ def is_reviewer_infra_error(run: dict[str, Any]) -> bool:
     info = _extract_run_error_info(run)
     cat = str(info.get("category") or "cli_error").strip().lower()
     return bool(info.get("retryable", False)) or cat in _INFRA_FAILOVER_CATEGORIES
-
-
-def _normalize_rel_path(raw: str) -> str:
-    """Normalize a repo-relative file path or finding location (stripping line numbers & wrappers)."""
-    text = str(raw or "").strip().strip("`'\"").replace("\\", "/")
-    if not text:
-        return ""
-    # Strip trailing `:line` / `:line:col` / `:start-end` suffixes from finding locations
-    text = _LINE_SUFFIX_RE.sub("", text).strip()
-    # Drop optional line ranges written like `path (L10-L20)`
-    if " (" in text and text.endswith(")"):
-        text = text.split(" (", 1)[0].strip()
-    while text.startswith("./"):
-        text = text[2:]
-    text = text.lstrip("/").rstrip("/")
-    return text
 
 
 def _top_domain_for_path(norm_path: str) -> str:
@@ -1431,32 +1418,12 @@ def _landed_commit_sha(pkt: dict[str, Any]) -> str:
     return str(summary.get("commit_sha") or pkt.get("commit_sha") or next(commits, {}).get("commit_sha") or "").strip()
 
 
-def _review_timestamp(review: dict[str, Any] | None) -> float:
-    if not review or review.get("infra_retryable"):
-        return 0.0
-    try:
-        timestamp = float(review.get("at") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    return timestamp if math.isfinite(timestamp) else 0.0
-
-
 def _prior_review_sha(pkt: dict[str, Any]) -> str:
     ctx = pkt.get("context") if isinstance(pkt.get("context"), dict) else {}
     if prior := pkt.get("prior_review_sha") or ctx.get("prior_review_sha"):
         return str(prior).strip()
-    history = (pkt.get("review_feedback"), ctx.get("review_feedback"),
-               ctx.get("last_acceptance_review"), pkt.get("last_acceptance_review"))
-    candidates = [
-        review for review in history if isinstance(review, dict) and not review.get("infra_retryable")
-        and review.get("verdict") in (None, "reject") and review.get("commit_sha")
-    ]
-    if not candidates:
-        return ""
-    # Prefer the freshest rejection. Legacy records without timestamps retain
-    # feedback-first ordering, including after a failed infrastructure retry.
-    latest = max(candidates, key=_review_timestamp)
-    return str(latest["commit_sha"]).strip()
+    review = select_feedback(pkt)
+    return "" if cleared(review) else str(review.get("commit_sha") or "").strip()
 
 
 def resolve_effective_task_paths(pkt: dict[str, Any], *, workdir: Path | None = None) -> list[str]:
@@ -2733,12 +2700,6 @@ def run_per_task_reviewers_parallel(
     return runs
 
 
-def finding_fingerprint(item: dict[str, Any]) -> str:
-    path = _normalize_rel_path(item.get("location") or item.get("file") or item.get("path") or "")
-    summary = item.get("rule") or item.get("detail") or item.get("summary") or item.get("title") or ""
-    return "F-" + sha256_json([path, " ".join(str(summary).casefold().split())])[:16]
-
-
 def _normalize_rereview_finding(item: Any) -> dict[str, Any] | None:
     """Assign legacy checklist entries an identity before cropping their display text."""
     if isinstance(item, str):
@@ -2789,45 +2750,9 @@ def extract_task_rereview_meta(pkt: dict[str, Any]) -> dict[str, Any]:
             if nf is not None:
                 locked_findings.append(nf)
 
-    raw_prev: Any = pkt.get("previous_findings")
-    if not isinstance(raw_prev, list) or not raw_prev:
-        raw_prev = ctx.get("previous_findings")
-    if not isinstance(raw_prev, list) or not raw_prev:
-        last_rev = ctx.get("last_acceptance_review") if isinstance(ctx.get("last_acceptance_review"), dict) else None
-        rev_fb = pkt.get("review_feedback") if isinstance(pkt.get("review_feedback"), dict) else None
-        if rev_fb is None:
-            rev_fb = ctx.get("review_feedback") if isinstance(ctx.get("review_feedback"), dict) else None
-        last_valid = (
-            last_rev is not None
-            and isinstance(last_rev.get("findings"), list)
-            and bool(last_rev["findings"])
-            and (last_rev.get("verdict") == "reject" or reject_count >= 1)
-        )
-        fb_valid = (
-            rev_fb is not None
-            and isinstance(rev_fb.get("findings"), list)
-            and bool(rev_fb["findings"])
-        )
-        last_at = _review_timestamp(last_rev)
-        fb_at = _review_timestamp(rev_fb)
-        prefer_fb = fb_valid and (
-            not last_valid
-            or bool(last_rev and last_rev.get("infra_retryable"))
-            or fb_at > last_at
-            or (
-                rev_fb is not None
-                and last_rev is not None
-                and rev_fb.get("commit_sha")
-                and rev_fb.get("commit_sha") != last_rev.get("commit_sha")
-                and fb_at >= last_at
-            )
-        )
-        if prefer_fb:
-            raw_prev = rev_fb["findings"]  # type: ignore[index]
-        elif last_valid:
-            raw_prev = last_rev["findings"]  # type: ignore[index]
-        elif fb_valid:
-            raw_prev = rev_fb["findings"]  # type: ignore[index]
+    review = select_feedback(pkt)
+    legacy = pkt.get("previous_findings") or ctx.get("previous_findings") or []
+    raw_prev = open_items(review, previous=legacy, locked=locked_findings if "open_finding_ids" in review else ())
 
     previous_findings: list[dict[str, str]] = []
     if isinstance(raw_prev, list):
@@ -2841,10 +2766,11 @@ def extract_task_rereview_meta(pkt: dict[str, Any]) -> dict[str, Any]:
     if not fallback and (pkt.get("substantive_ac_change") or ctx.get("substantive_ac_change")):
         fallback = "substantive AC change"
     closed = set(pkt.get("closed_finding_ids") or ctx.get("closed_finding_ids") or ())
-    for review in (pkt.get("review_feedback"), ctx.get("review_feedback"),
-                   ctx.get("last_acceptance_review"), pkt.get("last_acceptance_review")):
-        if isinstance(review, dict) and not review.get("infra_retryable"):
-            closed.update(closed_finding_ids(review.get("locked_finding_statuses") or []))
+    # A later open disposition wins over stale closure evidence. A pass or
+    # an empty author list by itself never retires a frozen reviewer check.
+    closed.update(closed_finding_ids(review.get("locked_finding_statuses") or []))
+    if isinstance(open_ids := review.get("open_finding_ids"), list):
+        closed.difference_update(fid for fid in open_ids if isinstance(fid, str))
     meta = {
         "review_profile": profile or "code_strict",
         "review_profile_spec": pkt.get("review_profile_spec", ctx.get("review_profile_spec")),
@@ -3014,18 +2940,6 @@ def blocking_finding_reason(
         elif "regression_cause" not in finding and not meta.get("prior_review_sha"):
             return _BLOCKER_RULE  # Preserve previously settled, unversioned finding formats.
     return ""
-
-
-def closed_finding_ids(checks: list[dict[str, Any]]) -> set[str]:
-    """A conflicting or evidence-free assessment cannot retire a frozen entry."""
-    closed, unresolved = set(), set()
-    for check in checks:
-        if isinstance(check, dict) and check.get("finding_id"):
-            if check.get("status") == "closed" and str(check.get("evidence") or "").strip():
-                closed.add(check["finding_id"])
-            else:
-                unresolved.add(check["finding_id"])
-    return closed - unresolved
 
 
 def _incomplete_checklist(item: dict[str, Any], meta: dict[str, Any], min_confidence: float) -> bool:
