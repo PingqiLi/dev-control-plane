@@ -390,9 +390,14 @@ h1, h2, h3, h4, strong { color: var(--text-strong); font-weight: 600; }
   body[data-view="scorecard"] .view-slot[data-views~="scorecard"],
   body[data-view="infra"] .view-slot[data-views~="infra"] { display: block; }
   body:not([data-view="scorecard"]):not([data-view="review"]) .slot-overview { display: none; }
-  body[data-has-milestone-panel="1"][data-view="tasks"] .slot-overview {
+  /* The graph uses the full workspace. Milestones remain in the progress view. */
+  body[data-has-milestone-panel="1"][data-view="tasks"]:not([data-layout="dag"]) .slot-overview {
     display: block;
     padding: 16px 24px 0;
+  }
+  body[data-view="tasks"][data-layout="dag"] .inbox-nudge {
+    padding: 1px 18px;
+    row-gap: 0;
   }
   body[data-view="scorecard"] .slot-overview,
   body[data-view="review"] .slot-overview {
