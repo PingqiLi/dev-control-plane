@@ -17,10 +17,10 @@ from dcp.core.projects import (
 from dcp.core.schema import check_exact_keys, require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
 from dcp.pipeline.patrol_signals import extract_historical_patterns
-from dcp.pipeline.rework_evidence import read_rework_facts
+from dcp.pipeline.rework_evidence import parent_task_id, read_rework_facts, task_family_roots
 from .backlog import evidence_dossier, recurring_roots, retain_examples
 from .cards import (
-    COMPOUND_CARD_STATUSES, CompoundCard, _DAY, _iso_timestamp, _parent_id,
+    COMPOUND_CARD_STATUSES, CompoundCard, _DAY, _iso_timestamp,
     is_narrow_compound_path, load_compound_cards, scan_compound_card_drift,
 )
 from .evaluation import evaluate_lift as _roi_evaluation, prevention_metrics
@@ -28,25 +28,6 @@ from .state import (
     _governance, _open_governance, active_task_rows, archived_context_fingerprints, card_exposures,
     freeze_batch, load_compound_state, load_task_receipts, save_collection,
 )
-
-
-def _root_ids(tasks: dict[str, TaskRecord]) -> dict[str, str]:
-    roots: dict[str, str] = {}
-    for task_id in tasks:
-        chain: dict[str, int] = {}
-        root = task_id
-        while root in tasks and root not in roots:
-            if root in chain:
-                root = min(list(chain)[chain[root]:])
-                break
-            chain[root] = len(chain)
-            parent = _parent_id(tasks[root])
-            if parent == root:
-                break
-            root = parent
-        root = roots.get(root, root)
-        roots.update(dict.fromkeys(chain, root))
-    return roots
 
 
 def _evidence_tasks(
@@ -70,14 +51,14 @@ def _evidence_tasks(
             for row in rows:
                 tasks[row["task_id"]] = TaskRecord.from_row(row)
         # Old split parents are needed to retain family identity across the window boundary.
-        needed.update(_parent_id(t) for t in tasks.values())
+        needed.update(parent_task_id(t) for t in tasks.values())
         missing = needed - tasks.keys()
         while missing:
             parents = set()
             for row in conn.execute("SELECT * FROM tasks WHERE project_id=? AND task_id IN "
                                     "(SELECT value FROM json_each(?))", (pid, json.dumps(sorted(missing)))):
                 task = tasks[row["task_id"]] = TaskRecord.from_row(row)
-                parents.add(_parent_id(task))
+                parents.add(parent_task_id(task))
             missing = parents - tasks.keys()
     return tasks
 
@@ -383,7 +364,7 @@ def collect_compound_evidence(
     cited = {tid for rows in patterns.values() for row in rows[:20] for tid in row["task_ids"]}
     cited.update(tid for tid, _, _ in new_signals)
     all_tasks = _evidence_tasks(db, pid, state, ts, cited)
-    roots = _root_ids(all_tasks)
+    roots = task_family_roots(all_tasks)
     tasks = {tid: t for tid, t in all_tasks.items() if not _governance(t)}
     members = _pending_members(state["pending_evidence"], tasks)
     # Undated context counters and task.updated_at cannot establish when a rejection happened.
@@ -714,7 +695,7 @@ def _case_batch(tasks: list[TaskRecord], pending: dict, mode: str, limit: int) -
             return cases
     if mode == "slow":
         included = {c["root_task_id"] for c in cases}
-        roots = _root_ids(by_id)
+        roots = task_family_roots(by_id)
         completed = sorted((t for t in by_id.values() if t.state == "done"), key=lambda t: (-t.updated_at, t.task_id))
         for task in completed:
             root = roots[task.task_id]
@@ -785,7 +766,7 @@ def build_compound_distill_dossier(
         "open_governance_tasks": open_gov, "max_open_governance_tasks": cfg["max_open_governance_tasks"],
     }
     body.update(evidence_dossier(body["cases"], state["pending_evidence"]))
-    family_map = _root_ids({t.task_id: t for t in tasks})
+    family_map = task_family_roots({t.task_id: t for t in tasks})
     body["member_roots"] = {tid: family_map[tid] for case in body["cases"] for tid in case["task_ids"]}
     families = {}
     for case in body["cases"]:

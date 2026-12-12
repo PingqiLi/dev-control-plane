@@ -1,7 +1,7 @@
 """TaskBoard CRUD, lifecycle, GitHub sync, audit, guide, and progress router mixin."""
 
 from __future__ import annotations
-from dcp.server.services import task_decisions, task_dependencies, task_workflow
+from dcp.server.services import rework_metrics, task_decisions, task_dependencies, task_workflow
 from dcp.server.services.task_workflow import _TransactionDB
 
 from contextlib import contextmanager
@@ -475,9 +475,7 @@ class TasksRouterMixin:
         pid, tid = params["pid"], params["tid"]
         principal = self._authenticate(headers, "tasks:write", pid)
         body = self._parse_json(raw_body)
-        note = self.tasks.append_task_note(
-            pid, tid, text=body.get("text"), kind=body.get("kind", "note"), actor=principal.name,
-        )
+        note = rework_metrics.append_note(self.tasks, pid, tid, body, principal)
         return HttpResponse(201, {"note": note})
 
     @staticmethod
@@ -1449,6 +1447,6 @@ class TasksRouterMixin:
     def _handle_progress(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]
         self._authenticate(headers, "tasks:read", pid)  # type: ignore[attr-defined]
-        data = self._progress_with_overall(pid)
-        data.pop("_task_alignment", None)
-        return HttpResponse(200, data)
+        records = self.tasks.list_tasks(pid)
+        summary = self._progress_with_overall(pid, records)
+        return HttpResponse(200, rework_metrics.public_progress(self.db, pid, records, summary))

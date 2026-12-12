@@ -82,9 +82,22 @@ def _recurrence(original: ReworkFact, members: list[ReworkFact], cards: dict) ->
     return False if comparable and not unknown else None
 
 
+def _manual_match(fact: ReworkFact, cards: dict) -> bool:
+    if fact.cohort != "injected" or not fact.manual_refs:
+        return False
+    if any((ref, "") in fact.manual_refs for ref in fact.check_refs):
+        return True
+    for cid, revision in fact.versions.items():
+        card = cards.get(cid)
+        if card and revision and card.card_version == revision and card.guard_test and safe_guard_path(card.guard_test):
+            if ("test:" + card.guard_test.removeprefix("./"), revision) in fact.manual_refs:
+                return True
+    return False
+
+
 def _empty_group():
     return dict.fromkeys(("families", "completed", "unfinished", "first_pass", "rejected", "same_defect",
-                          "unknown_defect", "resubmissions"), 0)
+                          "unknown_defect", "manual_same_defect", "resubmissions"), 0)
 
 
 def _ratio(num, den):
@@ -136,6 +149,8 @@ def prevention_metrics(facts: Iterable[ReworkFact], cards: Iterable[CompoundCard
             commits = {a.commit for a in item.submissions if a.commit and a.outcome != "infrastructure"}
             counts["resubmissions"] += max(0, len(commits) - 1)
         if rejected:
+            # Operator attribution is a separate annotation, never automatic proof.
+            counts["manual_same_defect"] += int(_manual_match(first, by_id))
             same = _recurrence(first, members, by_id)
             counts["same_defect"] += int(same is True)
             counts["unknown_defect"] += int(same is None)
