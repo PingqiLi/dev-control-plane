@@ -49,7 +49,7 @@ from .models import (
     normalize_owned_paths,
     resolve_shared_non_exclusive_paths,
 )
-from .path_reservations import _PathReservations, load_project_config
+from .path_reservations import _PathReservations, bind_delivery_attempt, load_project_config, operation_snapshot
 from .path_observations import discard_observations, invalidate_observations
 from .selection import goal_critical, rank_candidates
 from . import scheduling
@@ -419,9 +419,13 @@ class TaskLeasesMixin:
     def active_leases(self, project_id: str) -> list[dict[str, Any]]:
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT path_prefix, task_id, owner_thread, acquired_at "
-                "FROM path_leases WHERE project_id = ? ORDER BY path_prefix",
-                (project_id,),
+                "SELECT path_prefix, task_id, owner_thread, acquired_at FROM path_leases WHERE project_id=? "
+                "UNION ALL SELECT f.value,t.task_id,coalesce(t.owner_thread,'delivery'),"
+                "json_extract(t.context_json,'$.delivery_fence.acquired_at') FROM tasks t,"
+                "json_each(t.context_json,'$.delivery_fence.exclusive_paths') f "
+                "WHERE t.project_id=? AND t.state IN ('ready','claimed','verifying','escalated') "
+                "AND json_extract(t.context_json,'$.delivery_fence.delivery_attempt')>0 ORDER BY path_prefix",
+                (project_id, project_id),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -832,6 +836,7 @@ class TaskLeasesMixin:
         self, project_id: str, task_id: str, *, claim_token: str | None = None, operation_id: str, commit_sha: str,
         lease_seconds: float = 300.0, require_claim_token_for_claimed: bool = False,
         expected_owner_gen: int | None = None, expected_task_state: str | None = None,
+        expected_spec_rev: int | None = None, operation_claim_token: str | None = None,
         changed_paths: tuple[str, ...] = (), added_paths: tuple[str, ...] = (),
         project_config: Mapping[str, Any] | None = None, ack_spec_rev: int | None = None, now: float | None = None,
     ) -> TaskRecord:
@@ -842,6 +847,7 @@ class TaskLeasesMixin:
         clean_ct: str | None = None
         if claim_token is not None:
             clean_ct = str(claim_token).strip() or None
+        snapshot = operation_snapshot(self.db, project_id, clean_op)
         with self.db.write() as conn:
             ts = time.time() if now is None else float(now)
             fence_until = ts + float(lease_seconds)
@@ -855,6 +861,15 @@ class TaskLeasesMixin:
             current_ct = row["claim_token"]
             ctx = loads_strict_json(row["context_json"])
 
+            if expected_spec_rev is not None and (
+                type(expected_spec_rev) is not int or get_task_spec_rev(ctx) != expected_spec_rev
+            ):
+                raise StaleClaimError(f"task revision changed before delivery for {project_id}/{task_id}")
+            authenticated = resolve_path_mode(load_project_config(conn, project_id)) in ("strict", "adaptive")
+            if authenticated and (state not in ("claimed", "verifying") or not clean_ct or clean_ct != current_ct):
+                raise StaleClaimError(f"active claim_token required for delivery of {project_id}/{task_id}")
+            attempt = bind_delivery_attempt(conn, TaskRecord.from_row(row), snapshot, clean_op, clean_sha, ts,
+                                            worker_token=operation_claim_token, authenticated=authenticated)
             if state in ("done", "cancelled"):
                 raise ConflictError(f"task {project_id}/{task_id} is already '{state}' and cannot be delivered")
             if ctx.get("pending_split_settlement"):
@@ -934,7 +949,7 @@ class TaskLeasesMixin:
             )):
                 raise ConflictError(f"cannot change the active delivery candidate for {project_id}/{task_id}")
             ctx["delivery_fence"] = {
-                **holds,
+                **holds, **attempt,
                 "operation_id": clean_op,
                 "fence_token": uuid.uuid4().hex,
                 "claim_token": effective_ct,
@@ -998,6 +1013,7 @@ class TaskLeasesMixin:
             ctx = loads_strict_json(row["context_json"])
             fence = ctx.get("delivery_fence")
             if (isinstance(fence, dict) and fence.get("operation_id") == clean_op
+                    and not fence.get("delivery_attempt") and not ctx.get("merged_pending_settlement")
                     and (fence_token is None or fence.get("fence_token") == fence_token)):
                 ctx.pop("delivery_fence", None)
                 conn.execute(

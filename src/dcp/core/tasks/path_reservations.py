@@ -5,14 +5,15 @@ import io
 import shlex
 import time
 from collections.abc import Iterable
+from contextlib import closing
 from sqlite3 import Connection
 from typing import Any
 
-from ..errors import ConflictError, DetailedConflictError
+from ..errors import ConflictError, DetailedConflictError, StaleClaimError
 from ..schema import canonical_text, loads_strict_json
 from .fsm import is_claim_holding_task
 from .models import (
-    TaskRecord, active_delivery_fence, is_shared_non_exclusive_path, paths_overlap, remaining_claim_paths,
+    TaskRecord, active_delivery_fence, get_task_spec_rev, is_shared_non_exclusive_path, paths_overlap, remaining_claim_paths,
     resolve_shared_non_exclusive_paths,
 )
 from .path_scope import find_paths_outside_owned, resolve_path_scope_policy, sensitive_path
@@ -169,7 +170,8 @@ class _PathReservations:
                 raise ConflictError(f"protected paths require explicit owned_paths for {label}: "
                                     f"{', '.join(outside)}. Update the task scope before landing.")
             raise ConflictError(f"paths outside owned_paths for {label}: {', '.join(outside)}")
-        held = task.reserved_paths
+        # A renewed attempt must retain its exact supplementary holds.
+        held = remaining_claim_paths(task.planned_paths, task.context) if task._holds_claim else ()
         extra: dict[str, list[str]] = {}
         for path in changed:
             if not is_shared_non_exclusive_path(path, shared_patterns=held):
@@ -242,3 +244,105 @@ def replace_task_paths(
         from ..coordination import CoordinationStore
 
         CoordinationStore.notify_released(conn, *key, ts)
+
+
+def operation_snapshot(db, project_id, operation_id):
+    """Load immutable payload outside the writer; verify the stored identity again on publication."""
+    with db.read() as conn:
+        row = conn.execute("SELECT kind,payload_inline,payload_cas_sha256,attempts FROM operations "
+                           "WHERE project_id=? AND operation_id=?", (project_id, operation_id)).fetchone()
+        if not row:
+            return None
+        return tuple(row), db.unpack_json(row["payload_inline"], row["payload_cas_sha256"])
+
+
+def _matches_attempt(task, payload, commit):
+    return (isinstance(payload, dict) and payload.get("task_id") == task.task_id
+            and payload.get("commit_sha") == commit and payload.get("expected_task_state") == task.state
+            and payload.get("expected_owner_gen") == task.context.get("owner_gen", 0)
+            and (not payload.get("claim_token") or payload["claim_token"] == task.claim_token))
+
+
+def bind_delivery_attempt(conn, task, snapshot, operation_id, commit, ts, *, worker_token, authenticated):
+    """A real queue attempt owns its fence until a definitive outcome, even across lease expiry."""
+    row = conn.execute("SELECT kind,payload_inline,payload_cas_sha256,attempts,state,lease_until,claim_token "
+                       "FROM operations WHERE project_id=? AND operation_id=?", (task.project_id, operation_id)).fetchone()
+    if row is None and snapshot is None and worker_token is None:
+        # Standalone TaskBoard callers have no durable operation. Keep their finite lease.
+        return {}
+    if (not row or not snapshot or tuple(row)[:4] != snapshot[0] or row["kind"] != "deliver"
+            or row["state"] != "running" or (row["lease_until"] or 0) <= ts
+            or (worker_token is not None and worker_token != row["claim_token"])
+            or not _matches_attempt(task, snapshot[1], commit)):
+        raise StaleClaimError("delivery does not match the current operation attempt")
+    expected = snapshot[1].get("expected_path_spec_rev")
+    if expected is not None and (type(expected) is not int or expected != get_task_spec_rev(task.context)):
+        raise StaleClaimError("task revision changed after this delivery was submitted")
+    if authenticated and snapshot[1].get("claim_token") != task.claim_token:
+        raise StaleClaimError("delivery operation missing the original claim token")
+    return {"delivery_attempt": row["attempts"]}
+
+
+def reconcile_path_hold(conn, op, ts):
+    """Called in the transaction resolving the operation. Never release a different generation."""
+    if op.kind != "deliver" or not isinstance(op.payload, dict) or not (tid := op.payload.get("task_id")):
+        return
+    key = op.project_id, tid
+    row = conn.execute("SELECT * FROM tasks WHERE project_id=? AND task_id=?", key).fetchone()
+    if not row:
+        return
+    task = TaskRecord.from_row(row)
+    fence = task.context.get("delivery_fence")
+    if (not fence or fence.get("operation_id") != op.operation_id
+            or fence.get("delivery_attempt", op.attempts) != op.attempts
+            or task.claim_token != fence.get("claim_token")
+            or not _matches_attempt(task, op.payload, fence.get("commit_sha"))):
+        return
+    if op.state in ("running", "cancel_requested", "uncertain"):
+        if not fence.get("delivery_attempt") and op.attempts:
+            fence["delivery_attempt"] = op.attempts
+            conn.execute("UPDATE tasks SET context_json=? WHERE project_id=? AND task_id=?",
+                         (canonical_text(task.context), *key))
+        return
+    intent = conn.execute(
+        "SELECT state FROM merge_intents WHERE project_id=? AND intent_id=? AND source_commit=? AND aggregate_key=?",
+        (op.project_id, f"mi:{op.operation_id}", fence["commit_sha"], op.aggregate_key),
+    ).fetchone()
+    if task.context.get("merged_pending_settlement") or (intent and intent["state"] != "failed"):
+        if op.state == "queued":
+            # Internal recovery can requeue the *settlement* of an applied
+            # merge. Hold the original fence until the verified receipt wins.
+            return
+        raise ConflictError("cannot discard a delivery fence with an applied or unresolved merge")
+    task.context.pop("delivery_fence")
+    conn.execute("UPDATE tasks SET context_json=?,updated_at=? WHERE project_id=? AND task_id=?",
+                 (canonical_text(task.context), ts, *key))
+    from ..coordination import CoordinationStore
+
+    CoordinationStore.notify_released(conn, op.project_id, tid, ts)
+
+
+def hydrate_operation_fences(db):
+    """Upgrade only live, matching pre-upgrade fences. Normal opens remain read-only."""
+    from ..engine import OperationEngine
+
+    # Startup must not populate the caller's thread-local connection cache.
+    with closing(db._connect()) as conn:
+        candidates = conn.execute(
+            "SELECT t.project_id,json_extract(t.context_json,'$.delivery_fence.operation_id') "
+            "FROM tasks t WHERE t.state IN ('ready','claimed','verifying') "
+            "AND json_type(t.context_json,'$.delivery_fence')='object' "
+            "AND json_type(t.context_json,'$.delivery_fence.delivery_attempt') IS NULL"
+        ).fetchall()
+        for pid, oid in candidates:
+            row = conn.execute("SELECT * FROM operations WHERE project_id=? AND operation_id=? AND kind='deliver' "
+                               "AND state IN ('running','cancel_requested','uncertain')", (pid, oid)).fetchone()
+            if not row:
+                continue
+            op = OperationEngine(db).row_to_op(row)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = conn.execute("SELECT version,attempts FROM operations WHERE project_id=? AND operation_id=?",
+                                       (pid, oid)).fetchone()
+                if current and tuple(current) == (op.version, op.attempts):
+                    reconcile_path_hold(conn, op, time.time())

@@ -64,7 +64,10 @@ def reserved_paths(task: TaskInput, *, now: float | None = None) -> PathEvidence
     """Only the live claim can report occupancy. Do not infer it from a plan."""
     packet = task.to_dict() if isinstance(task, TaskRecord) else task
     until = packet.get("claim_lease_until")
-    if until is not None and (type(until) not in (int, float) or not until > (time() if now is None else now)):
+    context = packet.get("context")
+    fence = context.get("delivery_fence") if isinstance(context, Mapping) else None
+    retained = isinstance(fence, Mapping) and fence.get("delivery_attempt")
+    if not retained and until is not None and (type(until) not in (int, float) or not until > (time() if now is None else now)):
         return PathEvidence("reservation", (), "stale")
     paths = packet.get("reserved_paths")
     if paths is None:

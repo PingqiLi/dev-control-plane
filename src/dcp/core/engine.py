@@ -618,6 +618,14 @@ class OperationEngine:
             cancelled = bool(row["cancel_requested"]) or row["state"] == "cancel_requested"
             return new_until, cancelled
 
+    def _reconcile_operation(self, conn, row, *, loaded_content=None):
+        operation = self.row_to_op(row, loaded_content=loaded_content)
+        if operation.kind == "deliver":
+            from .tasks.path_reservations import reconcile_path_hold
+
+            reconcile_path_hold(conn, operation, operation.updated_at)
+        return operation
+
     def finish(
         self,
         project_id: str,
@@ -676,7 +684,7 @@ class OperationEngine:
             "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
             (project_id, operation_id),
         ).fetchone()
-        return self.row_to_op(row, loaded_content=loaded_content)
+        return self._reconcile_operation(conn, row, loaded_content=loaded_content)
 
     def expire_leases(self, *, now: float | None = None) -> list[OperationRecord]:
         ts = time.time() if now is None else now
@@ -704,7 +712,7 @@ class OperationEngine:
                     "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
                     (row["project_id"], row["operation_id"]),
                 ).fetchone()
-                expired.append(self.row_to_op(updated))
+                expired.append(self._reconcile_operation(conn, updated))
         return expired
 
     def request_cancel(
@@ -777,7 +785,7 @@ class OperationEngine:
         ).fetchone()
         if row is None:
             raise ConflictError(f"cannot resolve {project_id}/{operation_id}: not uncertain or version mismatch")
-        return self.row_to_op(row, loaded_content=loaded_content)
+        return self._reconcile_operation(conn, row, loaded_content=loaded_content)
 
     def oldest_queue_age(self, project_id: str):
         with self.db.read() as conn:

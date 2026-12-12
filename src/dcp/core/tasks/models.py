@@ -371,6 +371,10 @@ def active_delivery_fence(ctx: dict[str, Any], now: float) -> dict[str, Any] | N
     fence = ctx.get("delivery_fence")
     if not isinstance(fence, dict) or not str(fence.get("operation_id") or "").strip():
         return None
+    # Expiry can end a standalone lease. It cannot establish whether a
+    # durable attempt wrote to Git. Only its reconciled outcome releases it.
+    if fence.get("delivery_attempt"):
+        return fence
     try:
         return fence if float(fence.get("expires_at") or 0) > now else None
     except (TypeError, ValueError):
@@ -699,9 +703,11 @@ class TaskRecord:
 
     @property
     def reserved_paths(self) -> tuple[str, ...]:
-        if self._holds_claim:
-            return remaining_claim_paths(self.planned_paths, self.context)
-        return ()
+        held = remaining_claim_paths(self.planned_paths, self.context) if self._holds_claim else ()
+        fence = self.context.get("delivery_fence") or {}
+        if isinstance(fence, dict) and fence.get("delivery_attempt"):
+            return tuple(dict.fromkeys((*held, *fence.get("exclusive_paths", ()), *fence.get("shared_paths", ()))))
+        return held
 
     @property
     def exploratory_acceptance(self) -> tuple[str, ...]:

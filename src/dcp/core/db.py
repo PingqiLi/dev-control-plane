@@ -7,8 +7,6 @@
 - `cas_pins` tracks ALL CAS references (including verification step stdout/stderr logs).
 - `merge_intents` records durable intent before ref mutation for crash recovery.
 - `schedules` supports built-in periodic tasks (e.g. 300s GitHub discovery fallback).
-- Task plans, leases and advisory reports use separate records.
-- `prune_terminal` cleans terminal rows and sweeps unpinned CAS under `cas_max_bytes`.
 """
 
 from __future__ import annotations
@@ -522,6 +520,8 @@ class StateDB:
         self._init_schema()
         if cas is None:
             migrate_legacy_objects(self)
+        from .tasks.path_reservations import hydrate_operation_fences
+        hydrate_operation_fences(self)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(

@@ -241,8 +241,8 @@ def test_pr_final_tree_guard_uses_live_remote_base(tmp_path, monkeypatch, strate
     assert task.state == "ready" and "delivery_fence" not in task.context
 
 
-def test_expired_fence_after_cas_cannot_settle_replacement_owner(chain, monkeypatch):
-    from dcp.core import StaleClaimError
+def test_pending_intent_after_cas_guards_owner_past_fence_deadline(chain, monkeypatch):
+    from dcp.core import ConflictError
     from dcp.pipeline import merge
 
     app, bare, work, _, _, tip = chain
@@ -258,16 +258,16 @@ def test_expired_fence_after_cas_cannot_settle_replacement_owner(chain, monkeypa
         # Race the SQLite acknowledgement of the applied CAS. Once that
         # acknowledgement commits, the pending receipt already protects A.
         fence = app.tasks.get("demo", "CLI-103").context["delivery_fence"]
-        assert app.tasks.expire_task_leases(project_id="demo", now=fence["expires_at"] + 1)
-        app.tasks.claim_task("demo", "CLI-103", owner_thread="B", harness="codex")
+        assert not app.tasks.expire_task_leases(project_id="demo", now=fence["expires_at"] + 1)
+        with pytest.raises(ConflictError):
+            app.tasks.claim_task("demo", "CLI-103", owner_thread="B", harness="codex")
+        assert app.tasks.get("demo", "CLI-103").owner_thread == "A"
         return result
 
     monkeypatch.setattr(merge, "_git", change_owner_after_update)
     op = run(app, queued)
-    assert op.state == "uncertain" and op.result["settlement_status"] == "merged_pending_settlement"
-    with pytest.raises(StaleClaimError):
-        app.tasks.settle_pending_merged_task("demo", "CLI-103", operation_id=op.operation_id)
+    assert op.state == "succeeded", op.error
     current = app.tasks.get("demo", "CLI-103")
-    assert current.state == "claimed" and current.owner_thread == "B"
-    assert app.tasks.get("demo", "CLI-104").state == "pending"
-    assert _git(bare, "rev-parse", "main") == op.result["merged_commit_sha"]
+    assert current.state == "done" and "delivery_fence" not in current.context
+    assert app.tasks.get("demo", "CLI-104").state == "ready"
+    assert _git(bare, "show", "main:src/ok") == "ok"
