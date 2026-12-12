@@ -170,7 +170,7 @@
     const title = String(data.title || "").trim() || cardId || "方案卡片";
     const projectId = String(data.project_id || "").trim();
     const status = String(data.status || "").trim();
-    const categoryDir = String(data.category_dir || "").trim();
+    const categoryDir = String(data.domain || data.category_dir || "").trim();
     const expired = Boolean(data.expired);
     const broken = Boolean(data.broken);
     const healthyActive = status === "active" && !expired && !broken;
@@ -189,6 +189,12 @@
     }
     if (categoryDir) {
       badgesEl.appendChild(makeEl("span", "badge compound-domain-badge", categoryDir));
+    }
+    for (const domain of data.related_domains || []) {
+      badgesEl.appendChild(makeEl("span", "badge compound-domain-peer", "关联 " + domain));
+    }
+    if (data.topics?.length) {
+      badgesEl.appendChild(makeEl("span", "compound-topics", data.topics.join(" · ")));
     }
     if (expired) {
       badgesEl.appendChild(makeEl("span", "badge compound-warn-badge", "已过期"));
@@ -309,6 +315,10 @@
         addKpi(metaEl, "来源任务", tasks.length ? tasks.join(" · ") : "—", "is-wide");
       }
 
+      if (data.owner) addKpi(metaEl, "维护方", data.owner);
+      const basis = {declared: "卡片声明", code_anchors: "代码锚点", applies_to_paths: "适用路径",
+                     ambiguous: "涉及多个领域", unmapped: "暂无映射"}[data.domain_basis];
+      if (basis) addKpi(metaEl, "归属依据", basis);
       if (data.rel_path) {
         addKpi(metaEl, "卡片文件", makeEl("code", "", String(data.rel_path)), "is-full");
       }
@@ -372,7 +382,9 @@
       item.hidden = !filters.every((el) =>
         el.dataset?.filter === "search"
           ? haystack.includes(String(el.value || "").trim().toLowerCase())
-          : item.dataset?.[el.dataset?.filter] === el.value
+          : el.dataset?.filter === "domains"
+            ? (item.dataset?.domains || "").split(" ").includes(el.value)
+            : item.dataset?.[el.dataset?.filter] === el.value
       );
       if (!item.hidden) matches++;
     }

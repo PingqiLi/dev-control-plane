@@ -575,3 +575,13 @@
     grid-column: 1 / -1;
   }
 }
+
+.compound-domain-peer, .compound-topics {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--muted);
+}
+.compound-domain-badge { overflow-wrap: anywhere; white-space: normal; }
+.compound-meta .compound-topics { flex: 1 1 110px; text-align: end; }
+.compound-filter-bar select[data-filter="domains"] { text-overflow: ellipsis; max-width: min(100%, 23rem); }

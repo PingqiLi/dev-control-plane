@@ -214,6 +214,14 @@ def _clean_card_text(raw: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _primary_domain(item):
+    if item.get("domain"):
+        return str(item["domain"])
+    if not item.get("domain_basis"):
+        return ""
+    return "未归类"
+
+
 def _card(item, cross_project, metrics, broken_ids, directory):
     pid, status = item["project_id"], item.get("status")
     cid = item.get("card_id")
@@ -227,11 +235,20 @@ def _card(item, cross_project, metrics, broken_ids, directory):
         if len(parts) > 1:
             category_dir = parts[0]
 
+    primary = _primary_domain(item)
+    peers = [str(x) for x in item.get("related_domains") or []]
+    topics = [str(x) for x in item.get("topics") or []]
+    owner = str(item.get("owner") or "")
+    domains = " ".join([primary or "未归类", *peers])
     is_healthy_active = status == "active" and not expired and not broken
     status_cls = "badge compound-status-badge is-active" if is_healthy_active else "badge compound-status-badge"
     badges = [f'<span class="{status_cls}">{_esc(status)}</span>']
-    if category_dir:
-        badges.append(f'<span class="badge compound-domain-badge">{_esc(category_dir)}</span>')
+    if primary or category_dir:
+        badges.append(f'<span class="badge compound-domain-badge">{_esc(primary or category_dir)}</span>')
+    if peers:
+        badges.append(f'<span class="compound-domain-peer">关联 {_esc(" · ".join(peers))}</span>')
+    if topics:
+        badges.append(f'<span class="compound-topics">{_esc(" · ".join(topics))}</span>')
     if expired:
         badges.append(_warn_badge("已过期"))
     if broken:
@@ -296,6 +313,9 @@ def _card(item, cross_project, metrics, broken_ids, directory):
             else None
         ),
     }
+    if primary or peers or topics:
+        payload.update(domain=primary, domain_basis=item.get("domain_basis"),
+                       related_domains=peers, topics=topics, owner=owner)
     payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     search_parts = [
@@ -303,7 +323,7 @@ def _card(item, cross_project, metrics, broken_ids, directory):
         str(cid or ""),
         str(pid or ""),
         str(status or ""),
-        category_dir,
+        category_dir, domains, owner, *topics,
         payload["plain_summary"],
         payload["mechanism"],
         payload["check"],
@@ -325,7 +345,7 @@ def _card(item, cross_project, metrics, broken_ids, directory):
 
     return (
         f'<article class="{card_cls}" data-project="{_esc(pid)}" '
-        f'data-status="{_esc(category)}" data-search-text="{_esc(search_text)}">'
+        f'data-domains="{_esc(domains)}" data-status="{_esc(category)}" data-search-text="{_esc(search_text)}">'
         f'<div class="compound-meta">{_project_badge(item, cross_project)}{"".join(badges)}</div>'
         f'{title_html}{summary_html}'
         f'<footer class="compound-card-foot">{stats_html}'
@@ -379,13 +399,33 @@ def _solution_card_modal() -> str:
 </dialog>"""
 
 
-def _filters(group, *, projects=None, kinds=False, statuses=False):
+def _domain_choices(cards):
+    # A card belongs to a single primary count even when found through multiple peers.
+    owners, peers = {}, {}
+    for item in cards:
+        key = (item["project_id"], item["card_id"])
+        domain = _primary_domain(item) or "未归类"
+        owners.setdefault(domain, set()).add(key)
+        for related in item.get("related_domains") or ():
+            peers.setdefault(related, set()).add(key)
+    choices = []
+    for name in sorted(owners.keys() | peers.keys()):
+        main = owners.get(name, set())
+        extra = len(peers.get(name, set()) - main)
+        note = f" · 关联 {extra}" if extra else ""
+        choices.append((name, f"{name} · 主责 {len(main)}{note}"))
+    return [("", "全部领域"), *choices]
+
+
+def _filters(group, *, projects=None, kinds=False, statuses=False, cards=()):
     prefix = f"compound-{group}"
     controls = [f'<label>关键词<input type="search" id="{_esc(prefix)}-search" class="search-input js-compound-filter" '
                 'data-filter="search" placeholder="搜索关键词"></label>']
     options = []
     if projects is not None:
         options.append(("project", "项目", [("", "全部项目")] + [(p, p) for p in projects]))
+    if any(c.get("domain_basis") or c.get("domain") for c in cards):
+        options.append(("domains", "领域", _domain_choices(cards)))
     if kinds:
         options.append(("kind", "类型", [("", "全部类型"), *_KINDS.items()]))
     if statuses:
@@ -421,7 +461,7 @@ _TRIGGER_REASONS = {
     "slow_done_threshold": "达到慢循环完成量阈值", "slow_max_interval": "达到最长复核间隔",
     "coalescing": "等待同批信号", "cooldown": "快循环冷却中", "daily_budget_exhausted": "当日快循环额度已用完",
     "broken_anchors": "卡片路径或测试失锚", "expired_cards": "到期卡片待复核", "invalid_cards": "存在解析失败卡片",
-    "active_card_cap": "活跃卡片达整理上限", "crowded_directory": "同目录卡片拥挤待合并",
+    "active_card_cap": "活跃卡片数量提示", "crowded_directory": "目录卡片数量提示",
     "pending_proposals_backlog": "待消化提案积压", "low_effectiveness_cards": "历史低通过率信号",
 }
 
@@ -656,7 +696,7 @@ def _project_panel(p, now):
                  extra_cls="" if pending_count else "is-compact"),
         _section(f"已沉淀方案卡片 · {directory}/", card_html, count=len(cards),
                  subtitle="按任务路径自动挂载给执行 Agent，点击卡片可查看检查要点、代码锚点与命中统计。",
-                 filters=_filters("project-cards", statuses=True) if cards else ""),
+                 filters=_filters("project-cards", statuses=True, cards=cards) if cards else ""),
         '<details class="compound-secondary"><summary class="collapsible-summary"><span class="collapsible-title">流程、配置与运行数据</span></summary><div class="collapsible-body">',
         history,
         _guide(p),
@@ -716,7 +756,7 @@ def _global_panel(overview, now):
                  count=pending_count, filters=_filters("global-proposals", projects=pids, kinds=True) if pending_count else ""),
         _section("全局方案卡片索引", f'<div class="compound-card-grid">{"".join(_card(c, True, *telemetry[c["project_id"]]) for c in cards)}</div>' if cards else _empty("暂无已索引的方案卡片。"),
                  subtitle="跨项目查找经验卡，核对命中效果与触发路径。",
-                 count=len(cards), filters=_filters("global-cards", projects=pids) if cards else ""),
+                 count=len(cards), filters=_filters("global-cards", projects=pids, cards=cards, statuses=True) if cards else ""),
         '<details class="compound-secondary"><summary class="collapsible-summary"><span class="collapsible-title">项目统计与运行记录</span></summary><div class="collapsible-body">',
         history,
         _section("全局汇总", kpis, subtitle="查看哪些项目需要复盘，哪些经验卡引用的代码已失效。"),

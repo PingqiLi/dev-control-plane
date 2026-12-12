@@ -215,8 +215,11 @@ def _compound_mount_block(cards: list[dict]) -> str:
     items = []
     for card in cards:
         paths = "、".join(_esc(path) for path in card["matched_paths"])
+        basis = {"anchor": "代码锚点", "exact_path": "精确路径", "path_overlap": "目录覆盖"}.get(card.get("match_basis"))
+        attribution = " · ".join(_esc(x) for x in (card.get("domain"), basis) if x)
+        label = f" · {attribution}" if attribution else ""
         items.append(
-            f'<li><strong>{_esc(card["title"])}</strong> · 命中 <code>{paths}</code>'
+            f'<li><strong>{_esc(card["title"])}</strong>{label} · 命中 <code>{paths}</code>'
             f'<p>{_esc(card["check"])}</p>来源 <code>{_esc(card["path"])}</code></li>'
         )
     return _render_accordion(

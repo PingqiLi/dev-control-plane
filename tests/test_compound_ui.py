@@ -394,8 +394,8 @@ def test_card_hygiene_roi_and_run_details(board, monkeypatch):
     assert "自动建治理单 · 开" in project_html and "自动建单项目数</span><strong>1" in global_html
     for label, rate, done in (("注入组", "62.5%", 8), ("对照组（Holdout）", "0%", 2), ("未命中组", "—", 0)):
         assert f'{label}一次通过率</span><strong>{rate}</strong><small class="muted">已完成 {done} 项' in project_html
-    for label in ("卡片路径或测试失锚", "到期卡片待复核", "存在解析失败卡片", "活跃卡片达整理上限",
-                  "同目录卡片拥挤待合并", "待消化提案积压", "历史低通过率信号", "低通过率或重复返工 1", "零命中 1"):
+    for label in ("卡片路径或测试失锚", "到期卡片待复核", "存在解析失败卡片", "活跃卡片数量提示",
+                  "目录卡片数量提示", "待消化提案积压", "历史低通过率信号", "低通过率或重复返工 1", "零命中 1"):
         assert label in project_html
 
 

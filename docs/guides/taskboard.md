@@ -107,3 +107,9 @@ Clicking any task opens the **4-tier Task Inspector**:
 4. **Collaboration, verification & history accordions** — review verdicts, completion receipts, **Agent 协作与唤醒记录** (A2A Wake Timeline), and collapsed advanced actions (such as force-rework with confirmation).
 
 **Agent 协作与唤醒记录** shows the eight most recent messages sent or received by the task, identifying sending/receiving harness and model, target host, delivery attempts and mailbox acknowledgment. A failed wake leaves unread mail readable by the recipient. The section expands automatically for failed or uncertain wakes; for **投递结果未明（需人工核实）**, inspect the recipient session and choose **确认已送达** or **标记未送达（保留邮箱可读）** to settle the record without sending a duplicate wake. [Coordination guide](coordination.md)
+
+### Find cards by development domain
+
+In the Compound card index, select a domain to see cards it owns and cards that refer to it. The selector separates primary and related counts. The global index counts each project and card ID pair once per role. Combine the domain with a project, status or topic search. Clear the filters to see the entire index again.
+
+Open a card to inspect its maintainer, ownership evidence and source path. In a task, the attached checks identify the actual matched files. Older projects without a domain map retain directory badges.

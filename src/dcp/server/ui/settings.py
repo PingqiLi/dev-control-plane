@@ -132,8 +132,8 @@ LABELS = {
     "slow_min_interval_seconds": "最短整理间隔（秒）", "slow_max_interval_seconds": "最长整理间隔（秒）",
     "max_cases_per_batch": "每批复盘案例上限", "max_open_governance_tasks": "同时推进的改进任务上限",
     "governance_priority": "改进任务优先级", "max_overflow_pointers": "额外经验卡引用上限",
-    "max_overflow_bytes": "额外引用大小上限", "slow_max_active_cards": "有效经验卡整理阈值",
-    "slow_max_cards_per_dir": "每个目录的经验卡整理阈值", "slow_pending_proposals_threshold": "待采纳提案整理阈值",
+    "max_overflow_bytes": "额外引用大小上限", "slow_max_active_cards": "有效经验卡数量参考值",
+    "slow_max_cards_per_dir": "每个目录的经验卡数量提示值", "slow_pending_proposals_threshold": "待采纳提案整理阈值",
     "slow_expired_cards_threshold": "过期经验卡整理阈值",
 }
 

@@ -1838,7 +1838,8 @@
     let matches = 0;
     for (const item of section.querySelectorAll(".compound-filter-item")) {
       item.hidden = !filters.every(el => el.dataset.filter === "search"
-        ? item.textContent.toLowerCase().includes(el.value.trim().toLowerCase())
+        ? (item.dataset.searchText || item.textContent).toLowerCase().includes(el.value.trim().toLowerCase())
+        : el.dataset.filter === "domains" ? (item.dataset.domains || "").split(" ").includes(el.value)
         : item.dataset[el.dataset.filter] === el.value);
       if (!item.hidden) matches++;
     }
