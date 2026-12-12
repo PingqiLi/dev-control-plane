@@ -18,13 +18,10 @@ import os
 import shlex
 import socket
 import subprocess
-import tempfile
 import sys
 import threading
 import time
 import urllib.error
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -47,7 +44,7 @@ from ..core.tasks import (
 from ..core.logging import (
     DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES, close_rotating_handler, configure_rotating_file_logging,
 )
-from ..core.schema import check_git_sha, check_sha256, load_config_file, loads_strict_json
+from ..core.schema import check_sha256, load_config_file, loads_strict_json
 from ..executors import DockerLimits, HostBudget, HostCapacityGate, parse_cpus, parse_memory_mb
 from ..executors.acceptance_reviewer import run_pre_land_candidate_review
 from ..executors.docker_host import parse_container_user
@@ -66,6 +63,7 @@ from .task_selection import register_selection, selection_query
 from .task_dependencies import add_dependency_handoff, register_dependency_handoff
 from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
+from .pre_land_worker import candidate_checkout, drain_pre_land_slots
 from .preview import local_preview_client
 from . import doctor, local_delivery, onboarding, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
@@ -1622,61 +1620,16 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
 
 def _review_pulled_candidate(workdir, claim, git_lock=None, *, cancel):
     job = claim["job"]
-    git = ["git", "-C", str(workdir)]
-    base = check_git_sha(job["authoritative_base_sha"], "authoritative_base_sha")
-    head = check_git_sha(job["commit_sha"], "commit_sha")
-    fp = check_sha256(job["fingerprint"], "fingerprint")
-    ref = f"refs/dcp/pre-land/{fp[:16]}"
-    if job["git_ref"] != ref:
-        raise ValidationError("candidate ref does not match fingerprint")
-
-    def has_commit(sha):
-        return subprocess.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
-
-    prior_sha = None
-    raw_prior = job.get("prior_review_commit_sha")
-    if isinstance(raw_prior, str) and raw_prior.strip():
-        try:
-            prior_sha = check_git_sha(raw_prior.strip(), "prior_review_commit_sha")
-        except ValidationError:
-            pass
-    prior_ref = str(job.get("prior_review_git_ref") or "").strip()
-
-    metadata_lock = git_lock if git_lock is not None else nullcontext()
-    with metadata_lock:
-        if not has_commit(head):
-            subprocess.run([*git, "fetch", "--no-tags", "origin", ref], capture_output=True)
-            if not has_commit(head):
-                subprocess.run([*git, "fetch", "--no-tags", "origin", head], check=True, capture_output=True)
-        if not has_commit(base):
-            subprocess.run([*git, "fetch", "--no-tags", "origin", base], check=True, capture_output=True)
-        if prior_sha and not has_commit(prior_sha):
-            if prior_ref == f"refs/dcp/pre-land/{fp[:16]}-prev":
-                subprocess.run([*git, "fetch", "--no-tags", "origin", prior_ref], capture_output=True)
-            if not has_commit(prior_sha):
-                subprocess.run([*git, "fetch", "--no-tags", "origin", prior_sha], capture_output=True)
-    try:
-        with tempfile.TemporaryDirectory(prefix="dcp-preland-wt-") as temp:
-            tree = Path(temp).resolve() / "candidate"
-            with metadata_lock:
-                subprocess.run([*git, "worktree", "add", "--detach", str(tree), head], check=True, capture_output=True)
-            try:
-                with readonly_review_tree(tree):
-                    if cancel.is_set():
-                        raise TimeoutError("pre-land claim expired during checkout")
-                    config = claim["project_config"]
-                    pre_land = {**review_pre_land_cfg(config), "timeout_seconds": cancel.deadline - time.monotonic()}
-                    return run_pre_land_candidate_review(
-                        task_packet=claim["task_packet"], base_sha=base, head_sha=head,
-                        candidate_tree_oid=job["candidate_tree_oid"], workdir=tree, cancel_event=cancel,
-                        project_config=with_review_section(config, pre_land=pre_land),
-                    )
-            finally:
-                with metadata_lock:
-                    subprocess.run([*git, "worktree", "remove", "--force", str(tree)], check=True, capture_output=True)
-    finally:
-        with metadata_lock:
-            subprocess.run([*git, "worktree", "prune"], capture_output=True)
+    with candidate_checkout(workdir, job, git_lock, cancel) as (tree, base, head), readonly_review_tree(tree):
+        if cancel.is_set():
+            raise TimeoutError("pre-land claim expired during checkout")
+        config = claim["project_config"]
+        pre_land = {**review_pre_land_cfg(config), "timeout_seconds": cancel.deadline - time.monotonic()}
+        return run_pre_land_candidate_review(
+            task_packet=claim["task_packet"], base_sha=base, head_sha=head,
+            candidate_tree_oid=job["candidate_tree_oid"], workdir=tree, cancel_event=cancel,
+            project_config=with_review_section(config, pre_land=pre_land),
+        )
 
 
 def _run_pre_land_job(client, path, args, claim, worker_id, git_lock=None):
@@ -1725,39 +1678,6 @@ def _run_pre_land_job(client, path, args, claim, worker_id, git_lock=None):
         thread.join()
 
 
-def _drain_pre_land_slots(args, run_one):
-    remaining = args.max_jobs
-    budget_lock = threading.Lock()
-    git_lock = threading.Lock()
-    stop_claiming = threading.Event()
-
-    def drain_slot(slot_idx):
-        nonlocal remaining
-        worker_id = f"{args.worker_id}-s{slot_idx}"
-        results = []
-        while True:
-            with budget_lock:
-                if stop_claiming.is_set() or remaining == 0:
-                    break
-                remaining -= 1
-            try:
-                if run_one(worker_id, results, git_lock):
-                    continue
-            except Exception as exc:
-                # A lost response may already have consumed a lease. Keep its reservation.
-                results.append({"worker_id": worker_id, "error": f"{type(exc).__name__}: {exc}"})
-                break
-            with budget_lock:
-                remaining += 1
-                stop_claiming.set()
-            break
-        return results
-
-    slots = min(args.concurrency, args.max_jobs)
-    with ThreadPoolExecutor(max_workers=slots) as pool:
-        return [result for batch in pool.map(drain_slot, range(1, slots + 1)) for result in batch]
-
-
 def _pre_land_worker(pid, args, client):
     if not math.isfinite(args.heartbeat_seconds) or args.heartbeat_seconds <= 0 or args.max_jobs < 1:
         raise ValidationError("--heartbeat-seconds and --max-jobs must be positive")
@@ -1765,20 +1685,22 @@ def _pre_land_worker(pid, args, client):
         raise ValidationError("--concurrency must be an integer from 1 to 8")
     path = f"/v1/projects/{_q(pid)}/pre-land-reviews"
 
-    def run_one(worker_id, results, git_lock=None):
-        claim = client.request("POST", path + "/claim", {"worker_id": worker_id, "lease_seconds": args.lease_seconds})
-        if not claim["claimed"]:
-            return False
-        results.append(_run_pre_land_job(client, path, args, claim, worker_id, git_lock))
-        return True
+    def claim(worker_id):
+        response = client.request("POST", path + "/claim", {"worker_id": worker_id, "lease_seconds": args.lease_seconds})
+        return response if response["claimed"] else None
+
+    def review(worker_id, response, git_lock=None):
+        return _run_pre_land_job(client, path, args, response, worker_id, git_lock)
 
     if args.drain and args.concurrency > 1:
-        results = _drain_pre_land_slots(args, run_one)
+        results = drain_pre_land_slots(args, claim, review)
     else:
         results = []
         for _ in range(args.max_jobs if args.drain else 1):
-            if not run_one(args.worker_id, results):
+            response = claim(args.worker_id)
+            if response is None:
                 break
+            results.append(review(args.worker_id, response))
     _emit({"project_id": pid, "worker_id": args.worker_id, "processed": len(results), "results": results})
     return 0
 
