@@ -158,11 +158,11 @@ def test_local_contract_warning_only_for_bound_claim(monkeypatch, capsys):
                                           "declarations": [], "peers": []}})
     from types import SimpleNamespace
     client = SimpleNamespace(request=None)
-    local_delivery.report_contract_drift(client, "demo", "other")
+    assert local_delivery.contract_advisory(client, "demo", "other") is None
     assert capsys.readouterr().err == ""
-    local_delivery.report_contract_drift(client, "demo", "T")
-    warning = capsys.readouterr().err
-    assert "changed" in warning and binding["claim_token"] not in warning
+    warning = local_delivery.contract_advisory(client, "demo", "T")
+    assert warning["drift"]["status"] == "changed" and binding["claim_token"] not in str(warning)
+    assert capsys.readouterr().err == ""
 
 
 def test_new_claim_can_still_have_a_version_conflict():

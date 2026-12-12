@@ -505,7 +505,9 @@ def match_compound_cards_for_task(
     for card in cards:
         if card.status != "active" or card.is_expired(ts, default_review_days=cfg["card_review_days"]):
             continue
-        if card.card_id.casefold() in known or card.mechanism.casefold() in known:
+        # A short ID embedded in a different word or path is not a card reference.
+        reference = rf"(?<![\w./-]){re.escape(card.card_id.casefold())}(?![\w/-]|\.[\w-])"
+        if known and (re.search(reference, known) or card.mechanism.casefold() in known):
             continue
         paths = [_normalized_scope(p) for p in card.applies_to_paths if is_narrow_compound_path(p)]
         matches = [p for p in paths if any(_overlaps_scope(p, o) for o in owned)]

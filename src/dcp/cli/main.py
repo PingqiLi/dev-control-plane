@@ -1868,8 +1868,7 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
         bound = local_delivery.bind_land(args, pid)
         if bound and args.wait is None and sys.stdin.isatty() and sys.stdout.isatty() and not args.no_wait:
             args.wait = 300
-        if bound and not args.no_preflight:
-            local_delivery.report_contract_drift(client, pid, args.task_id)
+        advisory = local_delivery.contract_advisory(client, pid, args.task_id) if bound and not args.no_preflight else None
         land_commit = _resolve_land_commit(args, client)
     if cmd == "operations":
         return quickstart.operations(args, client, pid, _emit)
@@ -2015,6 +2014,8 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
                 **({"sync_github": False} if args.no_sync_github else {}),
             },
         )
+        if advisory:
+            land_resp["interface_advisory"] = advisory
         if not getattr(client, "is_local", False) and isinstance(land_resp, dict):
             op_obj = land_resp.get("operation") if isinstance(land_resp.get("operation"), dict) else {}
             trigger_background_mirror_sync(
