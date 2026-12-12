@@ -1,0 +1,113 @@
+"""Authorize task delivery from server Git evidence and resume a suspended operation."""
+from dataclasses import replace
+from pathlib import Path
+
+from ...core.errors import ConflictError, DetailedConflictError, StaleClaimError
+from ...core.tasks.path_scope import find_paths_outside_owned, path_capabilities, resolve_path_scope_policy
+from ...core.tasks.models import get_task_spec_rev
+from ...pipeline.merge import GitRefMissing, candidate_delivery_path_changes, projected_pr_tree, task_delivery_path_changes
+from ...plugins.protocol import resolve_merge_lock_key
+
+
+class Deferred(Exception):
+    """The current operation attempt has already relinquished its worker."""
+
+    def __init__(self, record):
+        self.record = record
+
+
+def adaptive(config):
+    return path_capabilities(config)["automatic_delivery"]
+
+
+def preflight(app, spec, task, paths, added):
+    try:
+        app.tasks.validate_delivery_paths(task.project_id, task.task_id, paths, added_paths=added)
+    except DetailedConflictError as exc:
+        if not adaptive(spec.config) or exc.detail.get("reason") != "path_lease_conflict":
+            raise
+        # Waiting cannot turn a policy denial into a grant.
+        denied = find_paths_outside_owned(paths, task.planned_paths, added_paths=added,
+                                          policy=resolve_path_scope_policy(spec.config))
+        if denied:
+            raise ConflictError("paths require explicit authorization: " + ", ".join(denied)) from exc
+
+
+def handle_contention(app, spec, op, paths, added, exc):
+    if (op.authority.get("mode") == "declarative_land" and op.payload.get("task_id")
+            and adaptive(spec.config) and exc.detail.get("reason") == "path_lease_conflict"):
+        # Only called before the first possible external side effect. The engine
+        # re-reads the owner, claim, policy, wait budget and all blockers atomically.
+        record = app.ops.defer_for_paths(op, paths=paths, added_paths=added)
+        raise Deferred(record) from exc
+    raise exc
+
+
+def validate(app, spec, op, paths, added):
+    try:
+        app.tasks.validate_delivery_paths(op.project_id, op.payload["task_id"], paths, added_paths=added)
+    except DetailedConflictError as exc:
+        handle_contention(app, spec, op, paths, added, exc)
+
+
+def prepare(app, spec, plugin, op, task):
+    """Reconstruct the exact candidate without trusting the client or mutating its receipt."""
+    payload = op.payload
+    base, head = payload.get("authoritative_base_sha"), payload["commit_sha"]
+    repo = (spec.config.get("verify") or {}).get("repo_path")
+    if not base or not repo:
+        if (op.result or {}).get("path_wait"):
+            raise ConflictError("missing candidate evidence for suspended delivery")
+        return op
+    if (task.context.get("owner_gen", 0) != payload.get("expected_owner_gen")
+            or task.state != payload.get("expected_task_state")
+            or payload.get("claim_token") and task.claim_token != payload["claim_token"]):
+        raise StaleClaimError("task ownership changed before delivery")
+    rev = payload.get("expected_path_spec_rev")
+    if rev is not None and get_task_spec_rev(task.context) != rev:
+        raise ConflictError("task revision changed after submission")
+    waiting = bool((op.result or {}).get("path_wait"))
+    # A declarative request is immutable. For older queue rows and retries
+    # re-read both trees, separating copy sources from paths actually written.
+    if (waiting or adaptive(spec.config) or not payload.get("changed_files_verified")
+            or "delivery_sources" not in payload):
+        paths, added = candidate_delivery_path_changes(Path(repo), base, head)
+        changed = app.workspaces.changed_files_between(op.project_id, Path(repo), base, head)
+        if not set(changed).issubset(paths):
+            raise ConflictError("candidate diff sources disagree")
+        serial, key = resolve_merge_lock_key(plugin.merge, spec, target_branch=payload["target_branch"],
+                                            changed_files=tuple(changed))
+        if serial and op.lock_key != key:
+            raise ConflictError("candidate requires a different serialized resource; resubmit land")
+        op = replace(op, payload={**payload, "changed_files": list(changed), "changed_files_verified": True,
+                                  "added_files": list(added), "delivery_sources": sorted(set(paths) - set(changed))})
+    else:
+        paths = (*payload.get("changed_files", ()), *payload["delivery_sources"])
+        added = tuple(payload.get("added_files") or ())
+    if waiting:
+        record = app.ops.recheck_path_wait(op, paths=paths, added_paths=added)
+        if record is not None:
+            raise Deferred(record)
+    validate(app, spec, op, paths, added)
+    return op
+
+
+def check_unbound(db, pid, paths, governance):
+    from ...core.tasks.unbound_delivery import check_unbound as check
+    check(db, pid, paths, governance=bool(governance))
+
+
+def reserve_unbound(db, op, paths, *, unknown=False):
+    from ...core.tasks.unbound_delivery import reserve_unbound as reserve
+    reserve(db, op, paths, governance=bool(op.payload.get("catalog_governance")), unknown=unknown)
+
+
+def reserve_pr(db, op, repo, base, head, strategy, paths=None):
+    """Only legacy, unbound PRs can fall back to a repository-wide reservation."""
+    if paths is None and repo:
+        try:
+            tree = projected_pr_tree(Path(repo), base, head, strategy)
+            paths, _ = task_delivery_path_changes(Path(repo), base, tree)
+        except GitRefMissing:
+            pass
+    reserve_unbound(db, op, paths or (), unknown=paths is None)

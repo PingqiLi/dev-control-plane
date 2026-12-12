@@ -334,6 +334,12 @@ def test_other_entries_cannot_claim_direct_completion(gated, monkeypatch, tmp_pa
         monkeypatch.setattr(app.github, "merge_pr_exact_sha", lambda *a, **kw: {"sha": head})
         monkeypatch.setattr(app.github, "verify_commit_on_ref", lambda spec, branch, sha: (branch, sha) == ("main", head))
         fields.update(pr_number=1, sync_github=False)
+    if entry == "deliver":
+        from test_batch2_p1_reliability import request
+        rejected = request(app, "POST", "deliver", {"commit_sha": head, **fields})
+        assert rejected.status == 400 and "/land" in rejected.body["message"]
+        assert not app.ops.list(project_id="demo")
+        fields.pop("task_id")
     queued = submit(app, head, "deliver" if entry == "deliver" else "land", **fields)
     assert "pre_land_pass" not in queued["payload"] and "pre_land_review" not in queued["payload"]
     op = run(app, queued)

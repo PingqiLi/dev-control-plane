@@ -52,7 +52,17 @@ def test_concurrent_rename_into_code_revokes_exemption(gated, mode):
     _git(work, "commit", "-m", "rename to code")
     _git(work, "push", "origin", "HEAD:main")
     op = run(app, queued)
-    assert op.state == "succeeded", op.error
+    assert op.state == "failed" and op.result["error_code"] == "requires_rebase"
+    assert op.result["projected_paths"] == ["init.py"]
+    assert app.tasks.get("demo", "T").state == "claimed"
+    assert _git(work, "rev-parse", "HEAD") == _git(gated[2], "rev-parse", "main")
+    assert not app.ops.get("demo", op.operation_id).result.get("delivered")
+    # Reapply against the renamed file. Its code path must no longer inherit
+    # the exemption from the old name even with the same task and label.
+    replacement = _push_branch_commit(work, _git(work, "rev-parse", "HEAD"), "rebased",
+                                      {"init.py": "revised\n"}, "update production code")
+    retry = run(app, submit(app, replacement, task_id="T"))
+    assert retry.state == "succeeded", retry.error
     task = app.tasks.get("demo", "T")
     assert task.state == "awaiting_acceptance"
     assert task.context["completion_summary"]["changed_files"] == ["init.py"]

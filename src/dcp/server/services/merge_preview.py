@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 
+from . import path_delivery
 from ...core.contracts import WakeSignal
 from ...core.errors import ConflictError, ValidationError
 from ...core.schema import check_git_sha
@@ -65,7 +66,11 @@ def preview(app, spec, op, pr, observations, *, strategy=None):
             return _stop(payload, base, "requires_rebase", f"cannot fast-forward {branch}: update the candidate")
         tree = source if strategy == "ff-only" else projected_pr_tree(repo, base, head, strategy)
         paths, added = task_delivery_path_changes(repo, base, tree)
-        app.tasks.validate_delivery_paths(op.project_id, payload["task_id"], paths, added_paths=added)
+        original = set(payload.get("changed_files", ())) | set(payload.get("delivery_sources", ()))
+        if set(paths) - original:
+            return _stop(payload, base, "requires_rebase", "merge introduces new paths; update the candidate",
+                         projected_paths=sorted(set(paths) - original)[:64])
+        path_delivery.validate(app, spec, op, paths, added)
         observations["merge_preview"] = {
             "base_sha": base, "commit_sha": head, "strategy": strategy, "tree_oid": tree,
             "candidate_tree_oid": source, "path_count": len(paths), "attempt": prev.get("attempt", 0) + 1,

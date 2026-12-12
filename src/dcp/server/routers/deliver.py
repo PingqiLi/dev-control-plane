@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from ..services import path_delivery
 from ...core.review_policy import review_pre_land_cfg
 from ...core import (
     AuthenticationError,
@@ -479,6 +480,8 @@ class DeliverRouterMixin:
         proj = self.projects.get(pid)
         if proj.state != "active":
             raise ConflictError(f"project '{pid}' is paused")
+        if any(body.get(k) is not None for k in ("task_id", "claim_token", "ack_spec_rev")):
+            raise ValidationError("task-linked deliveries require /land")
         agg = str(body["aggregate_key"])
         head = check_git_sha(body["commit_sha"], "commit_sha")
         expected_base = body.get("expected_base_sha")
@@ -493,8 +496,6 @@ class DeliverRouterMixin:
             snapshot = self._land_candidate_snapshot(proj.spec, head, target_branch, pr_number, expected_base)
         diff_base = snapshot.get("authoritative_base_sha") or expected_base
         changed, verified = self._authoritative_changed_files(proj.spec, base_sha=diff_base, head_sha=head)
-        deliver_task_id = body.get("task_id")
-        clean_deliver_tid = str(deliver_task_id) if isinstance(deliver_task_id, str) and deliver_task_id else None
         catalog_governance = self._validate_and_attest_catalog_governance(
             proj.spec,
             headers=headers,
@@ -503,9 +504,11 @@ class DeliverRouterMixin:
             changed=changed,
             base_sha=diff_base,
             head_sha=head,
-            task_id=clean_deliver_tid,
+            task_id=None,
         )
 
+        if verified:
+            path_delivery.check_unbound(self.db, pid, changed, catalog_governance)
         # Serialized resource locks serialize end-to-end; ordinary branch delivers verify in parallel
         # and serialize only during the narrow CAS merge critical section in worker.py.
         plugin = self.plugins.get(proj.spec.adapter)
@@ -874,8 +877,12 @@ class DeliverRouterMixin:
                         paths, added_files = candidate_delivery_path_changes(Path(repo_path), diff_base, head)
                     except (subprocess.TimeoutExpired, OSError) as exc:
                         return _candidate_diff_error(exc)
-                self.tasks.validate_delivery_paths(pid, clean_task_id, paths, added_paths=added_files)
+                path_delivery.preflight(self, proj.spec, task_rec, paths, added_files)
                 snapshot["delivery_sources"] = sorted(set(paths).difference(changed))
+            if path_delivery.adaptive(proj.spec.config):
+                snapshot["expected_path_spec_rev"] = get_task_spec_rev(task_rec.context)
+        elif verified:
+            path_delivery.check_unbound(self.db, pid, changed, catalog_governance)
 
         skip_reason = body.get("skip_ci_reason")
         skip_attestation: dict[str, Any] | None = None

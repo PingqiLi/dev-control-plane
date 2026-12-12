@@ -16,6 +16,7 @@ from .models import (
     resolve_shared_non_exclusive_paths,
 )
 from .path_scope import find_paths_outside_owned, resolve_path_scope_policy, sensitive_path
+from .unbound_delivery import OPERATION_PREFIX, active_unbound
 
 
 def load_project_config(conn: Connection, project_id: str) -> dict[str, Any]:
@@ -31,13 +32,22 @@ def load_project_config(conn: Connection, project_id: str) -> dict[str, Any]:
 
 def delivery_conflict(conflict):
     path, held, holder, _ = conflict
-    return {"path": path, "held_path": held, "holder_path": held, "holder_task_id": holder,
-            "reason": "path_lease_conflict", "next_action": "Wait for release and retry land."}
+    detail = {"path": path, "held_path": held, "holder_path": held, "holder_task_id": holder,
+              "reason": "path_lease_conflict", "next_action": "Wait for release and retry land."}
+    if holder.startswith(OPERATION_PREFIX):
+        oid = holder.removeprefix(OPERATION_PREFIX)
+        detail.update(holder_operation_id=oid, next_action=shlex.join(["dcp", "status", "--operation", oid]))
+    return detail
 
 
 class PathConflictError(DetailedConflictError):
     def __init__(self, conn, project_id, requester, conflict, paths):
         path, held, holder, owner = conflict
+        if holder.startswith(OPERATION_PREFIX):
+            detail = delivery_conflict(conflict)
+            super().__init__(f"path lease conflict: '{path}' overlaps '{held}' held by {holder}. "
+                             f"{detail['next_action']}", detail)
+            return
         row = conn.execute("SELECT json_extract(context_json, '$.last_owner_harness') FROM tasks "
                            "WHERE project_id = ? AND task_id = ?", (project_id, holder)).fetchone()
         harness = row[0] if row else None
@@ -54,7 +64,8 @@ class PathConflictError(DetailedConflictError):
 class _PathReservations:
     """One transaction's active paths, including shared ownership without lease rows."""
 
-    def __init__(self, conn: Connection, project_id: str, *, excluding: str | None = None, now: float | None = None):
+    def __init__(self, conn: Connection, project_id: str, *, excluding: str | None = None,
+                 now: float | None = None, excluding_operation: str | None = None):
         ts = time.time() if now is None else now
         self.config = load_project_config(conn, project_id)
         self.patterns, self.protected = resolve_shared_non_exclusive_paths(self.config)
@@ -66,6 +77,10 @@ class _PathReservations:
         ):
             if held["task_id"] != excluding:
                 self.exclusive[held["path_prefix"]] = (held["task_id"], held["owner_thread"])
+        for oid, path, shared in active_unbound(conn, project_id):
+            if oid != excluding_operation:
+                occupied = self.shared if shared and self.is_shared(path) else self.exclusive
+                occupied[path] = (OPERATION_PREFIX + oid, "delivery")
         # A later exclusive claim (including a parent directory) must see earlier
         # shared owners. Their declarations also survive changes to the sharing policy.
         for owner in conn.execute(

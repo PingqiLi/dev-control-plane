@@ -19,7 +19,7 @@ DEFAULT_NEW_TEST_PREFIXES: tuple[str, ...] = ("tests",)
 
 # Enable only when Land, including the worker and final write, supports
 # retrying blocked deliveries. A manifest cannot advertise unsupported behavior.
-ADAPTIVE_DELIVERY_ENABLED = False
+ADAPTIVE_DELIVERY_ENABLED = True
 
 
 def path_capabilities(config: Mapping[str, Any] | None) -> dict[str, Any]:

@@ -1164,6 +1164,11 @@ def test_reused_pass_rechecked_at_merge(remote, monkeypatch, failure):
         monkeypatch.setattr("dcp.pipeline.merge.merged_tree", lambda *args: candidate_tree)
     monkeypatch.setattr(worker, "_wait_remote_review", lambda *args: pytest.fail("requested another review"))
     landed = run(app, submit(app, head, task_id="T"))
+    if failure == "tree_mismatch":
+        assert landed.state == "failed" and landed.result["error_code"] == "requires_rebase"
+        assert _git(bare, "show", "main:unrelated.txt") == "upstream"
+        assert not landed.result["delivered"]
+        return
     assert landed.state == "succeeded", landed.error
     assert landed.result["pre_land_review"]["reused_from_fingerprint"] == prior["fingerprint"]
     task = app.tasks.get("demo", "T")

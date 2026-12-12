@@ -31,7 +31,7 @@ The registered project selects a `[tasks]` policy. A task may omit paths at crea
 | --- | --- |
 | `legacy` (default) | Keep existing plans and configured new-file exceptions. Unscoped legacy tasks still check active leases and protected prefixes. |
 | `strict` | Require each changed file to be covered by an explicit file or directory declaration. An empty plan permits exploration only. |
-| `read_only` | Reject task-linked writes, even with a whole-repository declaration. |
+| `read_only` | Reject delivery writes, even with a whole-repository declaration. |
 | `adaptive` | Accept optional worktree reports. A Core advertising `automatic_delivery` can extend ordinary changes at delivery after checking the trusted Git diff, live ownership and project rules. |
 
 For example, a project can restrict automatic expansion to specific directories.
@@ -49,6 +49,14 @@ Use literal repository-relative paths. An omitted `adaptive_paths` permits ordin
 Reports contain up to 256 files and 32 KiB per snapshot. They carry paths only, with added files marked separately. Identical reports keep their revision. Overlapping observations warn both authors when they next report. A conflicting exclusive reservation or an unauthorized file rejects the entire update. A complete empty report withdraws the author's suggestions. Missing or partial reports leave existing records intact.
 
 Observations belong to one claim generation. A release, scope edit or relevant project policy change invalidates the snapshot for refresh. Expired and replaced claims cannot supply evidence. Switching to a stricter mode leaves the task plan and explicit locks intact. The next delivery evaluates the current policy, regardless of the earlier report.
+
+### Delivery and path conflicts
+
+An adaptive task may land directly without an observation or editor hook. The server reads the committed changes and checks the live policy and all active reservations. A conflicting exclusive reservation can put the operation back in the queue before review or publication. The operation reports `path_wait` and its next eligible time. Use the original operation ID to check progress. Release wakes eligible waiters. Retries check task ownership, the exact revision, the actual diff and the latest target again. A wait ends after 12 retries or 10 minutes. Cancellation and a replacement candidate invalidate the original wait.
+
+A clean merge can redirect an edit through an upstream rename. The server requests an updated candidate if the projected result introduces new targets outside the reviewed change. A content conflict returns `merge_conflict`. Keep the same worktree, reconcile both changes against the reported base and submit the new commit. An uncertain external publication must be reconciled before any retry.
+
+Use `/land` for all task-linked changes. The lower-level `/deliver` endpoint rejects task identity and claim fields. Operations without a task must also respect active reservations. A strict project requires a task or explicitly authorized catalog governance. A project can return to its previous mode without rewriting stored plans. Previously waiting operations lose automatic expansion when it is disabled.
 
 ## Client profile and checkout
 

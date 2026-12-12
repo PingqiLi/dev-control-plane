@@ -42,7 +42,8 @@ from ..core import (
     UnavailableError,
     ValidationError,
 )
-from .services import merge_preview
+from .services import merge_preview, path_delivery
+from ..core.errors import DetailedConflictError
 from .services.candidate_precheck import before_review, finish_verification
 from .services.scheduled_verify import advance_cursor, unchanged_head
 from .maintenance import WorkerMaintenance
@@ -210,6 +211,7 @@ class WorkerStats:
     operations_failed: int = 0
     operations_uncertain: int = 0
     operations_cancelled: int = 0
+    operations_deferred: int = 0
     stale_claims_ignored: int = 0
     leases_expired: int = 0
     task_leases_expired: int = 0
@@ -230,6 +232,7 @@ class WorkerStats:
                 "operations_failed": self.operations_failed,
                 "operations_uncertain": self.operations_uncertain,
                 "operations_cancelled": self.operations_cancelled,
+                "operations_deferred": self.operations_deferred,
                 "stale_claims_ignored": self.stale_claims_ignored,
                 "leases_expired": self.leases_expired,
                 "task_leases_expired": self.task_leases_expired,
@@ -1105,6 +1108,9 @@ def default_operation_handler(
     observations: dict[str, Any] = {}
     try:
         outcome, result, error = _execute_operation(app, op, cancel_event, observations)
+    except path_delivery.Deferred as deferred:
+        record = deferred.record
+        return SettledOperation(record.state, record.result, record.error)
     except Exception as exc:
         interrupted = _recover_interrupted_land(app, op, observations)
         if isinstance(interrupted, SettledOperation):
@@ -1214,13 +1220,12 @@ def _execute_operation(
                 if review_mode not in ("gated", "shadow") or op.authority.get("mode") != "declarative_land":
                     raise ConflictError("pre-land waiver requires a declarative candidate snapshot")
                 gated = True
-            if payload.get("changed_files_verified") is True:
-                paths = (*changed, *payload.get("delivery_sources", ()))
-                added_pre = tuple(payload.get("added_files") or ())
-                if "delivery_sources" not in payload and changed and verify_repo_path and pinned_base:
-                    # Earlier queues did not persist unchanged copy sources.
-                    paths, added_pre = candidate_delivery_path_changes(Path(verify_repo_path), pinned_base, head)
-                app.tasks.validate_delivery_paths(op.project_id, live_task.task_id, paths, added_paths=added_pre)
+            try:
+                op = path_delivery.prepare(app, proj.spec, plugin, op, live_task)
+            except StaleClaimError as exc:
+                return "failed", {"delivered": False, "ownership_lost": True}, f"task_ownership_lost: {exc}"
+            payload = op.payload
+            changed = tuple(payload.get("changed_files", ()))
             if stop := merge_preview.preview(app, proj.spec, op, is_github_pr_merge, observations):
                 return stop
         if (review_mode in ("gated", "shadow") and payload.get("task_id")
@@ -1335,12 +1340,15 @@ def _execute_operation(
             nonlocal fence_token
             if owner_receipt["expected_owner_gen"] is None or owner_receipt["expected_task_state"] is None:
                 raise StaleClaimError("task-linked land lacks an enqueue-time ownership snapshot")
-            fenced = app.tasks.acquire_delivery_fence(
-                proj.spec.project_id, task_id, operation_id=op.operation_id, commit_sha=head,
-                claim_token=expected_ct, expected_owner_gen=owner_receipt["expected_owner_gen"],
-                expected_task_state=owner_receipt["expected_task_state"], changed_paths=paths,
-                added_paths=added_paths, project_config=proj.spec.config, ack_spec_rev=payload.get("ack_spec_rev"),
-            )
+            try:
+                fenced = app.tasks.acquire_delivery_fence(
+                    proj.spec.project_id, task_id, operation_id=op.operation_id, commit_sha=head,
+                    claim_token=expected_ct, expected_owner_gen=owner_receipt["expected_owner_gen"],
+                    expected_task_state=owner_receipt["expected_task_state"], changed_paths=paths,
+                    added_paths=added_paths, project_config=proj.spec.config, ack_spec_rev=payload.get("ack_spec_rev"),
+                )
+            except DetailedConflictError as exc:
+                path_delivery.handle_contention(app, proj.spec, op, paths, added_paths, exc)
             fence_token = fenced.context["delivery_fence"]["fence_token"]
             owner_receipt["fence_token"] = fence_token
 
@@ -1475,6 +1483,9 @@ def _execute_operation(
                                 split_plan=observations.get("pre_land_split_plan"), verification=v,
                                 pr_base_tree=(pr.base_sha, tree),
                             )
+                    else:
+                        path_delivery.reserve_pr(app.db, op, verify_repo_path, pr.base_sha, head,
+                                                 decision.merge["strategy"], projected_paths if validate_candidate else None)
                     mres = app.github.merge_pr_exact_sha(
                         proj.spec,
                         pr_number,
@@ -1484,6 +1495,8 @@ def _execute_operation(
                 except StaleClaimError as exc:
                     _release_fence_best_effort()
                     return "failed", {"delivered": False, "ownership_lost": True}, f"task_ownership_lost: {exc}"
+                except path_delivery.Deferred:
+                    raise
                 except MergeOutcomeUnknown as exc:
                     # The PUT may have reached GitHub. Only observe from here on.
                     try:
@@ -1566,6 +1579,8 @@ def _execute_operation(
                     if task_id:
                         added = task_delivery_added_paths(Path(str(repo_path)), f"refs/heads/{merge_target_branch}", merged_sha) if paths else ()
                         acquire_task_fence(paths, added_paths=added)
+                    else:
+                        path_delivery.reserve_unbound(app.db, op, paths)
                     if gated and report:
                         pre_ref_match = _validate_pre_land_merge(
                             app, op, merged_sha, verify_repo_path, report, review_cfg, verification_summary, owner_receipt,
@@ -2266,6 +2281,7 @@ class WorkerPool(WorkerMaintenance):
                     "failed": "operations_failed",
                     "uncertain": "operations_uncertain",
                     "cancelled": "operations_cancelled",
+                    "queued": "operations_deferred",
                 }[outcome]
                 self.stats.inc(stat_key)
             except StaleClaimError:

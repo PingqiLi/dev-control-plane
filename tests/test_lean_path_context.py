@@ -215,3 +215,10 @@ def test_strict_guide_does_not_claim_automatic_permissions(tmp_path):
     guide = app.dispatch("GET", "/v1/projects/demo/guide").body["markdown"]
     assert "no new-file exceptions outside the declared paths" in guide
     assert "view=author&paths=lean" in guide
+
+
+def test_operation_occupancy_is_inspected_instead_of_messaging_a_fake_task():
+    from dcp.core.tasks.author_packet import release_args
+    args = release_args({"project_id": "demo", "task_id": "T"},
+                        {"holder_task_id": "operation:land:pr:35", "path": "src/shared"})
+    assert args == ("status", "--project", "demo", "--operation", "land:pr:35")

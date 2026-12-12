@@ -17,6 +17,9 @@ _PATH_DIAGNOSTICS = frozenset({
 
 def release_args(packet, conflict):
     """Request the holder's actual prefix, which may contain commas or spaces."""
+    holder = conflict["holder_task_id"]
+    if holder.startswith("operation:"):
+        return ("status", "--project", packet["project_id"], "--operation", holder.removeprefix("operation:"))
     paths = io.StringIO()
     csv.writer(paths, lineterminator="").writerow([conflict.get("held_path", conflict["path"])])
     return ("msg", "request-release", "--project", packet["project_id"],

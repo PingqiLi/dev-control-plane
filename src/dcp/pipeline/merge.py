@@ -897,7 +897,11 @@ def merge_local_cas(
     if not allow_noop:
         paths = task_delivery_paths(repo_path, old_base, new_commit)
     elif pre_ref_update_validator is not None:
+        # An unbound operation still has to respect peer reservations on
+        # unchanged copy sources. Keep the original no-op semantics.
         paths = git_diff_paths(repo_path, f"{old_base}..{new_commit}")
+        if paths:
+            paths = task_delivery_paths(repo_path, old_base, new_commit)
     settlement = pre_ref_update_validator(new_commit, paths) if pre_ref_update_validator is not None else None
 
     # Publish only a validated CAS pair. A reused intent ID must never overwrite
