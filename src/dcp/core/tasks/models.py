@@ -19,6 +19,7 @@ _UNSET: Any = object()
 MAX_TASK_TEXT_CHARS = 65536
 TASK_CONTEXT_TEXT_LIMIT = MAX_TASK_TEXT_CHARS
 TASK_EXCERPT_CHARS = 400
+RESUME_STEPS = ("implement", "test", "verify", "land")
 MAX_TASK_LABELS = 32
 MAX_TASK_LABEL_LEN = 64
 MAX_LOCAL_TASK_NUMBER = 2_147_483_000
@@ -30,6 +31,7 @@ GITHUB_SYNCED_TASK_FIELDS: frozenset[str] = frozenset(
 SERVER_RESERVED_CONTEXT_KEYS: frozenset[str] = frozenset(
     {
         "delivery_fence",
+        "dependency_resume",
         "released_claim_paths",
         "consolidated_into",
         "consolidated_children",

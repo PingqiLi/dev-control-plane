@@ -63,6 +63,7 @@ from .compound import register_compound_subcommands, run_compound_command
 from .coord_cli import dispatch_coord_command, local_coord_command, register_coord_subcommands, register_wait, wait_for_task
 from .schedule_options import schedule_payload
 from .task_selection import register_selection, selection_query
+from .task_dependencies import add_dependency_handoff, register_dependency_handoff
 from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
 from .preview import local_preview_client
@@ -547,6 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="incrementally set Goal Catalog track (bug|roadmap|chore|post-gate|gate), preserving category & other labels",
     )
     t_upd.add_argument("--depends-on", action="extend", nargs="+", default=None, help="replace prerequisite task IDs (use --clear-depends-on to clear)")
+    register_dependency_handoff(t_upd)
     t_upd.add_argument("--clear-depends-on", action="store_true", help="remove all prerequisite dependencies")
     t_upd.add_argument(
         "--allow-orphan-gate",
@@ -1162,6 +1164,7 @@ def _build_task_update_payload(
     if raw_track is not None:
         payload["track"] = str(raw_track).strip().lower()
     want_sync = bool(getattr(args, "sync_github", False))
+    add_dependency_handoff(args, payload)
     if not payload and not want_sync:
         raise UsageError(
             "at least one field (--title, --priority, --track, --depends-on/--clear-depends-on, "

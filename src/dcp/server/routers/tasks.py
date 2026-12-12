@@ -1,7 +1,7 @@
 """TaskBoard CRUD, lifecycle, GitHub sync, audit, guide, and progress router mixin."""
 
 from __future__ import annotations
-from dcp.server.services import task_decisions, task_workflow
+from dcp.server.services import task_decisions, task_dependencies, task_workflow
 from dcp.server.services.task_workflow import _TransactionDB
 
 from contextlib import contextmanager
@@ -196,7 +196,7 @@ class TasksRouterMixin:
     }
     _CONTENT_TASK_UPDATE_KEYS = _TASK_CONTENT_FIELDS | {"track", "add_labels", "remove_labels"}
     _ALLOWED_TASK_UPDATE_KEYS = _CONTENT_TASK_UPDATE_KEYS | {
-        "expected_description_cas_sha256", "reason", "sync_github", "allow_orphan_gate",
+        "expected_description_cas_sha256", "reason", "sync_github", "allow_orphan_gate", "dependency_wait",
     }
 
     def _handle_project_guide(self, params, raw_body, headers, query) -> HttpResponse:
@@ -592,14 +592,8 @@ class TasksRouterMixin:
         reason = body.get("reason")
         if reason is not None and not isinstance(reason, str):
             raise ValidationError("reason must be a string")
-        raw_sync_gh = body.get("sync_github", False)
-        if not isinstance(raw_sync_gh, bool):
-            raise ValidationError("sync_github must be a boolean")
-        want_sync_gh = raw_sync_gh
-        raw_allow_orphan = body.get("allow_orphan_gate", False)
-        if not isinstance(raw_allow_orphan, bool):
-            raise ValidationError("allow_orphan_gate must be a boolean")
-        allow_orphan_gate = raw_allow_orphan
+        want_sync_gh = task_workflow.parse_strict_bool(body, "sync_github", False)
+        allow_orphan_gate = task_workflow.parse_strict_bool(body, "allow_orphan_gate", False)
 
         has_content_fields = any(k in body for k in self._CONTENT_TASK_UPDATE_KEYS)
         proj = self.projects.get(pid)
@@ -699,7 +693,9 @@ class TasksRouterMixin:
             new_deps = normalize_depends_on(body["depends_on"])
             self._check_depends_on_orphan_gates(proj, tid=tid, cur_before=cur_before, new_depends_on=new_deps)
 
-        if has_content_fields:
+        if "dependency_wait" in body:
+            rec, diff, audit_id = task_dependencies.discover_dependencies(self, pid, tid, body, actor=actor)
+        elif has_content_fields:
             board = self.tasks
             requested = upd_labels if upd_labels is not _UNSET else upd_add_labels
             if requested is not _UNSET and require_operator is not None:
@@ -856,6 +852,8 @@ class TasksRouterMixin:
         full = query.get("full", "").lower() in ("1", "true")
         author_view = query.get("view") == "author" or full
         ctx = self.tasks.build_task_context(pid, tid, require_review_on_land=require_review, author_view=author_view, full=full)
+        if author_view and "dependency_resume" in task_rec.context:
+            ctx["dependency_resume"] = task_rec.context["dependency_resume"]
         attach_author_compound_lessons(ctx, proj.spec, task_rec, author_view=author_view, db=self.db)
         pre_cfg = resolve_pre_land(proj.spec.config) if ctx["land_checklist"].get("available", True) else {}
         if has_review_routing_policy(pre_cfg):
