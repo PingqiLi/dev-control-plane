@@ -172,6 +172,11 @@ def test_consolidate_cli_land_and_review_award_children(tmp_path, capsys, monkey
     assert resp.status == 202, resp.body
     assert WorkerPool(app).run_once("worker", run_maintenance=False)
     assert app.tasks.get("demo", umbrella).state == "awaiting_acceptance"
+    # Review the published squash, not the original topic checkout.
+    _git(work, "fetch", "origin", "main")
+    _git(work, "checkout", "--detach", "FETCH_HEAD")
+    summary = app.tasks.get("demo", umbrella).context["completion_summary"]
+    assert (summary["base_sha"], summary["commit_sha"]) == (base, _git(work, "rev-parse", "HEAD"))
     assert set(app._capture_review_snapshots("demo", [umbrella])[umbrella]["node_ids"]) == {"one", "two", "shared"}
 
     def review(profile, tids, prompt):

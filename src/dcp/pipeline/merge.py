@@ -645,6 +645,10 @@ class GitRefMissing(ValidationError):
 class MergeConflict(ConflictError):
     code = "merge_conflict"
 
+    def __init__(self, message, paths=()):
+        super().__init__(message)
+        self.paths = tuple(paths)
+
 
 def _require_ref(repo: Path, ref: str, object_type: str) -> None:
     if _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{{object_type}}}").returncode:
@@ -653,9 +657,9 @@ def _require_ref(repo: Path, ref: str, object_type: str) -> None:
 
 def _merge_tree(repo: Path, base: str, head: str, *, merge_base: str | None = None) -> str:
     options = [f"--merge-base={merge_base}"] if merge_base is not None else []
-    proc = _git(repo, "merge-tree", "--write-tree", *options, base, head)
+    proc = _git(repo, "merge-tree", "--write-tree", "-z", *options, base, head)
     if proc.returncode == 0:
-        return check_git_sha(proc.stdout.partition("\n")[0], "merge tree")
+        return check_git_sha(proc.stdout.partition("\0")[0].strip(), "merge tree")
     diagnostic = proc.stderr.strip()
     if proc.returncode == 129 or "unknown option" in diagnostic or "usage: git merge-tree" in diagnostic:
         raise GitMergeTreeUnsupported(f"Git must support merge-tree --write-tree {' '.join(options)}: {diagnostic}")
@@ -664,9 +668,11 @@ def _merge_tree(repo: Path, base: str, head: str, *, merge_base: str | None = No
     if merge_base is not None:
         _require_ref(repo, merge_base, "tree")
     if proc.returncode == 1:
-        paths = sorted({line.partition("\t")[2] for line in proc.stdout.splitlines() if "\t" in line})
+        # Stage records end at the first empty NUL field, before human messages.
+        records = proc.stdout.partition("\0\0")[0].split("\0")[1:]
+        paths = sorted({line.partition("\t")[2] for line in records if "\t" in line})
         raise MergeConflict(f"merge conflict between {base[:10]} and {head[:10]}: "
-                            f"resolve {', '.join(paths) or 'the conflicting changes'} and submit a new commit")
+                            f"resolve {', '.join(paths[:16]) or 'the conflicting changes'} and submit a new commit", paths)
     raise ValidationError(f"git merge-tree failed: {diagnostic}")
 
 
@@ -688,7 +694,7 @@ def projected_pr_tree(repo: Path, base: str, head: str, strategy: str) -> str:
         try:
             result = _merge_tree(repo, result, commit, merge_base=f"{commit}^")
         except MergeConflict as exc:
-            raise MergeConflict(f"cannot rebase {commit[:10]} onto {base[:10]}: {exc}") from exc
+            raise MergeConflict(f"cannot rebase {commit[:10]} onto {base[:10]}: {exc}", exc.paths) from exc
     return result
 
 

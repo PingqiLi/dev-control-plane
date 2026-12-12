@@ -60,7 +60,10 @@ def test_concurrent_rename_into_code_revokes_exemption(gated, mode):
 
 
 @pytest.mark.parametrize("remote_only", [False, True])
-def test_exempt_pr_uses_confirmed_changes_after_target_moves(github_pr, candidate, monkeypatch, remote_only):
+@pytest.mark.parametrize("drift", [False, True])
+def test_exempt_pr_uses_confirmed_changes_after_target_moves(github_pr, candidate, monkeypatch, remote_only, drift):
+    # Even a policy-exempt PR may not silently substitute a different tree.
+    # An unverifiable PUT is reconciled separately, never sent a second time.
     app, spec, pr = github_pr
     _, _, _, work, base, head = candidate
     spec.config.setdefault("review", {})["pre_land"] = {"mode": "gated", "exempt_labels": ["archive"]}
@@ -71,14 +74,23 @@ def test_exempt_pr_uses_confirmed_changes_after_target_moves(github_pr, candidat
     files = {"first.txt": "first hunk\n", "last.txt": "last hunk\n"}
     merged = "c" * 40 if remote_only else _push_branch_commit(work, advanced, "squashed", files, "PR")
 
+    if not drift:
+        merged = "c" * 40 if remote_only else head
+    remote_tree = "e" * 40 if drift else _git(work, "rev-parse", head + "^{tree}")
+    monkeypatch.setattr(app.github, "gh_exec", lambda args: {"sha": merged, "tree": {"sha": remote_tree}})
+
     def merge(*args, **kwargs):
         pr.merged, pr.merge_commit_sha = True, merged
-        pr.base_sha, pr.changed_files, pr.complete = advanced, tuple(files), True
+        pr.base_sha, pr.changed_files, pr.complete = advanced if drift else base, tuple(files), True
         return {"merged": True, "sha": merged}
 
     monkeypatch.setattr(app.github, "merge_pr_exact_sha", merge)
     monkeypatch.setattr(app.github, "verify_commit_on_ref", lambda *args: True)
     op = land(app, head, pr_number=7, sync_github=False)
+    if drift:
+        assert op.state == "uncertain" and "tree differs" in op.error
+        assert app.tasks.get("demo", "T").state != "done"
+        return
     assert op.state == "succeeded", op.error
     task = app.tasks.get("demo", "T")
     assert task.state == "done"

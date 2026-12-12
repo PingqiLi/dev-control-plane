@@ -42,6 +42,7 @@ from ..core import (
     UnavailableError,
     ValidationError,
 )
+from .services import merge_preview
 from .services.candidate_precheck import before_review, finish_verification
 from .services.scheduled_verify import advance_cursor, unchanged_head
 from .maintenance import WorkerMaintenance
@@ -463,7 +464,7 @@ def _observe_local_shadow(app, spec, op, cfg, packet: dict[str, Any] | Exception
                           {**cfg, "queue_wait_timeout_seconds": remaining}, stop) as cancel:
             started = time.monotonic()
             packet.update(review_profile=routing["review_profile"], review_profile_spec=routing["review_profile_spec"],
-                          changed_files=payload.get("changed_files") or [])
+                          **merge_preview.reviewer_paths(payload))
             repo = Path(pre_land_repo_path(spec))
             app.workspaces.ensure_commit(op.project_id, repo, payload["authoritative_base_sha"])
             with _readonly_candidate_checkout(app, op.project_id, repo, payload["commit_sha"]) as workdir:
@@ -959,7 +960,7 @@ def _pre_land_review(
                 if packet is None:
                     continue
                 packet.update(review_profile_spec=profile_spec, review_profile=profile, high_risk=high_risk)
-                packet["changed_files"] = payload.get("changed_files") or []
+                packet.update(merge_preview.reviewer_paths(payload))
                 if executor == "remote_pull":
                     packet_sha = app.db.cas.put_json(packet).sha256
                     packet_spec = spec
@@ -1197,38 +1198,8 @@ def _execute_operation(
         pinned_base = payload.get("authoritative_base_sha")
         # B pins review evidence. Only an explicit client base is a merge
         # precondition; concurrent non-conflicting squash lands use the live CAS.
-        if pinned_base and expected_base_sha and expected_base_sha != pinned_base:
-            live_head = pinned_base
-        else:
-            live_head = None
-            if expected_base_sha and not is_github_pr_merge:
-                live_head = _resolve_branch_head_sha(verify_repo_path, cfg_target_branch)
-        if live_head and live_head != expected_base_sha:
-            err_msg = (
-                f"ConflictError: base branch moved before verify: "
-                f"expected {expected_base_sha}, actual {live_head}"
-            )
-            pre_result = {
-                "delivered": False,
-                "pre_verify_base_mismatch": True,
-                "target_branch": cfg_target_branch,
-                "expected_base_sha": expected_base_sha,
-                "actual_base_sha": live_head,
-            }
-            if owner_target:
-                app.wakes.enqueue(
-                    WakeSignal(
-                        project_id=proj.spec.project_id,
-                        delivery_id=f"wake:{op.aggregate_key}:{head[:12]}:base_moved",
-                        aggregate_key=op.aggregate_key,
-                        target=str(owner_target),
-                        reason="base_branch_moved",
-                        head_sha=head,
-                        summary=pre_result,
-                    )
-                )
-                app.wakes.flush(proj.spec, plugin)
-            return "failed", pre_result, err_msg
+        if stop := merge_preview.base_guard(app, proj, plugin, op, ci, _resolve_branch_head_sha):
+            return stop
 
         review_cfg = review_pre_land_cfg(proj.spec.config)
         review_mode = pre_land_config(proj.spec).get("mode", "off")
@@ -1250,6 +1221,8 @@ def _execute_operation(
                     # Earlier queues did not persist unchanged copy sources.
                     paths, added_pre = candidate_delivery_path_changes(Path(verify_repo_path), pinned_base, head)
                 app.tasks.validate_delivery_paths(op.project_id, live_task.task_id, paths, added_paths=added_pre)
+            if stop := merge_preview.preview(app, proj.spec, op, is_github_pr_merge, observations):
+                return stop
         if (review_mode in ("gated", "shadow") and payload.get("task_id")
                 and op.authority.get("mode") == "declarative_land"):
             if gated and (not pinned_base or "pre_land_claim_generation" not in payload):
@@ -1396,7 +1369,12 @@ def _execute_operation(
             finally:
                 fence_token = None
 
-        with _branch_merge_lock(proj.spec.project_id, merge_target_branch, verify_repo_path or None):
+        with merge_preview.checked_window(app, proj.spec, plugin, op, cancel_event, observations,
+                                          _branch_merge_lock, merge_target_branch, verify_repo_path,
+                                          decision.merge["strategy"], ci) as stop:
+            if stop:
+                return stop
+            proof = observations.get("merge_preview")
             # Mechanical TOCTOU re-check for protected catalog governance lands before mutating target branch.
             # Always recompute authoritative changed files from Git when a protected catalog is configured (fail-closed!).
             gov_att = payload.get("catalog_governance") if isinstance(payload.get("catalog_governance"), dict) else None
@@ -1483,6 +1461,8 @@ def _execute_operation(
                             raise ConflictError("cannot inspect live trees for PR merge: verify.repo_path required")
                         repo = Path(verify_repo_path)
                         tree = projected_pr_tree(repo, pr.base_sha, head, decision.merge["strategy"])
+                        if proof and (proof["base_sha"], proof["tree_oid"]) != (pr.base_sha, tree):
+                            raise ConflictError("PR merge projection changed after verification")
                         projected_paths, projected_added = task_delivery_path_changes(repo, pr.base_sha, tree)
                     if validate_candidate:
                         validate_pr_candidate(plugin.merge, proj.spec, repo, pr.base_sha, head, tree,
@@ -1529,13 +1509,20 @@ def _execute_operation(
                 try:
                     if not merged_sha or not app.github.verify_commit_on_ref(proj.spec, merge_target_branch, merged_sha):
                         raise ConflictError(f"merge commit {merged_sha!r} unconfirmed on refs/heads/{merge_target_branch}")
-                    if validate_candidate and _resolve_git_ref(verify_repo_path, f"{merged_sha}^{{tree}}") != tree:
-                        confirm_pr_candidate(app.github, proj.spec, merged_sha, tree)
+                    if validate_candidate or proof:
+                        actual_tree = _resolve_git_ref(verify_repo_path, f"{merged_sha}^{{tree}}")
+                        if actual_tree is None:
+                            confirm_pr_candidate(app.github, proj.spec, merged_sha, tree)
+                        elif actual_tree != tree:
+                            raise ConflictError("merged PR tree differs from the validated candidate")
                 except Exception as exc:
                     return "uncertain", {
                         "delivered": False, "task_id": task_id, "target_branch": merge_target_branch, "merge": mres,
                     }, f"PR merge confirmation failed: {exc}"
                 merge_info = mres
+                if proof:
+                    merge_info = {**mres, "old_base_sha": proof["base_sha"]}
+                    landed_paths = projected_paths
                 exempt_routes = review_cfg.get("exempt_labels") or any(
                     rule["profile"] == "exempt" for rule in review_cfg.get("profile_routing_rules", ())
                 )
@@ -1543,7 +1530,7 @@ def _execute_operation(
                     actual_base = _resolve_git_ref(verify_repo_path, f"{merged_sha}^1")
                     actual_tree = _resolve_git_ref(verify_repo_path, f"{merged_sha}^{{tree}}")
                     pre_ref_match = actual_base == pinned_base and actual_tree == payload.get("candidate_tree_oid")
-                    merge_info = {**mres, "old_base_sha": actual_base}
+                    merge_info = {**merge_info, "old_base_sha": actual_base or proof["base_sha"]}
                     if actual_base == pr.base_sha and actual_tree == tree:
                         landed_paths = projected_paths
                     elif exempt_routes:
@@ -1569,6 +1556,7 @@ def _execute_operation(
                 def validate_before_update(merged_sha: str, paths: tuple[str, ...]) -> dict[str, Any] | None:
                     nonlocal pre_ref_match, landed_paths
                     landed_paths = paths
+                    merge_preview.assert_verified_tree(repo_path, merged_sha, proof)
                     validate_post_merge(
                         plugin.merge,
                         proj.spec,
@@ -1590,6 +1578,7 @@ def _execute_operation(
                             "commit_sha": head, "merged_commit_sha": merged_sha, "target_branch": merge_target_branch,
                             "target_state": "awaiting_acceptance", "sync_github": payload.get("sync_github"),
                             "summary": {**verification_summary, "commit_sha": merged_sha, "pr_number": pr_number,
+                                        "base_sha": proof["base_sha"], "path_operation_id": op.operation_id,
                                         "changed_files": list(paths[:64]), "changed_files_complete": len(paths) <= 64,
                                         "post_land_review_required": True},
                         }
@@ -1607,7 +1596,7 @@ def _execute_operation(
                         Path(str(repo_path)),
                         source_commit=head,
                         target_branch=merge_target_branch,
-                        expected_base_sha=pinned_base if "pre_land_degraded_reason" in observations else expected_base_sha,
+                        expected_base_sha=merge_preview.expected_base(payload, observations),
                         strategy=decision.merge["strategy"],
                         commit_message=payload.get("commit_message"),
                         task_id=task_id,
@@ -1701,7 +1690,7 @@ def _execute_operation(
         if task_id:
             summary_paths = changed if landed_paths is None else landed_paths
             summary_payload = {
-                "commit_sha": merged_sha,
+                "commit_sha": merged_sha, "base_sha": merge_info.get("old_base_sha"), "path_operation_id": op.operation_id,
                 "changed_files": list(summary_paths[:64]),
                 "changed_files_complete": bool(summary_paths) and len(summary_paths) <= 64 and (
                     landed_paths is not None or payload.get("changed_files_verified") is True
@@ -1770,7 +1759,8 @@ def _execute_operation(
                         conn, app.tasks, op.project_id, task_id, source="gated_land" if reviewed_land else "task",
                         candidate_pass=direct_done,
                         resolve=partial(completion_requirements, plugins=app.plugins, gated_land=reviewed_land,
-                                        catalog_loader=lambda spec: catalog, rule_evaluator=evaluate_task_acceptance_rule),
+                                        catalog_loader=lambda spec: catalog, rule_evaluator=partial(merge_preview.settlement_rule,
+                                            evaluate_task_acceptance_rule, summary_paths, landed_paths is not None)),
                     )
                     if (split_plan and split_plan["source"] == "auto_split_on_non_blocking_max_rejects"
                             and {"requires_human_signoff", "manual_acceptance"}.intersection(completion.blockers)):

@@ -582,12 +582,15 @@ def test_pr_merge_requires_proof_on_exact_target_ref(github_pr, monkeypatch, con
     from dcp.core import UnavailableError
 
     app, _, pr = github_pr
+    candidate_repo = app.projects.get("demo").spec.config["verify"]["repo_path"]
     merged, tip = "c" * 40, "d" * 40
     checked = []
 
     def gh(args):
         endpoint = args[-1]
         checked.append(endpoint)
+        if endpoint == f"repos/org/demo/git/commits/{merged}":
+            return {"sha": merged, "tree": {"sha": _git(candidate_repo, "rev-parse", pr.head_sha + "^{tree}")}}
         if endpoint == "repos/org/demo/git/ref/heads/main":
             if confirmation == "lookup_failed":
                 raise UnavailableError("cannot read target ref")
@@ -641,6 +644,9 @@ def test_ambiguous_put_reconciles_only_from_merged_pr_and_target_ref(github_pr, 
 
     monkeypatch.setattr(app.github, "merge_pr_exact_sha", merge)
     monkeypatch.setattr(app.github, "verify_commit_on_ref", check_ref)
+    candidate_repo = app.projects.get("demo").spec.config["verify"]["repo_path"]
+    monkeypatch.setattr(app.github, "gh_exec", lambda args: {
+        "sha": merged, "tree": {"sha": _git(candidate_repo, "rev-parse", pr.head_sha + "^{tree}")}})
     queued = submit(app, pr.head_sha, task_id="T", pr_number=7, expected_base_sha=pr.base_sha, sync_github=False)
     op = run(app, queued)
     assert calls == [7]

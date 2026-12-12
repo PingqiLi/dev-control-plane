@@ -1190,6 +1190,11 @@ def test_disjoint_base_proof_falls_back_to_review(remote, monkeypatch, change):
         base = _push_branch_commit(work, base, "main", {"dir/tracked": "original"}, "original directory")
         head = _push_branch_commit(work, base, "candidate", {"dir/new": "addition"}, "candidate addition")
     configure_gate(remote)
+    if change == "empty_paths":
+        empty = run(app, submit(app, head, task_id="T"))
+        assert empty.state == "failed" and "no tree changes" in empty.error
+        assert "pre_land_review" not in empty.result
+        return
     prior = late_pass_after_timeout(app, head, monkeypatch)
     if change == "directory_rename_conflict":
         _git(work, "checkout", "-B", "main", base)
@@ -1239,5 +1244,9 @@ def test_disjoint_base_proof_falls_back_to_review(remote, monkeypatch, change):
 
     monkeypatch.setattr(worker, "_wait_remote_review", fresh_review)
     second = run(app, submit(app, head, task_id="T"))
+    if change == "directory_rename_conflict":
+        assert second.state == "failed" and second.result["error_code"] == "merge_conflict"
+        assert "pre_land_review" not in second.result
+        return
     assert second.result["pre_land_review"]["verdict"] == "error"
     assert not second.result["pre_land_review"]["cached"]
