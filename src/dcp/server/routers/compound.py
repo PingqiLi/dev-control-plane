@@ -24,7 +24,8 @@ from ...pipeline.compound import (
     create_compound_curate_task,
     dismiss_compound_proposal,
     load_compound_cards,
-    match_compound_cards_for_task,
+    preview_compound_match,
+    scan_compound_card_drift,
     project_task_compound_context,
     record_compound_distill_run,
     record_compound_injection_receipt,
@@ -160,12 +161,15 @@ class CompoundRouterMixin:
                 for card in loaded["cards"]
             ],
         }
+        if query.get("paths") or strict:
+            drift = scan_compound_card_drift(proj.spec, loaded["cards"])
+            result["card_drift"] = drift
         if query.get("paths"):
             paths = [path.strip() for path in query["paths"].split(",") if path.strip()]
             result["query_paths"] = paths
             if mapping := loaded.get("domain_map"):
                 result["path_domains"] = mapping.explain(paths)
-            result["match"] = match_compound_cards_for_task(loaded["cards"], paths, config=config)
+            result["match"] = preview_compound_match(loaded, paths, config, drift)
         return HttpResponse(200, result)
 
     def _handle_compound_collect(self, params, raw_body, headers, query) -> HttpResponse:

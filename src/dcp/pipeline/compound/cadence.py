@@ -489,8 +489,6 @@ def evaluate_compound_triggers(
         "broken_anchors": health.get("broken_anchor_count", 0) >= 1,
         "expired_cards": health.get("expired", 0) >= cfg["slow_expired_cards_threshold"],
         "invalid_cards": health.get("invalid", 0) >= 1,
-        "active_card_cap": health.get("active", 0) >= cfg["slow_max_active_cards"],
-        "crowded_directory": (state.get("card_drift") or {}).get("max_cards_per_dir", 0) >= cfg["slow_max_cards_per_dir"],
         "pending_proposals_backlog": (not pause_on_backlog) and pending >= cfg["slow_pending_proposals_threshold"],
     }
     hygiene_reasons = [reason for reason, due in hygiene_checks.items() if due]
@@ -731,6 +729,7 @@ def build_compound_distill_dossier(
     if mode == "auto":
         mode = triggers["recommended_mode"] or "fast"
     cards = [{"id": c.card_id, "path": c.rel_path, "verified_at": c.verified_at,
+              "check": c.check, "domain": c.domain, "guard_test": c.guard_test,
               "mechanism": c.mechanism, "applies_to_paths": list(c.applies_to_paths[:4]),
               "hit_tasks_30d": metrics.get(c.card_id, {}).get("hit_tasks_30d", 0),
               "rework_after_inject_30d": metrics.get(c.card_id, {}).get("rework_after_inject_30d", 0),

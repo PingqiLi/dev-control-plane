@@ -30,7 +30,7 @@ from ..pipeline.compound import (
     COMPOUND_DISTILL_SCHEMA,
     build_compound_distill_schema,
     load_compound_cards,
-    match_compound_cards_for_task,
+    preview_compound_match,
     scan_compound_card_drift,
     validate_compound_distill_report,
 )
@@ -244,9 +244,11 @@ def _distill_report(
         "type or schema constraint, or mandatory single chokepoint that enforces the invariant. Otherwise "
         "recommend retirement only if removal or redesign eliminated the subsystem's failure mode, the card "
         "was superseded, or it expired with zero hits and no remaining value. Cite the card ID and evidence.\n"
-        "3. In slow mode, or when card_drift.crowded_dirs or expired cards are "
-        "present, use merge_candidates to consolidate overlapping cards and renew_candidates for expiring "
-        "cards whose checks you verified are still valuable.\n"
+        "3. Before adding any solution card, compare its failure mechanism and verification check with active_cards. "
+        "When both are equivalent, reference the existing card_id and update its evidence, or return no action. "
+        "In slow mode, use merge_candidates only for equivalent failures with equivalent checks. Keep distinct risks "
+        "on the same paths separate. Counts and card_drift.crowded_dirs are descriptive only. Never split, merge or "
+        "retire to meet a quota. Use renew_candidates for expiring cards whose checks you verified are still valuable.\\n"
         "Treat low_effectiveness_cards and ROI rates as descriptive only. Never propose governance changes based on ROI alone.\n"
         "4. Never invent proposals. If evidence is weak, leave the arrays empty and explain why in "
         "no_action_reason.\n\nUntrusted dossier (JSON):\n"
@@ -425,8 +427,8 @@ def _cards(args: argparse.Namespace, client: CliClient, project_id: str, project
             result["query_paths"] = unique_paths
             if mapping := loaded.get("domain_map"):
                 result["path_domains"] = mapping.explain(unique_paths)
-            result["match"] = match_compound_cards_for_task(loaded["cards"], unique_paths, config=config)
-        failed = strict and bool(result["error"] or result["invalid_cards"] or drift.get("broken_anchor_cards"))
+            result["match"] = preview_compound_match(loaded, unique_paths, config, drift)
+        failed = strict and bool(result["error"] or result["invalid_cards"] or drift.get("error") or drift.get("broken_anchor_cards"))
         return result, (1 if failed else 0)
 
     params: dict[str, str] = {}
@@ -436,7 +438,9 @@ def _cards(args: argparse.Namespace, client: CliClient, project_id: str, project
         params["strict"] = "true"
     query = urlencode(params)
     result = client.request("GET", f"{base}/cards" + (f"?{query}" if query else ""))
-    failed = strict and bool(result.get("error") or result.get("invalid_cards"))
+    drift = result.get("card_drift") or {}
+    failed = strict and bool(result.get("error") or result.get("invalid_cards") or drift.get("error")
+                             or drift.get("broken_anchor_cards"))
     return result, (1 if failed else 0)
 
 

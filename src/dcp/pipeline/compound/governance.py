@@ -133,6 +133,17 @@ _LOAD_AC = (
 )
 
 
+def _existing_solution(cards, proposal):
+    """Reuse only unambiguous, equivalent checks. A generated ID cannot choose a write path."""
+    def normalized(value):
+        return " ".join(value.casefold().split())
+
+    matches = [card for card in cards if card.status == "active"
+               and normalized(card.mechanism) == normalized(proposal["mechanism"])
+               and normalized(card.check) == normalized(proposal["check"])]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _proposal_description(p: dict) -> str:
     plain = (p.get("plain_summary") or "").strip()
     plain_line = f"Plain summary: {plain}\n" if plain else ""
@@ -191,7 +202,10 @@ def _adopt_proposals(
     receipt = dict(context)
     if docs:
         directory = cfg["solutions_dir"]
-        paths = [f"{directory}/{proposal_id}.md"]
+        existing = _existing_solution(load_compound_cards(spec)["cards"], proposal)
+        paths = [existing.rel_path if existing else f"{directory}/{proposal_id}.md"]
+        if existing:
+            description += f"\nUpdate evidence on {existing.card_id} at {existing.rel_path}. Keep the existing ID."
         lang = resolve_compound_summary_language(spec.config)
         description += (
             f"\n\nHuman-readable frontmatter language (BCP-47): `{lang}`. "
@@ -327,7 +341,10 @@ def _curation_items(state: dict, spec: ProjectSpec, repo_dir: str | Path | None,
     if preferred_ids:
         cards.sort(key=lambda p: p["proposal_id"] not in preferred_ids)
     return {
-        "solution_cards": cards[:4],
+        "solution_cards": [
+            {**p, "update_path": match.rel_path} if (match := _existing_solution(loaded["cards"], p)) else p
+            for p in cards[:4]
+        ],
         "merge_candidates": latest.get("merge_candidates", []),
         "retire_candidates": latest.get("retire_candidates", []),
         "renew_candidates": latest.get("renew_candidates", []),
@@ -339,7 +356,9 @@ def _curation_items(state: dict, spec: ProjectSpec, repo_dir: str | Path | None,
 
 def _curation_description(items: dict) -> str:
     sections = {
-        "Add": [_proposal_description(p) for p in items["solution_cards"]],
+        "Add": [_proposal_description(p) for p in items["solution_cards"] if not p.get("update_path")],
+        "Update evidence": [f"Keep the existing ID at {p['update_path']}. " + _proposal_description(p)
+                            for p in items["solution_cards"] if p.get("update_path")],
         "Merge": [f"{', '.join(m['source_card_ids'])} into {m['target_card_id']} at {m['target_path']}. "
                   f"{m['reason']} Mechanism: {m['mechanism']}. Check: {m['check']}" for m in items["merge_candidates"]],
         "Retire": [f"{r['card_id']} → {r['recommended_status']}. {r['reason']}"
@@ -357,7 +376,9 @@ def _curation_description(items: dict) -> str:
             for b in items["broken_anchor_cards"]],
         "Repair Invalid Cards": [f"{item['path']}: {', '.join(item['errors'])}" for item in items["invalid_cards"]],
     }
-    lines = ["Update the solution cards listed below and verify each change against repository evidence."]
+    lines = ["Update the solution cards listed below and verify each change against repository evidence.",
+             "Before adding, compare the failure mechanism and check to existing cards. "
+             "Update equivalent evidence in place. Keep unrelated checks separate even on the same path."]
     for title, checks in sections.items():
         lines.append(f"\n## {title}")
         lines.extend(f"- [ ] {check}" for check in checks)
@@ -388,7 +409,9 @@ def _submit_curation(db, spec, version, state, items, *, enforce_budget, actor, 
                         description=desc, paths=[f"{directory}/"],
                         acceptance=[card_acceptance_criteria(spec.config), _LOAD_AC,
                                     "Verify repaired anchors and guard tests exist."],
-                        context={"kind": "curate"}, proposals=items["solution_cards"], is_docs_only=True,
+                        context={"kind": "curate"},
+                        proposals=[_pending_proposal(state, p["proposal_id"]) for p in items["solution_cards"]],
+                        is_docs_only=True,
                         enforce_budget=enforce_budget, actor=actor, ts=ts,
                         receipt={"bundled_counts": {k: len(v) for k, v in items.items()}})
 

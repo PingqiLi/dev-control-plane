@@ -4,7 +4,7 @@ from __future__ import annotations
 from .cards import (
     COMPOUND_CARD_STATUSES, CompoundCard, clear_compound_card_cache, is_narrow_compound_path,
     load_compound_cards, match_compound_cards_for_task, parse_compound_card_markdown,
-    project_task_compound_context, project_task_compound_lessons, scan_compound_card_drift,
+    preview_compound_match, project_task_compound_context, project_task_compound_lessons, scan_compound_card_drift,
 )
 from .state import (
     COMPOUND_KV_KEY, COMPOUND_KV_NAMESPACE, COMPOUND_SCHEMA_VERSION, COMPOUND_TELEMETRY_KV_KEY,

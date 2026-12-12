@@ -284,7 +284,7 @@ def test_balanced_selection_and_compact_utf8_overflow():
     assert len(tight["lessons"]) < 2 and tight["more_cards"]
 
 
-def test_repository_solution_cards_have_live_anchors_and_uncrowded_directories():
+def test_repository_solution_cards_have_live_anchors_and_directory_stats():
     spec = project(Path(__file__).resolve().parents[1])
     loaded = c.load_compound_cards(spec)
     assert loaded["error"] is None and loaded["invalid_cards"] == []
@@ -292,7 +292,7 @@ def test_repository_solution_cards_have_live_anchors_and_uncrowded_directories()
     assert len(active) >= 6 and sum(len(card.code_anchors) for card in active) >= 17
     drift = c.scan_compound_card_drift(spec, loaded["cards"])
     assert drift["error"] is None and drift["broken_anchor_count"] == 0 and drift["broken_anchor_cards"] == []
-    assert drift["crowded_dirs"] == [] and 0 < drift["max_cards_per_dir"] < 3
+    assert drift["max_cards_per_dir"] == max(drift["cards_per_dir"].values()) > 0
 
 
 @pytest.mark.parametrize("enabled,inject", [(True, True), (True, False), (False, True)])
@@ -435,7 +435,7 @@ def test_hygiene_thresholds_cooldown_and_independent_volume():
     sample = {"card_health": {"broken_anchor_count": 1, "expired": 2, "invalid": 1, "active": 20},
               "card_drift": {"max_cards_per_dir": 3}, "pending_proposals": [{"status": "pending"}] * 6,
               "roi_summary": {"low_effectiveness_cards": ["a"]}}
-    reasons = ["broken_anchors", "expired_cards", "invalid_cards", "active_card_cap", "crowded_directory",
+    reasons = ["broken_anchors", "expired_cards", "invalid_cards",
                "pending_proposals_backlog"]
     triggers = c.evaluate_compound_triggers(sample, {}, now=NOW)
     assert triggers["slow"]["hygiene_due"] and triggers["reasons"] == reasons

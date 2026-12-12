@@ -17,13 +17,14 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from dcp.core.domain_map import domain_id
+from dcp.core.domain_map import DomainMap, domain_id
 from dcp.core.errors import ValidationError
 from dcp.core.projects import ProjectSpec, is_compound_subfeature_enabled, resolve_compound_config
 from dcp.core.schema import require, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, TaskRecord
 
 from ..domain_map import attribute_card, read_domain_map
+from .relevance import MATCH_KINDS, relevance
 from .checks import author_check, check_ref, safe_guard_path
 
 COMPOUND_CARD_STATUSES: tuple[str, ...] = ("active", "mechanized", "superseded", "draft")
@@ -507,6 +508,7 @@ def match_compound_cards_for_task(
     cards: Sequence[CompoundCard], owned_paths: Sequence[str], *, config: dict[str, Any] | None = None,
     task_id: str = "", root_task_id: str | None = None, task_state: str = "claimed",
     matched_rubrics: Sequence[Any] = (), open_findings: Sequence[Any] = (), now: float | None = None,
+    domain_map: DomainMap | None = None,
     excluded_card_ids: Collection[str] = (), guards_verified: bool = False,
 ) -> dict[str, Any]:
     cfg = resolve_compound_config(config)
@@ -525,6 +527,7 @@ def match_compound_cards_for_task(
     known = "\n".join(str(item) for seq in (matched_rubrics, open_findings) for item in seq).casefold()
     owned = {_normalized_scope(p) for p in owned_paths if p}
     ranked = []
+    hints = []
     excluded = set(excluded_card_ids)
     for card in cards:
         if card.status != "active" or card.is_expired(ts, default_review_days=cfg["card_review_days"]):
@@ -534,17 +537,25 @@ def match_compound_cards_for_task(
         if known and (re.search(reference, known) or card.mechanism.casefold() in known):
             continue
         paths = [_normalized_scope(p) for p in card.applies_to_paths if is_narrow_compound_path(p)]
-        matches = [p for p in paths if any(_overlaps_scope(p, o) for o in owned)]
-        if matches:
-            if card.card_id in excluded:
-                reason = "broken_anchor"
+        if domain_map:
+            evidence = relevance(card, owned, paths, domain_map)
+            if evidence is None:
                 continue
-            rank = (not any(p in owned for p in matches), -max(map(len, matches)),
-                    -_iso_timestamp(card.verified_at), card.card_id)
+            strength, length, matched_owned_paths = evidence
+        else:
+            matches = [p for p in paths if any(_overlaps_scope(p, o) for o in owned)]
+            if not matches:
+                continue
+            strength = 1 if any(p in owned for p in matches) else 2
+            length = -max(map(len, matches))
             matched_owned_paths = frozenset(o for o in owned if any(_overlaps_scope(p, o) for p in matches))
-            ranked.append((rank, card, matched_owned_paths))
+        if card.card_id in excluded:
+            reason = "broken_anchor"
+            continue
+        rank = (strength, length, -_iso_timestamp(card.verified_at), card.card_id)
+        (hints if strength == 3 else ranked).append((rank, card, matched_owned_paths))
 
-    if ranked and cfg["holdout_pct"]:
+    if (ranked or hints) and cfg["holdout_pct"]:
         digest = hashlib.sha256((root_task_id or task_id).encode("utf-8")).digest()
         if int.from_bytes(digest[:4], "big") % 100 < cfg["holdout_pct"]:
             return _empty_match("holdout")
@@ -562,7 +573,7 @@ def match_compound_cards_for_task(
         index = min(range(len(remaining)), key=lambda i: (
             not (remaining[i][2] - covered), check_ref(remaining[i][1]) in emitted_checks,
         ))
-        _, card, paths = remaining.pop(index)
+        rank, card, paths = remaining.pop(index)
         ref = check_ref(card)
         if card.card_id in selected or (ref in emitted_checks and card.trigger and card.expected):
             continue
@@ -597,6 +608,8 @@ def match_compound_cards_for_task(
                  "path": card.rel_path, "check": lesson["check"]}
         if "check_ref" in lesson and (card.trigger or "card_version" not in lesson):
             mount.update(check_ref=ref, card_version=version, verification=lesson["verification"])
+        if domain_map:
+            mount.update(match_basis=MATCH_KINDS[rank[0]], domain=card.domain)
         mounts.append(mount)
         versions[card.card_id] = version
         lessons.append(lesson)
@@ -604,7 +617,7 @@ def match_compound_cards_for_task(
         covered.update(paths)
         reason = None
     pointers = []
-    for _, card, _ in ranked:
+    for rank, card, _ in [*ranked, *sorted(hints, key=lambda row: row[0])]:
         if len(pointers) >= cfg["max_overflow_pointers"]:
             break
         if card.card_id in selected or (card.trigger and card.expected and check_ref(card) in emitted_checks):
@@ -612,6 +625,8 @@ def match_compound_cards_for_task(
         mechanism = card.mechanism
         pointer = {"id": card.card_id, "path": card.rel_path,
                    "mechanism": mechanism[:77] + "..." if len(mechanism) > 80 else mechanism}
+        if domain_map:
+            pointer["match_basis"] = MATCH_KINDS[rank[0]]
         if _json_size([*pointers, pointer]) <= cfg["max_overflow_bytes"]:
             pointers.append(pointer)
             selected.add(card.card_id)
@@ -633,6 +648,14 @@ def _empty_match(reason: str) -> dict[str, Any]:
             "total_bytes": 2, "more_cards": [], "more_cards_bytes": 2}
 
 
+def preview_compound_match(loaded: dict, paths: Sequence[str], config: dict, drift: dict) -> dict:
+    broken = {item["card_id"] for item in drift["broken_anchor_cards"]}
+    return match_compound_cards_for_task(
+        loaded["cards"], paths, config=config, domain_map=loaded.get("domain_map"),
+        excluded_card_ids=broken, guards_verified=not drift["error"],
+    )
+
+
 def project_task_compound_context(
     spec: ProjectSpec, task: TaskRecord, *, matched_rubrics: Sequence[Any] = (),
     open_findings: Sequence[Any] = (), repo_dir: str | Path | None = None, now: float | None = None,
@@ -649,7 +672,7 @@ def project_task_compound_context(
     result = match_compound_cards_for_task(
         cards, task.owned_paths, config=spec.config, task_id=task.task_id, root_task_id=_parent_id(task),
         task_state=task.state, matched_rubrics=matched_rubrics, open_findings=open_findings, now=now,
-        excluded_card_ids=broken_ids, guards_verified=not drift["error"],
+        excluded_card_ids=broken_ids, guards_verified=not drift["error"], domain_map=loaded.get("domain_map"),
     )
 
     if mapping := loaded.get("domain_map"):
