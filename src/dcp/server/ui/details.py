@@ -40,6 +40,7 @@ from .common import (
 )
 from .md_frontmatter import render_markdown_frontmatter_html, split_markdown_frontmatter
 from .scorecard import _format_completion_summary_for_display
+from .path_progress import progress_files, progress_text
 from .task_tree import GoalNavigation, task_link
 
 
@@ -211,7 +212,11 @@ def _render_issue_snapshot_block(
     )
 
 
-def _compound_mount_block(cards: list[dict]) -> str:
+def _compound_mount_block(cards: list[dict], task: dict | None = None) -> str:
+    task = task or {}
+    sources = {"opening": "开工提示", "plan": "开工提示", "candidate": "候选提交补充",
+               "observation": "工作树补充"}
+    stage = sources.get(task.get("compound_source"), "阶段未知")
     items = []
     for card in cards:
         paths = "、".join(_esc(path) for path in card["matched_paths"])
@@ -222,10 +227,16 @@ def _compound_mount_block(cards: list[dict]) -> str:
             f'<li><strong>{_esc(card["title"])}</strong>{label} · 命中 <code>{paths}</code>'
             f'<p>{_esc(card["check"])}</p>来源 <code>{_esc(card["path"])}</code></li>'
         )
+    history = [
+        f'<li><code>{_esc(item["id"])}</code> · {sources.get(item.get("source"), "阶段未知")}</li>'
+        for item in task.get("compound_history") or ()
+    ]
+    prior = (f'<p class="muted">首次展示记录 · 仅统计实际展示，回放结果另计</p>'
+             f'<ul class="ac-list">{"".join(history)}</ul>') if history else ""
     return _render_accordion(
         f"本次已自动挂载 {len(cards)} 条避坑经验卡",
-        f'<ul class="ac-list">{"".join(items)}</ul>',
-        meta="供执行 Agent 参考",
+        f'<ul class="ac-list">{"".join(items)}</ul>{prior}',
+        meta=f"最近展示 · {stage}" if cards else "最近未展示新卡片",
     )
 
 
@@ -266,15 +277,46 @@ def _render_props_card(
             f'<dd>{_render_chip_overflow(dep_chips, limit=6, more_label="项依赖")}</dd></div>'
         )
 
-    for path_key, label in (("owned_paths", "允许修改路径"), ("reserved_paths", "当前路径锁")):
-        raw_paths = [str(p) for p in (t.get(path_key) or ()) if str(p)]
-        if raw_paths:
-            path_chips = [f'<code class="path-chip">{_esc(path)}</code>' for path in raw_paths]
-            rows.append(
-                f'<div class="detail-prop-row"><dt><span class="row-label">{label}</span>'
-                f'<span class="detail-prop-cnt">{len(path_chips)}</span></dt>'
-                f'<dd>{_render_chip_overflow(path_chips, limit=3, more_label="条路径")}</dd></div>'
-            )
+    info = t.get("path_info") or {}
+
+    def path_row(label, paths, *, note="", added=()):
+        chips = [f'<code class="path-chip">{"＋ " if path in added else ""}{_esc(path)}</code>' for path in paths]
+        count = f'<span class="detail-prop-cnt">{len(chips)}</span>' if chips else ""
+        caption = f'<small class="muted">{_esc(note)}</small>' if note else ""
+        values = _render_chip_overflow(chips, limit=3, more_label="条路径") if chips else ""
+        rows.append(f'<div class="detail-prop-row detail-path"><dt><span class="row-label">{label}</span>'
+                    f'{count}</dt><dd>{values}{caption}</dd></div>')
+
+    plan = t.get("owned_paths") or ()
+    path_row("预计修改", plan, note="" if plan else "未填写")
+    if "exclusive" in info and not det_lease_expired:
+        exclusive = info["exclusive"]
+        path_row("排他占用", exclusive, note="" if exclusive else "暂无排他占用")
+        shared = info.get("shared")
+        if shared:
+            path_row("共享预留", shared)
+    elif "path_info" not in t and t.get("reserved_paths") and not det_lease_expired:
+        path_row("当前预留", t["reserved_paths"])
+    if info.get("observed"):
+        path_row("自动发现", info["observed"], added=set(info.get("added") or ()), note="来自工作树，尚未核验")
+    for field, label in (("candidate", "候选改动"), ("landed", "实际合入")):
+        fact = info.get(field)
+        if fact and fact.get("paths"):
+            path_row(label, fact["paths"], note=f'Git 核验 · {str(fact.get("commit") or "")[:10]}')
+    if info.get("partial"):
+        path_row("合入摘要", info["partial"], note="清单不完整，完整差异未知")
+    elif not info.get("landed") and st in ("done", "awaiting_acceptance"):
+        path_row("实际合入", (), note="未知，缺少可核验的交付记录")
+    elif not info.get("candidate") and st in ("claimed", "verifying"):
+        path_row("候选改动", (), note="未知，尚无已核验的候选差异")
+    progress = info.get("delivery") or {}
+    status, action = progress_text(progress)
+    if status:
+        def jump(tid):
+            return f'<button type="button" data-jump-task-id="{_esc(tid)}" class="js-jump-task chip">{_esc(tid)}</button>'
+        affected = progress_files(progress, link=jump)
+        rows.append(f'<div class="detail-prop-row detail-path"><dt>合入进度</dt>'
+                    f'<dd><strong>{status}</strong><span>{affected}</span><span>{action}</span></dd></div>')
 
     if raw_labels:
         lbl_chips = [f'<span class="chip">{_esc(lbl)}</span>' for lbl in raw_labels]
@@ -866,7 +908,7 @@ def render_task_details_html(
     # Tier 4: Review, Collaboration & Folded Historical Records
     detail_blocks.extend(_render_review_blocks(ctx, st=st, ts_now=ts_now))
     if "compound_mounts" in t:
-        detail_blocks.append(_compound_mount_block(t["compound_mounts"]))
+        detail_blocks.append(_compound_mount_block(t["compound_mounts"], t))
     if a2a_messages is not None:
         detail_blocks.append(render_timeline(a2a_messages, active_pid, tid, ts_now))
     detail_blocks.extend(_render_history_accordions(ctx, task_notifications=task_notifications, technical=technical, ts_now=ts_now))
@@ -943,7 +985,10 @@ def _task_actions(t, ctx, st, active_pid, tid, pre_land_review_enabled, last_acc
     if has_signoff and st == "escalated":
         action_btns.append(f'<a class="btn btn-sm btn-primary" href="?view=inbox&amp;task={quote(tid, safe="")}">批准签收</a>')
         action_notes.append('<p class="task-action-note">核对验收证据后，可在待办中批准签收。</p>')
-    if "complete" in allowed_actions:
+    pending_delivery = (t.get("path_info") or {}).get("delivery") or {}
+    if pending_delivery.get("status") in ("waiting", "ready", "retrying"):
+        action_notes.append('<p class="task-action-note">合入请求已在队列中，无需再次提交。</p>')
+    elif "complete" in allowed_actions:
         label = {"awaiting_acceptance": "批准签收", "claimed": "提交验收", "verifying": "提交验收"}.get(st, "完成任务")
         consequence = (
             "确认后按验收策略结算，通过后解锁下游任务。"

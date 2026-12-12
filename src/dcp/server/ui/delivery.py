@@ -7,6 +7,7 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+from .path_progress import progress_files, progress_text
 from .common import (
     _clean_display_title,
     _esc,
@@ -608,6 +609,13 @@ def render_delivery_panel(
         if waiting_on_lock:
             other = holders[lock]
             meta_parts.append(f'同一资源由 {task_heading(op_task(other), other["operation_id"])} 占用')
+        progress = op.get("path_progress") or {}
+        label, action = progress_text(progress, ts_now)
+        if label:
+            status, stage_note = label, action
+            affected = progress_files(progress, link=lambda holder: task_heading(holder, holder))
+            if affected:
+                meta_parts.append(affected)
         meta = " · ".join(meta_parts)
         raw_files = [str(f) for f in (payload.get("changed_files") or []) if str(f)]
         if all_configured_prefixes:

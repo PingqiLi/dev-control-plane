@@ -915,7 +915,7 @@ def render_board_page(
     )
 
     dmode = delivery_mode_for(spec.get("provider"), active_project.get("effective_policy") or proj_cfg)
-    prompt_kw = dict(default_branch=str(spec.get("default_branch") or "main"), delivery_mode=dmode, has_compound=show_compound, has_goal_catalog=goal_cat is not None, has_pre_land_review=is_pre_land_review_enabled(proj_cfg))
+    prompt_kw = dict(path_capabilities=active_project.get("path_capabilities"), default_branch=str(spec.get("default_branch") or "main"), delivery_mode=dmode, has_compound=show_compound, has_goal_catalog=goal_cat is not None, has_pre_land_review=is_pre_land_review_enabled(proj_cfg))
     goal_prompt_targets = collect_goal_prompt_targets(tasks, milestone_views_data)
 
     overview_cls = "overview-grid has-status" if review_res.status_panel_html else "overview-grid"

@@ -4216,7 +4216,12 @@
       }
     }
 
+    // Operation outcomes and observations can change without changing tasks.updated_at.
     let selectedChanged = false;
+    if (liveData.revision && liveData.revision !== currentBoardRevision && selectedTaskId) {
+      invalidateTaskDetail(cardById.get(selectedTaskId));
+      selectedChanged = true;
+    }
     for (const card of cards) {
       const tid = card.dataset.taskId || "";
       if (!tid) continue;
@@ -4414,6 +4419,12 @@
       if (syncSequence !== liveSyncSequence || liveStateSyncing) return null;
       if (data.revision !== currentBoardRevision) {
         const layoutMode = effectiveLayoutMode();
+        if (!isDesktopShell() && !hasBlockingModalDialogOpen() && data.revision !== latestObservedBoardRevision) {
+          for (const det of document.querySelectorAll("details.task-details[open]")) {
+            const card = det.closest(".task-card");
+            if (card) { invalidateTaskDetail(card); loadTaskDetail(card).catch(() => {}); }
+          }
+        }
         if (
           (isLiveSyncLayout(layoutMode) || selected) &&
           !hasBlockingModalDialogOpen() &&

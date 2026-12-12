@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from ...core import ConflictError, NotFoundError
+from ...core.tasks.path_scope import path_capabilities
 from ...core.schema import check_exact_keys, check_text, require
 from ...core.tasks import OPERATOR_PRIVILEGED_DECISION_ACTIONS
 from ...core.tasks.fsm import compute_goal_blocked_summary
@@ -28,6 +29,7 @@ from ..ui.details import is_pre_land_review_enabled
 from ..ui.scorecard import is_scored_goal_catalog
 from ..ui_client import UIClient
 from .base import HttpResponse
+from .path_display import add_path_details, add_presentation, delivery_rows
 
 
 def _aligned_tasks(records, alignments, receipts=None) -> list[dict[str, Any]]:
@@ -37,8 +39,7 @@ def _aligned_tasks(records, alignments, receipts=None) -> list[dict[str, Any]]:
         if record.task_id in alignments:
             task["context"] = {**(task.get("context") or {}), "goal_alignment": alignments[record.task_id]}
         receipt = (receipts or {}).get(record.task_id, {})
-        if "mounts" in receipt:
-            task["compound_mounts"] = receipt["mounts"]
+        add_presentation(task, receipt)
         tasks.append(task)
     return tasks
 
@@ -349,7 +350,11 @@ class UiRouterMixin:
                 t.task_id
                 for t in self.tasks.next_ready_tasks(pid, limit=20)
             }
-            ops_list = self.ops.delivery_board(pid)
+            ops_list = delivery_rows(self.ops.delivery_board(pid))
+            active_proj["path_capabilities"] = path_capabilities(active_proj.get("config"))
+            if len(task_records) <= 12:
+                for record, row in zip(task_records, tasks_list):
+                    add_path_details(self, record, row, ops_list, active_proj["config"], progress_data.get("active_leases") or ())
             sync_status = self.get_github_sync_status(pid)  # type: ignore[attr-defined]
             acceptance_status = self._acceptance_status_dict(pid, task_records)  # type: ignore[attr-defined]
             summary = next((p["ui_summary"] for p in all_projects if p["project_id"] == pid), {})
@@ -544,8 +549,7 @@ class UiRouterMixin:
         tasks_by_id = {t["task_id"]: t for t in _aligned_tasks(task_records, live_al_map)}
         td = tasks_by_id[tid]
         receipt = load_task_receipts(self.db, pid, [tid]).get(tid, {})
-        if "mounts" in receipt:
-            td["compound_mounts"] = receipt["mounts"]
+        add_presentation(td, receipt)
         node_code_by_id: dict[str, str] = {}
         goal_cat = progress_data.get("goal_catalog")
         if isinstance(goal_cat, dict):
@@ -559,6 +563,8 @@ class UiRouterMixin:
                     gid = str(gap["id"])
                     node_code_by_id.setdefault(gid, str(gap.get("code") or gid))
         proj = self.projects.get(pid)
+        add_path_details(self, target, td, delivery_rows(self.ops.delivery_board(pid)), proj.spec.config,
+                         progress_data.get("active_leases") or ())
         acc_pol = acceptance_batch_policy(proj.spec.config)
         signoff_ids = {str(x).strip() for x in (acc_pol.get("human_signoff_items") or []) if str(x).strip()}
         acc_st = self._acceptance_status_dict(pid, task_records)  # type: ignore[attr-defined]

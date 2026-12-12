@@ -61,7 +61,7 @@ def test_claimed_task_detail_is_display_only_and_editable(app):
     assert task["labels"] == ["one"] and task["owned_paths"] == ["docs/a,b.md"]
     assert task["updated_at"] == claim.updated_at
     assert task["expected_description_cas_sha256"] == resp.body["description_cas_sha256"]
-    assert "允许修改路径" in resp.body["html"] and "当前路径锁" in resp.body["html"]
+    assert "预计修改" in resp.body["html"] and "排他占用" in resp.body["html"]
 
 
 def test_sections_policy_preview_and_runtime_are_scoped(app):

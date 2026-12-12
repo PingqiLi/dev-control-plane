@@ -102,7 +102,7 @@ Click any category card to open its focused drill-down view (`?view=scorecard&ca
 Clicking any task opens the **4-tier Task Inspector**:
 
 1. **Header & primary action bar** — state/priority badges, state-appropriate primary actions and one-click task prompt copy.
-2. **Properties card** — owner, held path locks, dependencies, labels and collapsible long `owned_paths` lists.
+2. **Properties card** — owner, planned paths, current reservations, observed files, candidate and delivery evidence, dependencies and labels.
 3. **Specification & Acceptance Criteria** — collapsible Markdown spec with one-click copy and numbered acceptance criteria.
 4. **Collaboration, verification & history accordions** — review verdicts, completion receipts, **Agent 协作与唤醒记录** (A2A Wake Timeline), and collapsed advanced actions (such as force-rework with confirmation).
 
@@ -113,3 +113,23 @@ Clicking any task opens the **4-tier Task Inspector**:
 In the Compound card index, select a domain to see cards it owns and cards that refer to it. The selector separates primary and related counts. The global index counts each project and card ID pair once per role. Combine the domain with a project, status or topic search. Clear the filters to see the entire index again.
 
 Open a card to inspect its maintainer, ownership evidence and source path. In a task, the attached checks identify the actual matched files. Older projects without a domain map retain directory badges.
+
+
+### Inspect parallel changes
+
+The edit form changes only the plan (`paths` in the CLI). Open task details to
+compare it with exclusive and shared reservations. A worktree report is advisory.
+A verified candidate is tied to its commit, and a settled change is identified by
+the delivery receipt. An incomplete receipt is labelled as partial. An absent or
+unverified diff remains unknown. Expand a long path list to see the remaining files.
+
+The delivery panel identifies the blocking task or operation while a request is
+waiting for paths. DCP rechecks availability after release. A merge conflict goes
+back to the author to integrate both changes, rerun checks and resubmit. Only a
+decision or uncertain external result requires operator attention.
+
+Card history uses the recorded source of each actual presentation. Opening hints
+and development-time additions are distinguished when provenance is available.
+Replaying a recommendation or opening the board does not record an exposure.
+Copied prompts follow the capabilities advertised by Core. Older versions fall
+back to the project guide.

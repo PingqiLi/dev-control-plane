@@ -73,3 +73,12 @@
 @media (min-width: 960px) {
   .js-ready .group-bar-dag-link { display: none; }
 }
+
+.detail-path :is(.path-chip, code), .delivery-meta code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.detail-path small { font-size: 12px; line-height: 1.5; }
+.detail-path .js-jump-task { max-width: 100%; overflow-wrap: anywhere; }
+.detail-path dd, .delivery-meta { overflow-wrap: anywhere; }

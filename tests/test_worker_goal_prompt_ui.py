@@ -45,7 +45,7 @@ def test_worker_prompt_default_limit_4_and_chrome_reexport() -> None:
     assert "dcp guide --project demo" in auto_prompt
     assert "dcp task next --project demo --limit 4" in auto_prompt
     assert "--limit 1" not in auto_prompt
-    assert "owned_paths" in auto_prompt
+    assert "`paths`" in auto_prompt and "owned_paths" not in auto_prompt
     assert "dcp task claim --project demo --id <TASK_ID> --worktree --harness <HARNESS>" in auto_prompt
     assert "cd <worktree_path>" in auto_prompt
     assert "dcp task context --project demo --id <TASK_ID>" in auto_prompt
@@ -132,7 +132,7 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     # 4. Constraints
     assert "dcp guide --project demo" in prompt
     assert "AGENTS.md" in prompt
-    assert "owned_paths" in prompt
+    assert "`paths`" in prompt and "owned_paths" not in prompt
     assert "严禁直接推送受保护分支 `release`" in prompt
     assert "compound_lessons" in prompt
     assert "--catalog-governance-reason" in prompt

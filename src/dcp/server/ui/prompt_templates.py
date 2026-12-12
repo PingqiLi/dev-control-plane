@@ -43,6 +43,23 @@ def _format_anchor_preview(anchors: Sequence[str], *, limit: int = 3) -> str:
     return f"{', '.join(clean[:limit])} +{len(clean) - limit}"
 
 
+def _path_instruction(capabilities):
+    caps = capabilities or {}
+    if caps.get("mode") == "strict":
+        return "修改和新增文件都要在声明的 `paths` 范围内。"
+    if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True:
+        return ("按任务需要修改相关文件，`paths` 可为空。DCP 在交付时自动检查，受保护路径仍须授权。"
+                "等锁期间无需重复提交。遇到合并冲突，请保留双方改动，复测后重新交付。")
+    return "参考任务的 `paths`，按项目指南核对允许修改与新增文件的范围。"
+
+
+def _read_only_prompt(pid, task_id=""):
+    target = (f"dcp task context --project {pid} --id {task_id}" if task_id
+              else f"dcp task next --project {pid} --limit 4")
+    return (f"当前项目只读。请执行 `dcp guide --project {pid}` 和 `{target}`，"
+            "核查任务目标与验收依据，报告发现和缺失的证据。请勿改动仓库或提交合入。")
+
+
 def build_worker_prompt(
     active_pid: str,
     *,
@@ -51,6 +68,7 @@ def build_worker_prompt(
     has_compound: bool = False,
     has_goal_catalog: bool = False,
     has_pre_land_review: bool = False,
+    path_capabilities: dict | None = None,
     task_id: str | None = None,
 ) -> str:
     """Build a concise, copy-paste-ready DCP execution prompt (default parallel `--limit 4`)."""
@@ -59,6 +77,8 @@ def build_worker_prompt(
     dmode = str(delivery_mode or "local_main").strip().lower()
     tid = str(task_id or "").strip()
     target_id = tid or "<TASK_ID>"
+    if (path_capabilities or {}).get("mode") == "read_only":
+        return _read_only_prompt(pid, tid)
 
     if tid:
         intro = f"你是 `{pid}` 项目的执行 Worker。按契约完成指定任务 `{tid}` 后汇报结果并退出："
@@ -72,7 +92,7 @@ def build_worker_prompt(
         step1_head = "1. 读契约与并行领单"
         queue_lines = (
             f"   - 获取待执行队列：`dcp task next --project {pid} --limit 4`（为空直接说明并退出）。\n"
-            f"   - 存在多项 `owned_paths` 互不重叠的就绪任务时，并行派发子代理/Worker 各自在独立 worktree 认领执行；单代理环境则逐项串行：\n"
+            f"   - 队列中有多项可并行的就绪任务时，并行派发子代理/Worker 各自在独立 worktree 认领执行；单代理环境则逐项串行：\n"
             f"     `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS>`\n"
         )
 
@@ -110,7 +130,7 @@ def build_worker_prompt(
         f"   - 进入 `cd <worktree_path>` 后读取任务上下文（严禁在主检出目录改代码）：\n"
         f"     `dcp task context --project {pid} --id {target_id}`\n\n"
         f"2. 按契约实现与本地自测\n"
-        f"   - 仅在 `owned_paths` 内改动，确保真实接入运行时入口并逐条满足验收标准（AC）。"
+        f"   - {_path_instruction(path_capabilities)}核对真实运行入口和验收标准（AC）。"
         f"{compound_line}{catalog_line}\n"
         f"   - 在任务 worktree 内通过针对性自测再提交 commit（严禁直接推送 `{branch}`）。\n\n"
         f"3. 交付合入与确认回执\n"
@@ -172,12 +192,15 @@ def build_goal_prompt(
     has_compound: bool = False,
     has_goal_catalog: bool = False,
     has_pre_land_review: bool = False,
+    path_capabilities: dict | None = None,
 ) -> str:
     """Build a 5-part Closed-Loop Control-Theory Goal Prompt with Multi-Agent parallelism."""
     pid = str(active_pid or "").strip()
     branch = str(default_branch or "main").strip() or "main"
     dmode = str(delivery_mode or "local_main").strip().lower()
     gname = str(goal_name or "").strip()
+    if (path_capabilities or {}).get("mode") == "read_only":
+        return _read_only_prompt(pid, next(iter(anchor_task_ids), ""))
     mid = str(milestone_id or "").strip()
     gdesc = str(goal_description or "").strip()
     anchors = [str(a).strip() for a in (anchor_task_ids or ()) if str(a).strip()]
@@ -340,10 +363,10 @@ def build_goal_prompt(
         f"- 接管疑似陈旧认领或重排队前，先核查原会话活性、未推送提交及在途操作（`dcp status --project {pid} --operation <OP_ID>`），避免抢单或覆盖未合入进展。\n\n"
         f"## 3. Controller（调度与 Multi-Agent 并行执行）\n"
         f"{controller_scope_line}\n"
-        f"- 只要{fanout_scope}存在多项 `owned_paths` 互不重叠的 `ready` 任务，并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。\n"
+        f"- 只要{fanout_scope}存在多项可并行的 `ready` 任务，并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。\n"
         f"- 每次通过 `{land_cmd}` 合入后，持续追踪直至验证与独立验收全部流转为 `done`；若出现打回或失败立即归因修复，形成闭环。\n\n"
         f"## 4. Constraints（运行约束）\n"
-        f"- 严格遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`；仅在隔离 worktree 的 `owned_paths` 内改动，严禁直接推送受保护分支 `{branch}`。"
+        f"- 严格遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`。{_path_instruction(path_capabilities)}严禁直接推送受保护分支 `{branch}`。"
         f"{compound_line}{catalog_line}{preland_line}\n"
         f"- 先确认真实入口与失败复现，提交前核对 `dcp project explain --project {pid} --task <TASK_ID> --base <BASE_SHA> --commit HEAD`，补测发生变化的契约和恢复路径。\n"
         f"- 上报与阻塞（严格区分已领取任务与未领取协调升级，避免陈旧会话误伤其他 Worker 接管的任务）：\n"

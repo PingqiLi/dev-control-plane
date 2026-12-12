@@ -66,6 +66,8 @@ def _project(project):
         return project
     result = _pick(project, "project_id provider repository_slug default_branch adapter state ui_summary "
                             "ui_logo_url has_compound_content")
+    if project.get("path_capabilities"):
+        result["path_capabilities"] = _pick(project["path_capabilities"], "mode automatic_delivery")
     config = project.get("config") or {}
     display = _pick(config, "delivery_mode task_display_prefixes milestone_views")
     for section, names in (
@@ -90,6 +92,8 @@ def _project(project):
 def _operation(operation):
     row = _pick(operation, "operation_id aggregate_key kind state lock_key worker_id attempt_worker "
                            "attempt_started created_at updated_at error")
+    if operation.get("path_progress"):
+        row["path_progress"] = _pick(operation["path_progress"], "status started_at retries path holder files")
     row["payload"] = _pick(operation.get("payload"), "task_id commit_sha commit_message changed_files")
     result = operation.get("result") or {}
     row["result"] = _pick(result, "ci_mode")

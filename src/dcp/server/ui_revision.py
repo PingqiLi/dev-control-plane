@@ -63,7 +63,7 @@ def _revision_triggers() -> dict[str, str]:
 
     for event in ("INSERT", "UPDATE", "DELETE"):
         row = "OLD" if event == "DELETE" else "NEW"
-        watched = (f"({row}.namespace IN ('goal_catalog','github_progress','acceptance_review','acceptance_settlement','compound') "
+        watched = (f"({row}.namespace IN ('goal_catalog','github_progress','acceptance_review','acceptance_settlement','compound','task.path_observations') "
                    f"OR ({row}.namespace='patrol' AND {row}.key!='event_seq'))")
         if event == "UPDATE":
             watched += """ AND (NEW.namespace!='acceptance_review' OR NEW.key!='in_progress'
