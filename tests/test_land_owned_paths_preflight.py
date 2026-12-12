@@ -101,3 +101,52 @@ def test_owned_subtrees_are_directional_and_accept_iterators():
     changed = ("src", "src/lib/a", "src/lib/b", "src/library", "docs")
     assert find_paths_outside_owned(iter(changed), iter(["src/lib", "docs"])) == ["src", "src/library"]
     assert find_paths_outside_owned(iter(changed), iter(())) == []
+
+
+@pytest.mark.parametrize("operation", ["rename", "copy"])
+def test_empty_plan_checks_peer_on_unchanged_source(tmp_path, operation):
+    bare, work, base = _init_bare_and_work(tmp_path)
+    _git(work, "checkout", "-B", "candidate", base)
+    if operation == "rename":
+        _git(work, "mv", "init.txt", "new.txt")
+    else:
+        (work / "new.txt").write_bytes((work / "init.txt").read_bytes())
+        _git(work, "add", "new.txt")
+    _git(work, "commit", "-m", operation)
+    _git(work, "push", "origin", "candidate")
+    app, author = _claimed_task(tmp_path, bare, (), gated=True)
+    app.tasks.add_task("demo", TaskSpec("peer", "owner", owned_paths=("init.txt",)))
+    app.tasks.claim_task("demo", "peer", owner_thread="owner", harness="human")
+    resp = _land(app, author, _git(work, "rev-parse", "HEAD"))
+    assert resp.status == 409 and resp.body["detail"]["holder_task_id"] == "peer"
+    assert resp.body["detail"]["path"] == "init.txt"
+    assert not app.ops.list(project_id="demo")
+
+
+def test_pr_rechecks_projected_paths_before_remote_write(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    bare, work, base = _init_bare_and_work(tmp_path)
+    head = _push_branch_commit(work, base, "candidate", {"init.txt": "changed"}, "change")
+    spec = replace(_make_project(bare), provider="github")
+    spec.config["merge"]["local_only"] = False
+    app = ControlPlaneApp(StateDB(tmp_path / "pr.db"))
+    app.projects.register(spec)
+    app.tasks.add_task("demo", TaskSpec("T", "author"))
+    app.tasks.add_task("demo", TaskSpec("peer", "owner", owned_paths=("init.txt",)))
+    author = app.tasks.claim_task("demo", "T", owner_thread="author", harness="human")
+    pr = SimpleNamespace(base_branch="main", base_sha=base, head_sha=head)
+    monkeypatch.setattr(app.github, "fetch_pr_snapshot", lambda *args: pr)
+    monkeypatch.setattr(app.github, "merge_pr_exact_sha", lambda *a, **k: pytest.fail("reached PR write"))
+    queued = _land(app, author, head, pr_number=1, skip_ci_reason="tested locally")
+    assert queued.status == 202, queued.body
+    # Simulate the peer claiming a path after preflight but before the projected-tree guard.
+    def acquire_at_live_snapshot(*args):
+        app.tasks.claim_task("demo", "peer", owner_thread="other", harness="human")
+        return pr
+    monkeypatch.setattr(app.github, "fetch_pr_snapshot", acquire_at_live_snapshot)
+    assert WorkerPool(app).run_once(run_maintenance=False)
+    op = app.ops.get("demo", queued.body["operation"]["operation_id"])
+    assert op.state == "failed" and "held by task peer" in op.error
+    assert _git(bare, "rev-parse", "main") == base

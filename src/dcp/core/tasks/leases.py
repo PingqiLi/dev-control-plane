@@ -46,6 +46,7 @@ from .models import (
     get_task_spec_rev,
     has_active_delivery_fence,
     normalize_owned_paths,
+    resolve_shared_non_exclusive_paths,
 )
 from .path_reservations import _PathReservations
 from .selection import goal_critical, rank_candidates
@@ -559,7 +560,7 @@ class TaskLeasesMixin:
                                       "AND state IN ('claimed','verifying')", (project_id,)).fetchone()[0]
                 if active >= _dispatch_limit:
                     raise ConflictError("worker concurrency limit reached")
-            reservations = _PathReservations(conn, project_id)
+            reservations = _PathReservations(conn, project_id, now=ts)
             clean_harness = canonical_name(clean_harness, reservations.config.get("harnesses"))
             lease_conflict = reservations.conflict(task.owned_paths)
             if lease_conflict is None:
@@ -726,6 +727,8 @@ class TaskLeasesMixin:
                 raise StaleClaimError(
                     f"stale or mismatched claim_token for {project_id}/{task_id} (state={cur.state})"
                 )
+            if cur.claim_lease_until is not None and cur.claim_lease_until <= ts:
+                raise StaleClaimError(f"task claim expired for {project_id}/{task_id}")
             fence = has_active_delivery_fence(cur.context, now=ts)
             if fence:
                 raise ConflictError(f"cannot release paths on {task_id} while {fence} is active")
@@ -741,20 +744,8 @@ class TaskLeasesMixin:
 
             ctx = dict(cur.context)
             ctx["released_claim_paths"] = [*ctx.get("released_claim_paths", ()), *released]
-            was_synced = get_claim_spec_rev(ctx) == get_task_spec_rev(ctx)
-            new_rev = bump_task_spec_rev(
-                ctx,
-                actor=clean_actor,
-                source="release_paths",
-                fields=["reserved_paths"],
-                summary=f"Released paths: {', '.join(released)}",
-                now=ts,
-                state=cur.state,
-            )
-            if was_synced:
-                # Claiming agent initiated this release itself; preserve any unseen external rev gap if not synced!
-                ctx["claim_spec_rev"] = new_rev
-
+            # Surrender changes only this claim. Neither revise the task nor
+            # acknowledge an unrelated change made by another author.
             conn.execute(
                 "UPDATE tasks SET context_json = ?, updated_at = ? "
                 "WHERE project_id = ? AND task_id = ? AND state = 'claimed' AND claim_token = ?",
@@ -792,6 +783,7 @@ class TaskLeasesMixin:
         self, project_id: str, task_id: str, changed_paths: Iterable[str], *, owned_paths: Iterable[str],
         added_paths: Iterable[str] = (), project_config: Mapping[str, Any] | None = None, conn: Connection | None = None,
     ) -> list[str]:
+        """Query declared permission only. Use validate_delivery_paths before a write."""
         changed = tuple(changed_paths)
         if not changed:
             return []
@@ -802,14 +794,30 @@ class TaskLeasesMixin:
                 scope = None
             # A release receipt reports remaining reservations, including after a partial release.
             owned = scope if scope is not None else tuple(owned_paths)
-            raw_outside = find_paths_outside_owned(changed, owned)
-            if not raw_outside or not added_paths:
-                return raw_outside
             res = _PathReservations(active_conn, project_id, excluding=task_id)
         policy = resolve_path_scope_policy(project_config if project_config is not None else res.config)
         return find_paths_outside_owned(
             changed, owned, added_paths=added_paths, policy=policy,
             other_exclusive_paths=res.exclusive.keys(), other_shared_paths=res.shared.keys())
+
+    def validate_delivery_paths(
+        self, project_id: str, task_id: str, changed_paths: Iterable[str], *, added_paths: Iterable[str] = (),
+        conn: Connection | None = None, now: float | None = None,
+        project_config: Mapping[str, Any] | None = None,
+    ) -> dict:
+        """Read scope, live policy and all reservations from one project snapshot."""
+        with (nullcontext(conn) if conn is not None else self.db.read()) as snapshot:
+            if not snapshot.in_transaction:
+                snapshot.execute("BEGIN")
+            task = self.get(project_id, task_id, conn=snapshot)
+            reservations = _PathReservations(snapshot, project_id, excluding=task_id, now=now)
+            holds = reservations.validate_delivery(task, tuple(changed_paths), tuple(added_paths))
+            if project_config is not None and (
+                resolve_path_scope_policy(project_config) != resolve_path_scope_policy(reservations.config)
+                or resolve_shared_non_exclusive_paths(project_config)[0] != reservations.patterns
+            ):
+                raise ConflictError("project path policy changed during delivery, retry land")
+            return holds
 
     def acquire_delivery_fence(
         self, project_id: str, task_id: str, *, claim_token: str | None = None, operation_id: str, commit_sha: str,
@@ -860,13 +868,6 @@ class TaskLeasesMixin:
                     and row["claim_lease_until"] <= ts):
                 raise StaleClaimError(f"task claim expired for {project_id}/{task_id}")
 
-            owned = loads_strict_json(row["owned_paths_json"])
-            outside = self.find_paths_outside_task_scope(
-                project_id, task_id, changed_paths, owned_paths=owned,
-                added_paths=added_paths, project_config=project_config, conn=conn)
-            if outside:
-                raise ConflictError(f"paths outside owned_paths for {project_id}/{task_id}: {', '.join(outside)}")
-
             if clean_ct is not None:
                 if state not in ("claimed", "verifying") or current_ct != clean_ct:
                     raise StaleClaimError(
@@ -913,7 +914,18 @@ class TaskLeasesMixin:
                 else fence_until
             )
             effective_ct = clean_ct if clean_ct is not None else (str(current_ct) if current_ct else None)
+            # The same write transaction publishes the exact additional paths
+            # until settlement or release, closing the check-to-ref-update gap.
+            holds = self.validate_delivery_paths(
+                project_id, task_id, changed_paths, added_paths=added_paths, conn=conn, now=ts,
+                project_config=project_config,
+            )
+            if active_fence and (active_fence.get("commit_sha") != clean_sha or any(
+                set(active_fence.get(k, ())) - set(holds.get(k, ())) for k in ("exclusive_paths", "shared_paths")
+            )):
+                raise ConflictError(f"cannot change the active delivery candidate for {project_id}/{task_id}")
             ctx["delivery_fence"] = {
+                **holds,
                 "operation_id": clean_op,
                 "fence_token": uuid.uuid4().hex,
                 "claim_token": effective_ct,

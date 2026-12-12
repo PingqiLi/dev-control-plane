@@ -866,7 +866,7 @@ class DeliverRouterMixin:
             elif head == diff_base:
                 raise ConflictError(f"land head {head} matches the expected base for target branch {target_branch}")
 
-            if task_rec.owned_paths and verified:
+            if verified:
                 paths = changed
                 if changed and repo_path and diff_base:
                     # CI's name-only diff omits unchanged copy sources.
@@ -874,12 +874,8 @@ class DeliverRouterMixin:
                         paths, added_files = candidate_delivery_path_changes(Path(repo_path), diff_base, head)
                     except (subprocess.TimeoutExpired, OSError) as exc:
                         return _candidate_diff_error(exc)
-                outside = self.tasks.find_paths_outside_task_scope(
-                    pid, clean_task_id, paths, owned_paths=task_rec.owned_paths,
-                    added_paths=added_files, project_config=proj.spec.config,
-                )
-                if outside:
-                    raise ConflictError(f"paths outside owned_paths for {pid}/{clean_task_id}: {', '.join(outside)}")
+                self.tasks.validate_delivery_paths(pid, clean_task_id, paths, added_paths=added_files)
+                snapshot["delivery_sources"] = sorted(set(paths).difference(changed))
 
         skip_reason = body.get("skip_ci_reason")
         skip_attestation: dict[str, Any] | None = None

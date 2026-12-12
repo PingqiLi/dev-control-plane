@@ -199,23 +199,23 @@ def test_task_spec_rev_ack_release_paths_land_fence_and_decision_id(tmp_path: Pa
     assert r_rel.status == 200
     assert r_rel.body["released_paths"] == ["src/a.py"]
     assert r_rel.body["task"]["owned_paths"] == ["src/b.py"]
-    assert r_rel.body["spec_rev"] == 4
+    assert r_rel.body["spec_rev"] == 3
     assert r_rel.body["spec_changed"] is True  # external rev gap preserved!
 
     # Waiter T-2 can now claim src/a.py immediately!
     t2 = app.tasks.claim_task("demo", "T-2", owner_thread="w2", harness="codex", now=t0 + 25)
     assert t2.state == "claimed"
 
-    # Ack exact rev 4 clears spec_changed and unblocks acquire_delivery_fence
+    # Ack exact rev 3 clears spec_changed and unblocks acquire_delivery_fence
     r_ack_ok = app.dispatch(
         "POST",
         "/v1/projects/demo/tasks/T-1/ack-spec",
-        raw_body=json.dumps({"claim_token": ct, "expected_rev": 4}).encode("utf-8"),
+        raw_body=json.dumps({"claim_token": ct, "expected_rev": 3}).encode("utf-8"),
         headers={"content-type": "application/json"},
     )
     assert r_ack_ok.status == 200
     assert r_ack_ok.body["spec_changed"] is False
-    assert r_ack_ok.body["acked_spec_rev"] == 4
+    assert r_ack_ok.body["acked_spec_rev"] == 3
 
     # Delivery fence blocks spec edits while in-flight
     app.tasks.acquire_delivery_fence(

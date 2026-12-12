@@ -241,3 +241,158 @@ def test_policy_label_changes_ignore_surrounding_whitespace():
         ([" Operator-Review "], ["operator-review"], []),
     ]:
         assert changed_spec_fields({"labels": {"before": before, "after": after}}, project_config=config) == expected
+
+
+@pytest.mark.parametrize("owned", [(), ("init.txt",), ("init.txt", "still-mine")],
+                         ids=["empty", "released-last", "released-one"])
+@pytest.mark.parametrize("timing", ["at-submit", "after-queue", "unknown-diff"])
+def test_peer_ownership_is_independent_of_delivery_scope(tmp_path, monkeypatch, owned, timing):
+    bare, work, base = _init_bare_and_work(tmp_path)
+    head = _push_branch_commit(work, base, "candidate", {"init.txt": "other"}, "update")
+    app, author = _claimed_task(tmp_path, bare, owned)
+    if owned:
+        app.tasks.release_task_paths("demo", "T", paths=["init.txt"], claim_token=author.claim_token)
+    add(app.tasks, "peer", "init.txt")
+    if timing != "after-queue":
+        peer = claim(app.tasks, "peer")
+        app.tasks.escalate_task("demo", "peer", reason="review", preserve_claim=True)
+    if timing == "unknown-diff":
+        monkeypatch.setattr(app, "_authoritative_changed_files", lambda *a, **k: ((), False))
+    response = _land(app, author, head, skip_ci_reason="tested locally")
+    if timing == "at-submit":
+        assert response.status == 409, response.body
+        assert not app.ops.list(project_id="demo")
+        error = str(response.body)
+    else:
+        if timing == "after-queue":
+            peer = claim(app.tasks, "peer")
+        assert response.status == 202, response.body
+        assert WorkerPool(app).run_once(run_maintenance=False)
+        operation = app.ops.get("demo", response.body["operation"]["operation_id"])
+        assert operation.state == "failed", operation
+        error = operation.error
+    assert "init.txt" in error and "peer" in error
+    assert peer.claim_token not in error and author.claim_token not in error
+    assert _git(bare, "rev-parse", "main") == base
+    assert app.tasks.get("demo", "peer").claim_token == peer.claim_token
+    assert [(v["path_prefix"], v["task_id"]) for v in app.tasks.active_leases("demo")] == [
+        ("init.txt", "peer"), *((p, "T") for p in owned[1:])
+    ]
+    assert "delivery_fence" not in app.tasks.get("demo", "T").context
+
+
+@pytest.mark.parametrize("mode", ["released", "empty", "ready", "new-sibling"])
+def test_commit_time_reservation_closes_gap_before_git_cas(tmp_path, monkeypatch, mode):
+    from dcp.pipeline import merge
+
+    bare, work, base = _init_bare_and_work(tmp_path)
+    path = "src/a.py" if mode == "new-sibling" else "init.txt"
+    head = _push_branch_commit(work, base, "candidate", {path: "updated"}, "change")
+    owned = {"released": ("init.txt",), "new-sibling": ("src/core.py",)}.get(mode, ())
+    app, author = _claimed_task(tmp_path, bare, owned)
+    if mode == "released":
+        app.tasks.release_task_paths("demo", "T", paths=["init.txt"], claim_token=author.claim_token)
+    if mode == "ready":
+        author = app.tasks.requeue_task("demo", "T", note="legacy land")
+    add(app.tasks, "peer", path)
+    queued = _land(app, author, head, skip_ci_reason="tested locally")
+    assert queued.status == 202, queued.body
+    run = merge._git
+    attempts = []
+
+    def attempt_between_fence_and_update(repo, *args, **kwargs):
+        if args[:2] == ("update-ref", "refs/heads/main"):
+            attempts.append(path)
+            assert "peer" not in {task.task_id for task in app.tasks.next_ready_tasks("demo")}
+            with pytest.raises(ConflictError, match="held by task T "):
+                claim(app.tasks, "peer")
+        return run(repo, *args, **kwargs)
+
+    monkeypatch.setattr(merge, "_git", attempt_between_fence_and_update)
+    assert WorkerPool(app).run_once(run_maintenance=False)
+    result = app.ops.get("demo", queued.body["operation"]["operation_id"])
+    assert attempts == [path] and result.state == "succeeded", result.error
+    assert _git(bare, "show", f"main:{path}") == "updated"
+    assert claim(app.tasks, "peer").state == "claimed"
+
+
+def test_mixed_batch_guard_conflicts_without_partial_holds_or_scope_drift(tmp_path):
+    board = make_app(tmp_path, {"tasks": {"shared_non_exclusive_paths": ["docs"]}}).tasks
+    add(board, "T", "src")
+    author = claim(board, "T")
+    receipt, _ = board.release_task_paths("demo", "T", paths=["src"], claim_token=author.claim_token)
+    assert receipt.context["spec_rev"] == receipt.context["claim_spec_rev"] == author.context["spec_rev"]
+    add(board, "holder", "src/pkg")
+    claim(board, "holder")
+    add(board, "neighbor", "src/pkg2")
+    change = ("src/pkg2/a", "src/pkg/a")
+    with pytest.raises(ConflictError, match="held by task holder"):
+        board.acquire_delivery_fence("demo", "T", claim_token=author.claim_token,
+                                     operation_id="op", commit_sha="1" * 40, changed_paths=change)
+    assert "delivery_fence" not in board.get("demo", "T").context
+    assert claim(board, "neighbor").state == "claimed"
+
+
+@pytest.mark.parametrize("protected", [
+    {"protected_paths": ["src"]},
+    {"merge": {"migration_prefixes": ["src"]}},
+    {"goal_catalog": {"repo_relpath": "src/a"}},
+])
+def test_empty_declaration_does_not_grant_protected_paths(tmp_path, protected):
+    board = make_app(tmp_path, protected).tasks
+    add(board, "T")
+    author = claim(board, "T")
+    with pytest.raises(ConflictError, match="protected paths.*src/a"):
+        board.acquire_delivery_fence("demo", "T", claim_token=author.claim_token,
+                                     operation_id="op", commit_sha="1" * 40, changed_paths=("src/a",),
+                                     added_paths=("src/a",), project_config={})
+    assert board.get("demo", "T") == author
+
+
+def test_failed_or_expired_fence_releases_only_its_extra_reservations(tmp_path):
+    board = make_app(tmp_path).tasks
+    add(board, "T", "src/base.py")
+    task = claim(board, "T")
+    add(board, "other", "src/new.py")
+    kwargs = dict(claim_token=task.claim_token, operation_id="op", commit_sha="1" * 40,
+                  changed_paths=("src/base.py", "src/new.py"), added_paths=("src/new.py",))
+    board.acquire_delivery_fence("demo", "T", **kwargs)
+    with pytest.raises(ConflictError, match="active delivery candidate"):
+        board.acquire_delivery_fence("demo", "T", **{**kwargs, "changed_paths": ()})
+    board.release_delivery_fence("demo", "T", operation_id="op", fence_token="old")
+    with pytest.raises(ConflictError, match="held by task T"):
+        claim(board, "other")
+    board.release_delivery_fence("demo", "T", operation_id="op")
+    assert {t.task_id for t in board.next_ready_tasks("demo")} == {"other"}
+    assert board.get("demo", "T").reserved_paths == ("src/base.py",)
+    board.acquire_delivery_fence("demo", "T", now=10, lease_seconds=10, **kwargs)
+    assert board.claim_task("demo", "other", owner_thread="peer", harness="human", now=21).state == "claimed"
+
+
+def test_delivery_policy_change_cannot_enable_stale_exception(tmp_path):
+    app = make_app(tmp_path)
+    board = app.tasks
+    add(board, "A", "src/core.py")
+    author = claim(board, "A")
+    spec = app.projects.get("demo").spec
+    spec.config["tasks"] = {"allow_new_sibling_splits": False}
+    app.projects.update_config(spec)
+    with pytest.raises(ConflictError, match="outside owned_paths"):
+        board.acquire_delivery_fence("demo", "A", claim_token=author.claim_token, operation_id="op",
+                                     commit_sha="1" * 40, changed_paths=("src/extra.py",),
+                                     added_paths=("src/extra.py",), project_config={})
+    assert board.get("demo", "A") == author
+
+
+def test_expired_author_cannot_surrender_or_reacquire_paths(tmp_path):
+    from dcp.core import StaleClaimError
+
+    board = make_app(tmp_path).tasks
+    add(board, "A", "src")
+    task = board.claim_task("demo", "A", owner_thread="author", harness="human", now=1, lease_seconds=10)
+    with pytest.raises(StaleClaimError, match="expired"):
+        board.release_task_paths("demo", "A", paths=["src"], claim_token=task.claim_token, now=11)
+    with pytest.raises(StaleClaimError, match="expired"):
+        board.acquire_delivery_fence("demo", "A", claim_token=task.claim_token, operation_id="op",
+                                     commit_sha="a" * 40, changed_paths=("src/extra.py",), now=11)
+    assert board.get("demo", "A") == task

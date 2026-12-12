@@ -48,7 +48,7 @@ from .maintenance import WorkerMaintenance
 from ..core.correlation import request_id
 from ..core.contracts import WakeSignal
 from ..core.projects import ProjectRegistry, is_patrol_enabled, resolve_git_backup_config
-from ..core.tasks import evaluate_task_completion, find_paths_outside_owned, has_active_delivery_fence, paths_overlap
+from ..core.tasks import evaluate_task_completion, has_active_delivery_fence, paths_overlap
 from ..core.review_policy import candidate_reviewer_config, gated_review_route, review_post_land_cfg, review_pre_land_cfg, with_review_section
 from ..core.verify_policy import VerificationSkipped
 from ..core.tasks.fsm import PRE_LAND_WAIVER_ACTIONS, waiver_contract_fingerprint, waiver_policy_sha256
@@ -1243,16 +1243,13 @@ def _execute_operation(
                 if review_mode not in ("gated", "shadow") or op.authority.get("mode") != "declarative_land":
                     raise ConflictError("pre-land waiver requires a declarative candidate snapshot")
                 gated = True
-            if review_mode in ("gated", "shadow") and payload.get("changed_files_verified") is True and live_task.owned_paths:
+            if payload.get("changed_files_verified") is True:
+                paths = (*changed, *payload.get("delivery_sources", ()))
                 added_pre = tuple(payload.get("added_files") or ())
-                if not added_pre and "added_files" not in payload and verify_repo_path and pinned_base and find_paths_outside_owned(changed, live_task.owned_paths):
-                    added_pre = candidate_delivery_path_changes(Path(verify_repo_path), pinned_base, head)[1]
-                outside = app.tasks.find_paths_outside_task_scope(
-                    op.project_id, live_task.task_id, changed, owned_paths=live_task.owned_paths,
-                    added_paths=added_pre, project_config=proj.spec.config,
-                )
-                if outside:
-                    raise ConflictError(f"paths outside owned_paths for {op.project_id}/{live_task.task_id}: {', '.join(outside)}")
+                if "delivery_sources" not in payload and changed and verify_repo_path and pinned_base:
+                    # Earlier queues did not persist unchanged copy sources.
+                    paths, added_pre = candidate_delivery_path_changes(Path(verify_repo_path), pinned_base, head)
+                app.tasks.validate_delivery_paths(op.project_id, live_task.task_id, paths, added_paths=added_pre)
         if (review_mode in ("gated", "shadow") and payload.get("task_id")
                 and op.authority.get("mode") == "declarative_land"):
             if gated and (not pinned_base or "pre_land_claim_generation" not in payload):

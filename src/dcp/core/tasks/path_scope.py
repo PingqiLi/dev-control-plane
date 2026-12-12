@@ -149,7 +149,10 @@ def find_paths_outside_owned(
     """Return changes outside every declared subtree (and auto-allowed new split/test paths), in input order."""
     owned = tuple(owned_paths)
     if not owned:
-        return []
+        # Historical tasks without a plan can deliver ordinary paths, but
+        # absence of a declaration never authorizes a protected subtree.
+        protected = policy.protected_paths if policy else ()
+        return [p for p in changed_paths if any(paths_overlap(p, q) for q in protected)]
     added_norm = {_norm_rel(p) for p in added_paths} if added_paths else set()
     other_excl = tuple(other_exclusive_paths)
     other_sh = tuple(other_shared_paths)
