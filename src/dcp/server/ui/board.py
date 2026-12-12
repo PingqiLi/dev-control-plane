@@ -491,6 +491,7 @@ def build_live_board_state(
         scored_catalog=is_scored_goal_catalog(proj_cfg),
     )
 
+    findings = (patrol_state or {}).get("findings", []) if patrol_enabled else []
     uncertain_cnt = sum(1 for o in operations if o.get("state") == "uncertain")
     esc_cnt = bucket_counts.get("escalated", 0)
     manual_cnt = bucket_counts.get("manual_acceptance", 0)
@@ -518,6 +519,7 @@ def build_live_board_state(
             "escalated": esc_cnt,
             "uncertain": uncertain_cnt,
             "blocked_heads": len(goal_blocked_heads),
+            "bottlenecks": len(findings),
             "manual": manual_cnt,
             "attention": esc_cnt + uncertain_cnt,
             "inbox": inbox_count(esc_cnt, uncertain_cnt, len(goal_blocked_heads), manual_cnt),
@@ -525,7 +527,7 @@ def build_live_board_state(
             "review": reviewing_cnt + evidence_wait_cnt + queued_cnt + unknown_awaiting_cnt,
             "done": done_cnt,
         },
-        "health_html": render_bottlenecks((patrol_state or {}).get("findings", [])) if patrol_enabled else "",
+        "health_html": render_bottlenecks(findings),
         "tasks": live_datasets,
     }
 

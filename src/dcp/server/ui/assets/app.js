@@ -235,7 +235,7 @@
     }
     if (inboxNudge) {
       const otherAttn = Number(document.body.dataset.otherAttentionCount || "0") || 0;
-      inboxNudge.classList.toggle("hidden", totalInbox === 0 && otherAttn === 0 && !Number(inboxNudge.dataset.patrolCount));
+      inboxNudge.classList.toggle("hidden", totalInbox === 0 && otherAttn === 0);
     }
   }
 
@@ -1679,7 +1679,7 @@
             emptyTitle = "当前没有可显示的任务";
             emptySub = "已取消的任务默认隐藏。";
           } else if (desktop && view === "inbox") {
-            if (openAtt === 0 && openBlockedHeads === 0) {
+            if (openAtt === 0 && openBlockedHeads === 0 && !document.getElementById("board-health")?.firstElementChild) {
               showEmpty = true;
               emptyTitle = "当前项目已无待你处理事项";
               emptySub = "所有决策、核实、主线阻塞卡点与人工验收均已清空。";
@@ -4170,6 +4170,12 @@
       // A poll started before the action settled may still carry the old button.
       if (healthRevision !== healthActionRevision || strip.querySelector("[data-health-pending]")) return false;
       strip.innerHTML = liveData.health_html;
+      const badge = document.getElementById("sidebar-bottlenecks");
+      const count = liveData.counts?.bottlenecks;
+      if (badge && Number.isInteger(count)) {
+        badge.hidden = count === 0;
+        badge.textContent = count ? "瓶颈 " + count : "";
+      }
     }
     if (!liveData || typeof liveData !== "object" || !Array.isArray(liveData.tasks)) {
       return false;

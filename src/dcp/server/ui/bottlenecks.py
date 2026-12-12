@@ -24,4 +24,4 @@ def render_bottlenecks(findings):
                     f'<span>{_esc(finding["summary"])} · 受阻下游 {downstream}</span>{control}</li>')
     if not rows:
         return ""
-    return '<section class="board-health"><h2>实时瓶颈透视</h2><ul>' + "".join(rows) + "</ul></section>"
+    return '<section class="board-health"><h2>开发瓶颈</h2><ul>' + "".join(rows) + "</ul></section>"

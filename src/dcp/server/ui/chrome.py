@@ -603,7 +603,7 @@ def render_sidebar_and_cross_project(
         )
 
     inbox_nudge_html = ""
-    if inbox_cnt > 0 or other_attn_total > 0 or patrol_count:
+    if inbox_cnt > 0 or other_attn_total > 0:
         nudge_parts: list[str] = []
         if inbox_cnt > 0:
             detail_bits: list[str] = []
@@ -624,8 +624,6 @@ def render_sidebar_and_cross_project(
                 f'<button type="button" class="link-btn js-nav-view" data-nav-view="inbox">前往处理 →</button>'
                 f"</span>"
             )
-        if patrol_count:
-            nudge_parts.append(f'<button class="link-btn js-nav-view" data-nav-view="inbox">查看 {patrol_count} 项巡检发现 →</button>')
         if other_attn_total > 0 and first_other_attn_pid:
             other_href = f"/ui/projects/{quote(first_other_attn_pid, safe='')}?view=inbox"
             if first_other_attn_tid:
@@ -636,7 +634,7 @@ def render_sidebar_and_cross_project(
                 f'<a class="link-btn" href="{_esc(other_href)}">前往查看 →</a>'
                 f"</span>"
             )
-        inbox_nudge_html = f'<div class="inbox-nudge desktop-only" id="inbox-nudge" data-patrol-count="{patrol_count}" role="status">{"".join(nudge_parts)}</div>'
+        inbox_nudge_html = f'<div class="inbox-nudge desktop-only" id="inbox-nudge" role="status">{"".join(nudge_parts)}</div>'
 
     sb_projects_section = (
         f'<div class="sb-projects-section">'
@@ -696,6 +694,7 @@ def render_sidebar_and_cross_project(
       <button type="button" class="sb-nav-item js-nav-view" data-nav-view="inbox">
         <span class="sb-nav-icon" aria-hidden="true">{_NAV_ICONS["inbox"]}</span>
         <span class="sb-nav-text">待我处理</span>
+        <span class="sb-badge sb-bottlenecks" title="开发瓶颈" id="sidebar-bottlenecks"{"" if patrol_count else " hidden"}>{"瓶颈 " + str(patrol_count) if patrol_count else ""}</span>
         <span class="sb-badge{" sb-badge-warn" if inbox_cnt > 0 else ""}" id="sidebar-inbox-count">{inbox_cnt}</span>
       </button>
       <button type="button" class="sb-nav-item js-nav-view is-active" data-nav-view="tasks">

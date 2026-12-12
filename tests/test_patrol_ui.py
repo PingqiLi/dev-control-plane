@@ -161,18 +161,22 @@ def test_board_strip_only_for_live_bottlenecks(tmp_path):
     app, _ = _make_app(tmp_path)
     def page():
         return app.dispatch("GET", "/ui/projects/demo").raw_bytes.decode()
-    assert "实时瓶颈透视" not in page()
+    assert "开发瓶颈</h2>" not in page()
     app.tasks.add_task("demo", TaskSpec("A", "root"))
     app.tasks.add_task("demo", TaskSpec("B", "leaf", depends_on=("A",)))
     app.tasks.block_task("demo", "A", reason="upstream")
     html = page()
-    assert "实时瓶颈透视" in html and "受阻下游 1" in html and "打开任务" in html
+    assert "开发瓶颈</h2>" in html and "受阻下游 1" in html and "打开任务" in html
     assert 'data-patrol-tip="A 阻塞依赖链"' in html
     live = app.dispatch("GET", "/ui/api/projects/demo/live-state").body
     assert {t["taskId"] for t in live["tasks"] if t["patrolTip"]} == {"A", "B"}
-    assert "实时瓶颈透视" in live["health_html"]
+    assert "开发瓶颈</h2>" in live["health_html"]
+    assert live["counts"]["bottlenecks"] == 1
+    assert 'id="sidebar-bottlenecks">瓶颈 1</span>' in html
+    assert "巡检发现" not in html
     app.tasks.unblock_task("demo", "A")
-    assert "实时瓶颈透视" not in page()
+    assert "开发瓶颈</h2>" not in page()
+    assert app.dispatch("GET", "/ui/api/projects/demo/live-state").body["counts"]["bottlenecks"] == 0
 
 
 def test_compound_hides_other_slots_and_board_health_in_a_separate_rule():
@@ -220,7 +224,9 @@ def test_acceptance_click_remains_disabled_across_an_inflight_poll():
 const assert = require("node:assert/strict");
 const button = {dataset: {endpoint: "/request"}, disabled: false};
 const strip = {innerHTML: "initial", querySelector: () => button.dataset.healthPending ? button : null};
-const document = {getElementById: () => strip, addEventListener: (_, cb) => {document.click = cb}};
+const badge = {hidden:true, textContent:""};
+const document = {getElementById: id => id === "sidebar-bottlenecks" ? badge : strip,
+                  addEventListener: (_, cb) => {document.click = cb}};
 let resolveRequest, requests = 0;
 const postJson = () => {requests++; return new Promise(resolve => {resolveRequest = resolve})};
 const showToast = () => {};
@@ -230,7 +236,8 @@ const showToast = () => {};
   const oldRevision = healthActionRevision;
   const event = {target: {closest: () => button}};
   const click = document.click(event);
-  applyLiveBoardSnapshot({health_html: "old"}, oldRevision);
+  applyLiveBoardSnapshot({health_html: "old", counts: {bottlenecks: 3}}, oldRevision);
+  assert.equal(badge.hidden, true);
   assert.equal(strip.innerHTML, "initial");
   resolveRequest({requested: true});
   await click;
@@ -238,10 +245,31 @@ const showToast = () => {};
   assert.equal(button.disabled, true);
   await document.click(event);
   assert.equal(requests, 1);
-  applyLiveBoardSnapshot({health_html: "old"}, oldRevision);
+  applyLiveBoardSnapshot({health_html: "old", counts: {bottlenecks: 3}}, oldRevision);
+  assert.equal(badge.hidden, true);
   assert.equal(strip.innerHTML, "initial");
-  applyLiveBoardSnapshot({health_html: "requested"}, healthActionRevision);
+  applyLiveBoardSnapshot({health_html: "requested", counts: {bottlenecks: 2}}, healthActionRevision);
   assert.equal(strip.innerHTML, "requested");
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, "瓶颈 2");
+  applyLiveBoardSnapshot({health_html: "", counts: {bottlenecks: 0}}, healthActionRevision);
+  assert.equal(badge.hidden, true);
+  assert.equal(badge.textContent, "");
 })().catch(err => {console.error(err); process.exitCode = 1});
 """
     subprocess.run(["node", "-"], input=script, text=True, check=True)
+
+def test_advisory_bottlenecks_do_not_inflate_decision_counts():
+    finding = dict(title="锁冲突", severity="high", affected_task_ids=[], blocker_task_id="P",
+                   summary="等候释放", downstream_blocked_count=2, remediation={"label": "查看", "href": "#tasks"})
+    state = {"findings": [finding]}
+    html = board(state)
+    assert 'id="inbox-nudge"' not in html
+    assert 'id="sidebar-inbox-count">0<' in html
+    assert 'id="sidebar-bottlenecks">瓶颈 1</span>' in html
+    assert 'id="sidebar-bottlenecks" hidden>' in board(state, enabled=False)
+    assert 'id="sidebar-bottlenecks" hidden>' in board({"findings": []})
+    mixed = board(state, [task(state="escalated")])
+    assert 'id="sidebar-inbox-count">1<' in mixed
+    assert 'id="nudge-inbox-count">1<' in mixed
+    assert 'id="sidebar-bottlenecks">瓶颈 1</span>' in mixed

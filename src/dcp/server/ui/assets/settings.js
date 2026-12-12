@@ -751,7 +751,7 @@
         const link = document.createElement("a");
         link.className = "patrol-findings-link";
         link.href = "/ui/projects/" + encodeURIComponent(pid) + "?view=inbox#board-health";
-        link.textContent = "前往看板查看阻塞项 →";
+        link.textContent = "在待我处理中查看开发瓶颈 →";
         patrolStatus.replaceChildren(textNode, document.createTextNode(" "), link);
       } else {
         patrolStatus.replaceChildren(textNode);

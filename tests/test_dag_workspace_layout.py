@@ -30,7 +30,7 @@ def test_milestone_routing_before_lazy_dag_assets(board):
     assert 'data-has-milestone-panel="1"' in board and 'id="inbox-nudge"' in board
     shell = ASSETS["app.css"].data.decode()
     assert 'body[data-has-milestone-panel="1"][data-view="tasks"]:not([data-layout="dag"]) .slot-overview' in shell
-    assert 'body[data-view="tasks"][data-layout="dag"] .inbox-nudge' in shell
+    assert 'body[data-view="tasks"][data-layout="dag"] .slot-nudge { display: none; }' in shell
 
 
 def test_graph_recovers_space_and_preserves_navigation(board, tmp_path):
@@ -70,12 +70,13 @@ const fixture = require(process.argv[1]);
       await canvas.waitFor();
       assert.equal(await panel.isVisible(), false);
       assert.ok((await canvas.boundingBox()).height > 520);
-      assert.ok(await page.locator("#inbox-nudge").isVisible());
+      assert.equal(await page.locator("#inbox-nudge").isVisible(), false);
       assert.ok((await page.locator(".dag-tray").boundingBox()).y < 800);
     }
     for (const layout of ["board", "list", "dag"]) {
       await page.locator('[data-layout-mode="' + layout + '"]').click();
       assert.equal(await panel.isVisible(), layout !== "dag");
+      assert.equal(await page.locator("#inbox-nudge").isVisible(), layout !== "dag");
     }
     await page.locator('.sb-nav [data-nav-view="scorecard"]').click();
     assert.ok(await panel.locator(".js-open-milestone-modal").isVisible());

@@ -395,10 +395,7 @@ h1, h2, h3, h4, strong { color: var(--text-strong); font-weight: 600; }
     display: block;
     padding: 16px 24px 0;
   }
-  body[data-view="tasks"][data-layout="dag"] .inbox-nudge {
-    padding: 1px 18px;
-    row-gap: 0;
-  }
+  body[data-view="tasks"][data-layout="dag"] .slot-nudge { display: none; }
   body[data-view="scorecard"] .slot-overview,
   body[data-view="review"] .slot-overview {
     display: block;
@@ -677,6 +674,10 @@ h1, h2, h3, h4, strong { color: var(--text-strong); font-weight: 600; }
 .sb-badge-warn { background: var(--ready-bg); color: var(--ready); }
 .sb-badge-accent { background: var(--active-bg); color: var(--active); }
 .sb-badge-done { color: var(--done); }
+.sb-bottlenecks { margin-inline-start: auto; background: var(--accent-soft); color: var(--accent); }
+.sb-bottlenecks:not([hidden]) + #sidebar-inbox-count:not(.sb-badge-warn) { display: none; }
+.sb-nav-item:has(.sb-bottlenecks:not([hidden])) { flex-wrap: wrap; gap: 3px 6px; height: auto; min-height: 32px; padding-block: 4px; }
+.sb-nav-item:has(.sb-bottlenecks:not([hidden])) .sb-nav-text { flex-shrink: 0; }
 
 .sb-nav-divider {
   height: 1px;
