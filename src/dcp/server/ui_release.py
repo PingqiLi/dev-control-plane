@@ -171,6 +171,8 @@ def switch(root, expected, *, release=None, rollback=False):
             private_root(cache)
             for name, data in assets.items():
                 _atomic_write(cache / name, data)
+            versions = {name: sha256(data).hexdigest() for name, data in assets.items()}
+            _atomic_write(cache / "versions.json", json.dumps(versions).encode())
         state = {"current": target, "previous": expected}
         _atomic_write(root / "active.json", json.dumps(state).encode())
         return state

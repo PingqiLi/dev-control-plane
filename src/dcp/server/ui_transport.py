@@ -77,7 +77,7 @@ def call(path: Path, release, method, data, *, timeout=TIMEOUT):
             if "result" not in result:
                 raise RPCError("renderer declined request")
             return result["result"]
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
         raise RPCError("UI unavailable") from exc
 
 
@@ -102,7 +102,7 @@ class _Handler(socketserver.BaseRequestHandler):
             return
 
 
-class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+class _Server(socketserver.ThreadingMixIn, getattr(socketserver, "UnixStreamServer", object)):
     daemon_threads = True
     request_queue_size = 16
 
@@ -124,6 +124,8 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 def serve(path: Path, release: str, render):
+    if not hasattr(socketserver, "UnixStreamServer"):
+        raise RPCError("Unix sockets required")
     private_root(path.parent)
     with _Server(str(path), _Handler) as server:
         path.chmod(0o600)

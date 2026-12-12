@@ -72,7 +72,7 @@ from .lifecycle import ShutdownController
 from .observability import RuntimeMetrics, dispatch_observed
 from .shadow_review import ShadowReviews
 from .proxy_access import TrustedProxyConfig, is_loopback_host
-from .ui import render_error_page
+from .ui_client import UIClient
 from .ui_revision import install_board_revisions
 
 __all__ = ["ControlPlaneApp", "HttpResponse", "Route"]
@@ -106,6 +106,7 @@ class ControlPlaneApp(
     ) -> None:
         self.started_monotonic = time.monotonic()
         self.db = db
+        self.ui_renderer = UIClient.configured()
         self.service_info: dict[str, Any] | None = None
         self.lifecycle = ShutdownController()
         self.metrics = RuntimeMetrics(db)
@@ -442,7 +443,8 @@ class ControlPlaneApp(
             if self._is_html_ui_path(path, hdrs) and method in ("GET", "HEAD"):
                 return HttpResponse.html(
                     exc.http_status,
-                    render_error_page(
+                    self.ui_renderer.render(
+                        "error",
                         status=exc.http_status,
                         title=exc.code.replace("_", " ").title(),
                         message=str(exc),

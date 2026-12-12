@@ -6,7 +6,6 @@ from ...core.schema import require
 from ...pipeline.review_policy import pre_land_config
 from ..responses import HttpResponse
 from ..services.settings_service import manifest_linked, prepare_draft, project_settings, system_overview
-from ..ui.settings import render_settings, render_system
 from .policy_explain import explain_policy
 
 
@@ -46,8 +45,10 @@ class SettingsRouterMixin:
     def _handle_settings_page(self, params, raw_body, headers, query):
         data = self._handle_project_settings(params, raw_body, headers, query).body
         permissions = self._settings_permissions(headers, params["pid"])
-        return HttpResponse.html(200, render_settings(data, query.get("section"), permissions),
-                                 extra_headers={"Cache-Control": "no-store"})
+        markup = self.ui_renderer.render(
+            "settings", data=data, section=query.get("section"), permissions=permissions,
+        )
+        return HttpResponse.html(200, markup, extra_headers={"Cache-Control": "no-store"})
 
     def _handle_settings_explain(self, params, raw_body, headers, query):
         pid = params["pid"]
@@ -93,5 +94,6 @@ class SettingsRouterMixin:
 
     def _handle_system_page(self, params, raw_body, headers, query):
         data = self._handle_system_overview(params, raw_body, headers, query).body
-        return HttpResponse.html(200, render_system(data), extra_headers={"Cache-Control": "no-store"})
+        markup = self.ui_renderer.render("system", data=data)
+        return HttpResponse.html(200, markup, extra_headers={"Cache-Control": "no-store"})
 

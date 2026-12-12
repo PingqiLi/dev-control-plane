@@ -113,3 +113,28 @@ def test_wire_contract_matches_declared_render_parameters():
         assert FIELDS[name] == set(inspect.signature(_RENDER[name]).parameters)
     assert FIELDS["detail"] == (set(inspect.signature(render_task_details_html).parameters)
                                 - {"navigation"}) | {"tasks_by_id", "goal_catalog"}
+
+
+def test_project_config_and_operations_only_send_display_fields():
+    project = {"project_id": "demo", "config": {
+        "remote_backup": {"url": "private"}, "plugin": {"arbitrary": "private"},
+        "verify": {"commands": [{"name": "lint", "cmd": ["/private/check", "private"], "cwd": "private"}]},
+        "review": {"pre_land": {"mode": "gated", "instructions": "private"}},
+        "merge": {"local_only": True, "hook": "private"},
+    }}
+    operation = {"state": "running", "payload": {"task_id": "T", "raw": "private"},
+                 "authority": {"principal": "private", "task_session_at_submit": {"thread": "thread"}},
+                 "result": {"steps": [{"tail_excerpt": "private"}], "merge": {"commit_subject": "Reviewed"}}}
+    wire = request_for("board", dict(active_project=project, projects=[project], operations=[operation]))["data"]
+    assert "private" not in json.dumps(wire)
+    assert wire["active_project"] == wire["projects"][0]
+    assert wire["active_project"]["config"]["verify"]["commands"] == [{"name": "lint", "cmd": ["check"]}]
+    assert wire["operations"][0]["result"]["merge"]["commit_subject"] == "Reviewed"
+    assert "private" in json.dumps(project) and "private" in json.dumps(operation)
+
+
+def test_settings_retain_public_execution_profiles_without_raw_project_config():
+    public = {"sections": {"execution": {"harnesses": {"value": {"worker": {"family": "local"}}}}}}
+    assert request_for("settings", {"data": public})["data"]["data"] == public
+    raw = {"config": {"harnesses": {"worker": {"cmd": ["private"]}}}}
+    assert "private" not in json.dumps(request_for("board", {"active_project": raw}))

@@ -21,7 +21,7 @@ _FIELDS = {
 FIELDS = {key: frozenset(value.split()) for key, value in _FIELDS.items()}
 _PRIVATE = re.compile(r"(?:^|[_-])(?:token|secret|password|passwd|credential|credentials|authorization|cookie|api[_-]?key|private[_-]?key)$", re.I)
 _OMIT = {"headers", "env", "environment", "repo_path", "source_repo_path", "db_path",
-         "auth_config", "auth", "webhook_secrets", "harnesses", "argv"}
+         "auth_config", "auth", "webhook_secrets", "argv"}
 
 
 class RPCError(Exception):
@@ -54,6 +54,63 @@ def _display(value):
     return value
 
 
+def _pick(record, names):
+    if not isinstance(record, dict):
+        return {}
+    return {name: record[name] for name in names.split() if name in record}
+
+
+def _project(project):
+    """Forward only the configuration used by navigation, forms and delivery labels."""
+    if not project:
+        return project
+    result = _pick(project, "project_id provider repository_slug default_branch adapter state ui_summary "
+                            "ui_logo_url has_compound_content")
+    config = project.get("config") or {}
+    display = _pick(config, "delivery_mode task_display_prefixes milestone_views")
+    for section, names in (
+        ("merge", "local_only migration_prefixes frozen_migration_prefixes serialized_path_prefixes target_branch"),
+        ("compound", "enabled"),
+        ("github_sync", "auto_close_on_complete"),
+        ("goal_catalog", "scoring progress_mode gate_scope_labels gate_track_label non_gate_labels "
+                         "stage_labels require_track_label require_category_label"),
+    ):
+        if config.get(section):
+            display[section] = _pick(config[section], names)
+            if section == "goal_catalog" and not display[section]:
+                display[section]["enabled"] = True
+    verify = config.get("verify") or {}
+    display["verify"] = _pick(verify, "migration_prefixes")
+    display["verify"]["commands"] = [_pick(cmd, "name cmd") for cmd in verify.get("commands", [])]
+    pre = _pick(config.get("review"), "pre_land")
+    display["review"] = {"pre_land": _pick(pre.get("pre_land"), "mode")}
+    return {**result, "config": display}
+
+
+def _operation(operation):
+    row = _pick(operation, "operation_id aggregate_key kind state lock_key worker_id attempt_worker "
+                           "attempt_started created_at updated_at error")
+    row["payload"] = _pick(operation.get("payload"), "task_id commit_sha commit_message changed_files")
+    result = operation.get("result") or {}
+    row["result"] = _pick(result, "ci_mode")
+    row["result"]["merge"] = _pick(result.get("merge"), "commit_subject")
+    row["result"]["catalog_governance"] = _pick(result.get("catalog_governance"), "authorized reason")
+    attestation = result.get("skip_ci_attestation") or {}
+    row["result"]["skip_ci_attestation"] = {"prior_verify": _pick(attestation.get("prior_verify"), "status")}
+    session = (operation.get("authority") or {}).get("task_session_at_submit")
+    if session:
+        row["authority"] = {"task_session_at_submit": _pick(session, "current harness thread")}
+    return row
+
+
 def request_for(method, data):
     validate(method, data)
+    if method in ("board", "live"):
+        data = dict(data)
+        if "active_project" in data:
+            data["active_project"] = _project(data["active_project"])
+        if "projects" in data:
+            data["projects"] = [_project(p) for p in data["projects"]]
+        if "operations" in data:
+            data["operations"] = [_operation(o) for o in data["operations"]]
     return {"protocol": PROTOCOL, "method": method, "data": _display(data)}

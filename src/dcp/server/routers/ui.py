@@ -15,15 +15,10 @@ from ...pipeline.compound import build_compound_global_overview, collect_compoun
 from ...pipeline.compound.state import load_compound_state
 from ...pipeline.patrol import board_health, index_patrol_findings_by_task
 from ..ui import (
-    ASSETS,
-    asset_url,
     _build_lease_acquired_map,
     _project_task_ui,
-    build_live_board_state,
     project_logo_url,
     render_board_page,
-    render_compound_inner_html,
-    render_task_details_html,
     resolve_project_logo,
 )
 from ..ui.a2a import browser_message
@@ -31,7 +26,7 @@ from ..ui.board import _classify_board_tasks, _extract_preland_by_tid, board_blo
 from ..ui.common import inbox_count
 from ..ui.details import is_pre_land_review_enabled
 from ..ui.scorecard import is_scored_goal_catalog
-from ..ui.task_tree import GoalNavigation
+from ..ui_client import UIClient
 from .base import HttpResponse
 
 
@@ -78,6 +73,7 @@ def _sanitize_browser_task_response(resp: HttpResponse) -> HttpResponse:
 class UiRouterMixin:
     """Handlers for `/`, `/ui/...`, and `/ui/api/...` endpoints."""
 
+    ui_renderer: UIClient
     auth: Any
     db: Any
     github: Any
@@ -102,12 +98,12 @@ class UiRouterMixin:
             "id": "/", "start_url": "/", "scope": "/", "display": "standalone",
             "name": "DCP TaskBoard", "short_name": "TaskBoard",
             "theme_color": "#171a21", "background_color": "#fafafb",
-            "icons": [{"src": asset_url("apple-touch-icon.png"), "sizes": "180x180", "type": "image/png"}],
+            "icons": [{"src": self.ui_renderer.asset_url("apple-touch-icon.png"), "sizes": "180x180", "type": "image/png"}],
         }
         return HttpResponse.asset("application/manifest+json", json.dumps(manifest))
 
     def _handle_ui_asset(self, params, raw_body, headers, query) -> HttpResponse:
-        asset = ASSETS[params["name"]]
+        asset = self.ui_renderer.asset(params["name"], query.get("v"))
         return HttpResponse.public_asset(asset, query.get("v"), headers.get("if-none-match", ""))
 
     def _handle_ui_project_logo(self, params, raw_body, headers, query) -> HttpResponse:
@@ -180,7 +176,8 @@ class UiRouterMixin:
         acceptance_status = self._acceptance_status_dict(pid, task_records)  # type: ignore[attr-defined]
         pre_land_status = self._pre_land_status_dict(pid, limit=30, include_queue=True)  # type: ignore[attr-defined]
         patrol_enabled = patrol_state["enabled"]
-        snapshot = build_live_board_state(
+        snapshot = self.ui_renderer.render(
+            "live",
             active_project=active_proj,
             tasks=tasks_list,
             progress=progress_data,
@@ -220,7 +217,9 @@ class UiRouterMixin:
         active_pid = str(query.get("active_pid") or "").strip()
         if active_pid not in pids:
             active_pid = pids[0] if pids else ""
-        fragment = render_compound_inner_html(overview, active_pid=active_pid, ts_now=overview["generated_at"])
+        fragment = self.ui_renderer.render(
+            "compound", overview=overview, active_pid=active_pid, ts_now=overview["generated_at"],
+        )
         return HttpResponse(200, {**overview, "active_pid": active_pid, "html": fragment}, headers={"Cache-Control": "no-store"})
 
     def _handle_ui_compound_collect(self, params, raw_body, headers, query) -> HttpResponse:
@@ -381,7 +380,8 @@ class UiRouterMixin:
         raw_group_by = str(query.get("group_by") or query.get("group") or "status").strip().lower()
         group_by = raw_group_by if raw_group_by in ("status", "milestone", "domain") else "status"
         selected_milestone = str(query.get("milestone") or "").strip() or None
-        markup = render_board_page(
+        markup = self.ui_renderer.render(
+            "board", fallback=render_board_page,
             projects=all_projects,
             initial_view=query.get("view"),
             active_project=active_proj,
@@ -580,11 +580,11 @@ class UiRouterMixin:
             "state", "event_kind", "provider_id", "created_at", "updated_at", "subject", "last_error",
         )} for n in task_notifications]
         messages = [browser_message(m, tid) for m in self.coordination.recent_task_messages(pid, tid)]
-        html_fragment = render_task_details_html(
-            td,
+        html_fragment = self.ui_renderer.render(
+            "detail", t=td,
             active_pid=pid,
             task_state_map=task_state_map,
-            navigation=GoalNavigation(goal_cat, tasks_by_id),
+            goal_catalog=goal_cat, tasks_by_id=tasks_by_id,
             node_code_by_id=node_code_by_id,
             human_signoff_ids=signoff_ids,
             status_label=bucket_lbl,

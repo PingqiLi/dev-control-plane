@@ -64,3 +64,36 @@ for the delivery queue. Changes to the wire schema, shared helpers, privileges,
 HTTP routes, security headers or the asset name allowlist require a coordinated
 runtime upgrade. Keep UI-only releases compatible with both generations of
 browser code during the rollback window.
+
+## One-time Core integration
+
+Install a Core runtime containing the UI client in a planned service window.
+Set `DCP_UI_DIR` on the Core process to the absolute private runtime directory
+used by the supervisor. Start Core once with no active selection and verify the
+existing TaskBoard, health response, projects and workers. An unset variable
+keeps built-in rendering. Do not replace the Core installation, change its
+environment, drain the operation queue or pause projects during UI switches.
+Build subsequent candidates from the UI source directory, leaving the installed
+runtime unchanged. Use the same public origin and reverse proxy configuration.
+
+After activation, check an authenticated board, a task detail, live state and
+the CSS URL embedded in that board. Check the same operation ID, project state
+and writer epoch before and after. A failed, overloaded or incompatible renderer
+falls back to the built-in templates. Core limits concurrent external renders to
+eight, uses a two-second socket deadline and briefly bypasses a failed release.
+A fallback warning contains the render method only. Core serves fingerprinted
+assets from the checked cache even if a renderer exits. To return to built-in
+mode after multiple switches, select a known healthy release or remove the UI
+selection while publishers are stopped. Keep the cache for any remaining clients.
+
+## Isolated acceptance exercise
+
+[The integration test](../../tests/test_ui_independent_delivery.py) starts a
+loopback HTTP server, two renderer processes, a temporary Git repository and a
+real delivery worker. A controlled reviewer holds the same submission while
+the test activates B and rolls back to A. It checks the Core PID, start time,
+writer epoch, active project, original claim, running operation, CSP, old asset
+URLs and conditional requests. Releasing the reviewer completes verification
+and updates the Git tree. A separate case stops the renderer and checks built-in
+fallback, authorization, cross-origin rejection and a Core write. These checks
+do not exercise production proxy or supervisor configuration.

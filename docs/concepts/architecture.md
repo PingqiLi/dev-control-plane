@@ -14,3 +14,17 @@ A human or agent uses the CLI or TaskBoard to declare scope and claim work. Core
 | cli | Argument parsing, local and HTTP transports, operator and worker commands. |
 
 Local and remote clients address the same application contracts. Every verification backend consumes RunSpec. Project-specific behavior enters through configuration and registered adapters. The import matrix and state-write tests enforce these boundaries. [Architecture guard](../../tests/test_architecture_guard.py)
+
+## TaskBoard release boundary
+
+Core owns the browser origin, identity, authorization, CSRF checks, data reads,
+task mutations and response headers. The optional renderer receives display
+snapshots over a private, versioned Unix socket. It returns page markup, live
+board data, fragments and fingerprinted assets. It neither opens StateDB nor
+starts a worker. Core never imports a release bundle. With no selection or a
+failed render, the same routes use the built-in templates.
+
+The UI supervisor and release command have a separate lifecycle from Core.
+A switch replaces one local pointer after probing a candidate. Delivery leases
+and project state are outside this path. Shared policy and HTTP changes still
+ship with Core. See [Independent TaskBoard releases](../operations/ui-releases.md).
