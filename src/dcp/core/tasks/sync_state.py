@@ -26,6 +26,7 @@ from .models import (
     normalize_task_text,
 )
 from .path_reservations import load_project_config
+from .path_observations import discard_observations
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -624,6 +625,7 @@ class TaskSyncStateMixin:
             (state, task.escalation_reason if state == "escalated" else None,
              canonical_text(ctx), ts, project_id, task_id),
         )
+        discard_observations(conn, project_id, task_id)
         conn.execute("DELETE FROM path_leases WHERE project_id = ? AND task_id = ?", (project_id, task_id))
         if state == "done":
             self._unblock_dependents(conn, project_id, ts)

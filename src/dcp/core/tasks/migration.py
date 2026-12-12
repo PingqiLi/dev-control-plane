@@ -10,6 +10,7 @@ from typing import Any
 from ..review_policy import review_post_land_cfg
 from ..errors import ConflictError, NotFoundError, ValidationError
 from ..schema import canonical_text, check_text, loads_strict_json
+from .path_observations import discard_observations
 from .models import (
     MAX_EXPLICIT_SEQ_JUMP,
     MAX_LOCAL_TASK_NUMBER,
@@ -22,6 +23,25 @@ from .models import (
     parse_semantic_local_task_id,
     validate_task_id,
 )
+
+
+def _detach_paths(conn, project_id, clean_old, clean_new):
+    # A renamed worktree binding must submit a new snapshot.
+    discard_observations(conn, project_id, clean_old)
+    discard_observations(conn, project_id, clean_new)
+    # Preserve FK integrity on path_leases (no ON UPDATE CASCADE in schema):
+    # snapshot + delete old leases, rekey tasks row, then re-insert leases under new_task_id.
+    leases = conn.execute(
+        "SELECT path_prefix, owner_thread, acquired_at FROM path_leases "
+        "WHERE project_id = ? AND task_id = ? ORDER BY path_prefix ASC",
+        (project_id, clean_old),
+    ).fetchall()
+    if leases:
+        conn.execute(
+            "DELETE FROM path_leases WHERE project_id = ? AND task_id = ?",
+            (project_id, clean_old),
+        )
+    return leases
 
 
 class TaskMigrationMixin:
@@ -314,19 +334,7 @@ class TaskMigrationMixin:
                 legacy_ids.append(clean_old)
             ctx["legacy_task_ids"] = legacy_ids
 
-            # Preserve FK integrity on path_leases (no ON UPDATE CASCADE in schema):
-            # snapshot + delete old leases, rekey tasks row, then re-insert leases under new_task_id.
-            leases = conn.execute(
-                "SELECT path_prefix, owner_thread, acquired_at FROM path_leases "
-                "WHERE project_id = ? AND task_id = ? ORDER BY path_prefix ASC",
-                (project_id, clean_old),
-            ).fetchall()
-            if leases:
-                conn.execute(
-                    "DELETE FROM path_leases WHERE project_id = ? AND task_id = ?",
-                    (project_id, clean_old),
-                )
-
+            leases = _detach_paths(conn, project_id, clean_old, clean_new)
             conn.execute(
                 "UPDATE tasks SET task_id = ?, context_json = ?, local_number = ?, updated_at = ? "
                 "WHERE project_id = ? AND task_id = ?",

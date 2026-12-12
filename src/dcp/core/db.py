@@ -7,9 +7,8 @@
 - `cas_pins` tracks ALL CAS references (including verification step stdout/stderr logs).
 - `merge_intents` records durable intent before ref mutation for crash recovery.
 - `schedules` supports built-in periodic tasks (e.g. 300s GitHub discovery fallback).
-- `tasks` & `path_leases` provide the deterministic multi-agent blackboard.
-- `prune_terminal` cleans old events, event_dedup, operations, attempts, verification_runs,
-  failed rows, and sweeps unpinned CAS under an enforced byte quota (`cas_max_bytes`).
+- Task plans, leases and advisory reports use separate records.
+- `prune_terminal` cleans terminal rows and sweeps unpinned CAS under `cas_max_bytes`.
 """
 
 from __future__ import annotations
@@ -40,6 +39,7 @@ APPLICATION_ID = 0x44435032  # "DCP2"
 INLINE_THRESHOLD_BYTES = 2048
 DEFAULT_CAS_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB default CAS quota
 
+PATH_OBSERVATIONS = "task.path_observations"
 PRE_LAND_QUEUE = "pre_land_review_queue"
 PRE_LAND_REPORT = "pre_land_review"
 PRE_LAND_ATTEMPT = "pre_land_review_attempt"

@@ -11,6 +11,7 @@ from sqlite3 import Connection
 import uuid
 from typing import Any
 
+from ..policy import resolve_path_mode
 from ..review_policy import review_pre_land_cfg
 from ..errors import ConflictError, NotFoundError, StaleClaimError, ValidationError
 from ..projects import ProjectRegistry
@@ -48,7 +49,8 @@ from .models import (
     normalize_owned_paths,
     resolve_shared_non_exclusive_paths,
 )
-from .path_reservations import _PathReservations
+from .path_reservations import _PathReservations, load_project_config
+from .path_observations import discard_observations, invalidate_observations
 from .selection import goal_critical, rank_candidates
 from . import scheduling
 from .path_scope import find_paths_outside_owned, resolve_path_scope_policy
@@ -150,6 +152,7 @@ def _resolve_selected_decision_option(
 def _release_all_paths(conn, project_id, task_id, ts):
     from ..coordination import CoordinationStore
 
+    discard_observations(conn, project_id, task_id)
     conn.execute("DELETE FROM path_leases WHERE project_id = ? AND task_id = ?", (project_id, task_id))
     CoordinationStore.notify_released(conn, project_id, task_id, ts)
 
@@ -593,6 +596,7 @@ class TaskLeasesMixin:
                     "WHERE project_id = ? AND task_id = ? AND state = 'ready'",
                     (owner_thread, claim_token, lease_until, canonical_text(ctx), ts, project_id, task_id),
                 )
+                discard_observations(conn, project_id, task_id)
                 reservations.write_leases(conn, project_id, task_id, owner_thread, task.owned_paths, ts)
                 updated = conn.execute(
                     "SELECT * FROM tasks WHERE project_id = ? AND task_id = ?",
@@ -647,6 +651,9 @@ class TaskLeasesMixin:
             )
             if not can_transition("heartbeat", task.state) or not holds_claim or task.claim_token != claim_token:
                 raise StaleClaimError(f"stale or mismatched claim_token for {project_id}/{task_id}")
+            if (task.claim_lease_until is not None and task.claim_lease_until <= ts
+                    and resolve_path_mode(load_project_config(conn, project_id)) == "adaptive"):
+                raise StaleClaimError(f"task claim expired for {project_id}/{task_id}")
             updated = conn.execute(
                 "UPDATE tasks SET claim_lease_until = ?, updated_at = ?, "
                 "context_json = json_set(context_json, '$.last_heartbeat_at', ?) "
@@ -744,6 +751,7 @@ class TaskLeasesMixin:
 
             ctx = dict(cur.context)
             ctx["released_claim_paths"] = [*ctx.get("released_claim_paths", ()), *released]
+            invalidate_observations(conn, project_id, task_id, ts)
             # Surrender changes only this claim. Neither revise the task nor
             # acknowledge an unrelated change made by another author.
             conn.execute(

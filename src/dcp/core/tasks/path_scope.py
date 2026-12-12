@@ -1,14 +1,7 @@
-"""Declarative path-scope policy for zero-friction sibling splits, standalone tests, and hotspot guidance.
+"""Task path policy for explicit scopes, legacy split exceptions and opt-in coordination.
 
-Keeps exclusive path-lease boundaries strict for modifying/deleting existing files, while
-removing ceremony when an agent:
-1. Extracts cohesive code from an owned file into a brand-new sibling module in the same
-   directory or a matching `<stem>/` subpackage; or
-2. Adds a brand-new standalone test file under configured test prefixes (default `tests/`).
-
-Auto-allowance is fail-closed: it applies ONLY to paths verified as newly added against
-the diff base, never crosses protected paths (migrations / goal catalog), and never
-overlaps another active task's exclusive lease or exact reserved path.
+Only trusted delivery diffs can authorize changes. A worktree report uses the
+same path rules to identify risks early, but it never proves what was changed.
 """
 
 from __future__ import annotations
@@ -18,10 +11,21 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..policy import resolve_protected_paths
+from ..policy import resolve_path_mode, resolve_protected_paths
 from .models import is_shared_non_exclusive_path, normalize_owned_paths, paths_overlap
 
 DEFAULT_NEW_TEST_PREFIXES: tuple[str, ...] = ("tests",)
+
+
+# Enable only when Land, including the worker and final write, supports
+# retrying blocked deliveries. A manifest cannot advertise unsupported behavior.
+ADAPTIVE_DELIVERY_ENABLED = False
+
+
+def path_capabilities(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    mode = resolve_path_mode(config)
+    return {"mode": mode, "observations": mode == "adaptive",
+            "automatic_delivery": mode == "adaptive" and ADAPTIVE_DELIVERY_ENABLED}
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,8 @@ class PathScopePolicy:
     allow_new_test_files: bool = True
     new_test_prefixes: tuple[str, ...] = DEFAULT_NEW_TEST_PREFIXES
     protected_paths: tuple[str, ...] = ()
+    mode: str = "legacy"
+    adaptive_paths: tuple[str, ...] | None = None
 
 
 def _norm_rel(path: str) -> str:
@@ -67,11 +73,19 @@ def resolve_path_scope_policy(project_config: Mapping[str, Any] | None) -> PathS
         prefixes = normalize_owned_paths([p for p in raw_prefixes if isinstance(p, str) and p.strip()])
     else:
         prefixes = DEFAULT_NEW_TEST_PREFIXES
+    mode = resolve_path_mode(cfg)
+    protected = list(resolve_protected_paths(cfg))
+    if mode == "adaptive":
+        for key in ("serialized_path_prefixes", "frozen_migration_prefixes"):
+            values = cfg.get("merge", {}).get(key) or ()
+            protected.extend(normalize_owned_paths([values] if isinstance(values, str) else values))
     return PathScopePolicy(
         allow_new_sibling_splits=allow_splits,
         allow_new_test_files=allow_tests,
         new_test_prefixes=prefixes,
-        protected_paths=resolve_protected_paths(cfg),
+        protected_paths=tuple(dict.fromkeys(protected)),
+        mode=mode,
+        adaptive_paths=normalize_owned_paths(tasks["adaptive_paths"]) if "adaptive_paths" in tasks else None,
     )
 
 
@@ -112,6 +126,34 @@ def is_new_test_path(candidate: str, test_prefixes: Iterable[str]) -> bool:
     return False
 
 
+def sensitive_path(path: str, policy: PathScopePolicy) -> bool:
+    if any(paths_overlap(path, prefix) for prefix in policy.protected_paths):
+        return True
+    if policy.mode != "adaptive":
+        return False
+    parts = PurePosixPath(path).parts
+    return (not parts or path.startswith(".") or path.startswith("/") or "\\" in path or ".." in parts
+            or parts[-1] in {"conftest.py", "__init__.py", "pytest.ini", "tox.ini", "setup.cfg",
+                             "pyproject.toml", "Jenkinsfile", "azure-pipelines.yml", "bitbucket-pipelines.yml"})
+
+
+def requires_path_declaration(path: str, policy: PathScopePolicy, *, added: bool) -> bool:
+    """Protected or high-impact files cannot obtain permission from discovery."""
+    if sensitive_path(path, policy):
+        return True
+    if policy.mode != "adaptive":
+        return False
+    if policy.adaptive_paths is not None and not is_shared_non_exclusive_path(
+        path, shared_patterns=policy.adaptive_paths
+    ):
+        return True
+    if not added:
+        return False
+    if is_new_test_path(path, policy.new_test_prefixes):
+        return not policy.allow_new_test_files
+    return not policy.allow_new_sibling_splits
+
+
 def is_allowed_new_split_or_test_path(
     candidate: str,
     owned_paths: Iterable[str],
@@ -124,12 +166,14 @@ def is_allowed_new_split_or_test_path(
     cand = _norm_rel(candidate)
     if not cand:
         return False
-    if any(paths_overlap(cand, protected) for protected in policy.protected_paths):
+    if policy.mode in ("strict", "read_only") or requires_path_declaration(candidate, policy, added=True):
         return False
     if any(paths_overlap(cand, held) for held in other_exclusive_paths):
         return False
     if any(_norm_rel(held) == cand for held in other_shared_paths):
         return False
+    if policy.mode == "adaptive" and ADAPTIVE_DELIVERY_ENABLED:
+        return True
     if policy.allow_new_test_files and is_new_test_path(cand, policy.new_test_prefixes):
         return True
     if policy.allow_new_sibling_splits and is_sibling_split_path(cand, owned_paths):
@@ -148,7 +192,9 @@ def find_paths_outside_owned(
 ) -> list[str]:
     """Return changes outside every declared subtree (and auto-allowed new split/test paths), in input order."""
     owned = tuple(owned_paths)
-    if not owned:
+    if policy is not None and policy.mode == "read_only":
+        return list(changed_paths)
+    if not owned and (policy is None or policy.mode == "legacy"):
         # Historical tasks without a plan can deliver ordinary paths, but
         # absence of a declaration never authorizes a protected subtree.
         protected = policy.protected_paths if policy else ()
@@ -159,6 +205,10 @@ def find_paths_outside_owned(
     outside: list[str] = []
     for path in changed_paths:
         if is_shared_non_exclusive_path(path, shared_patterns=owned):
+            continue
+        if (policy is not None and policy.mode == "adaptive" and ADAPTIVE_DELIVERY_ENABLED
+                and _norm_rel(path) not in added_norm and not requires_path_declaration(path, policy, added=False)
+                and not any(paths_overlap(path, held) for held in other_excl)):
             continue
         if (
             policy is not None

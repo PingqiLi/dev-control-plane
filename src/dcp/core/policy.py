@@ -45,6 +45,16 @@ def resolve_protected_paths(config):
     return tuple(dict.fromkeys(paths))
 
 
+def resolve_path_mode(config):
+    """Resolve task path permissions from the registered project alone."""
+    tasks = (config or {}).get("tasks", {})
+    require(isinstance(tasks, Mapping), "tasks must be a mapping")
+    mode = tasks.get("path_mode", "legacy")
+    require(mode in ("legacy", "strict", "read_only", "adaptive"),
+            "tasks.path_mode must be legacy, strict, read_only or adaptive")
+    return mode
+
+
 def validate_policy(config, provider, adapter):
     require("pytest_tmpfs_size" not in config, "pytest_tmpfs_size has been removed; use verify.tmpfs_size")
     validate_harnesses(config.get("harnesses", {}))
@@ -54,6 +64,17 @@ def validate_policy(config, provider, adapter):
             require(isinstance(config[key], dict), f"{key} must be a mapping")
     delivery_mode_for(provider, config)
     resolve_protected_paths(config)
+    resolve_path_mode(config)
+    tasks = config.get("tasks", {})
+    for switch in ("allow_new_sibling_splits", "allow_new_test_files"):
+        if switch in tasks:
+            require(type(tasks[switch]) is bool, f"tasks.{switch} must be a boolean")
+    if "adaptive_paths" in tasks:
+        roots = tasks["adaptive_paths"]
+        require(isinstance(roots, list), "tasks.adaptive_paths must be a list")
+        for path in roots:
+            path = check_safe_relpath(path, "tasks.adaptive_paths")
+            require(not any(c in path for c in "*?[\\"), "tasks.adaptive_paths must contain literal paths")
     if "verify" in config:
         validate_verify(config["verify"], generic=adapter == "generic.v1")
     if "mode" in review:

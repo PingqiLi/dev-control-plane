@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .db import StateDB
+from .db import PATH_OBSERVATIONS, StateDB
 from .engine import OperationEngine
 from .errors import ConflictError, NotFoundError, ValidationError
 from .policy import validate_policy
@@ -719,6 +719,12 @@ class ProjectRegistry:
                 or existing["repository_id"] != spec.repository_id
             ):
                 raise ConflictError("cannot change immutable repository identity of registered project")
+            # Changing coordination policy invalidates old observations. Preserve
+            # revision ordering across a rollback without keeping old payloads.
+            old = self._row_to_project(existing).spec.config
+            if any(old.get(k) != eff_config.get(k) for k in ("tasks", "merge", "protected_paths", "goal_catalog")):
+                conn.execute("UPDATE kv_state SET version=version+1, value_inline='{}', value_cas_sha256=NULL, "
+                             "updated_at=? WHERE project_id=? AND namespace=?", (ts, spec.project_id, PATH_OBSERVATIONS))
             # Even two updates within the same clock tick need distinct CAS versions.
             ts = max(ts, math.nextafter(existing["updated_at"], math.inf))
             conn.execute(

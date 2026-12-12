@@ -23,6 +23,33 @@ Register a TOML or JSON manifest. Start from the [generic multi-lane template](.
 
 Run `dcp project lint project.toml` before registration. Inspect the effective policy for a specific diff with `dcp project explain --files src/example.py --json`.
 
+## Task path coordination
+
+The registered project selects a `[tasks]` policy. A task may omit paths at creation. A literal `.` declares the whole repository and normally excludes other writers. An empty plan alone never grants that lock.
+
+| `path_mode` | Task-linked delivery |
+| --- | --- |
+| `legacy` (default) | Keep existing plans and configured new-file exceptions. Unscoped legacy tasks still check active leases and protected prefixes. |
+| `strict` | Require each changed file to be covered by an explicit file or directory declaration. An empty plan permits exploration only. |
+| `read_only` | Reject task-linked writes, even with a whole-repository declaration. |
+| `adaptive` | Accept optional worktree reports. A Core advertising `automatic_delivery` can extend ordinary changes at delivery after checking the trusted Git diff, live ownership and project rules. |
+
+For example, a project can restrict automatic expansion to specific directories.
+
+```toml
+protected_paths = ["src/release"]
+[tasks]
+path_mode = "adaptive"
+adaptive_paths = ["src", "tests"]
+shared_non_exclusive_paths = ["docs"]
+```
+
+Use literal repository-relative paths. An omitted `adaptive_paths` permits ordinary files throughout the repository. An empty list disables expansion. Protected prefixes, migration and serialized paths, the goal catalog, root dotfiles and dot-directories, CI entrypoints, shared test configuration and package initializers require an explicit declaration. Explicit declarations still respect review, verification, serialization and governance rules. Under adaptive coordination `allow_new_test_files = false` disables implicit additions under the test prefixes and `allow_new_sibling_splits = false` disables other implicit additions. Verify the service capability before relying on automatic expansion.
+
+Reports contain up to 256 files and 32 KiB per snapshot. They carry paths only, with added files marked separately. Identical reports keep their revision. Overlapping observations warn both authors when they next report. A conflicting exclusive reservation or an unauthorized file rejects the entire update. A complete empty report withdraws the author's suggestions. Missing or partial reports leave existing records intact.
+
+Observations belong to one claim generation. A release, scope edit or relevant project policy change invalidates the snapshot for refresh. Expired and replaced claims cannot supply evidence. Switching to a stricter mode leaves the task plan and explicit locks intact. The next delivery evaluates the current policy, regardless of the earlier report.
+
 ## Client profile and checkout
 
 `.dcp.toml` identifies the registered project in a checkout. A separate client profile selects Core. For example, save the following as `~/.config/dcp/client.toml` and supply the token via the named environment variable.

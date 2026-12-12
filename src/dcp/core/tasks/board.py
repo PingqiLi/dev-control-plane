@@ -30,6 +30,7 @@ from .fsm import (
 )
 from .leases import TaskLeasesMixin
 from .path_reservations import load_project_config, replace_task_paths
+from .path_observations import PathObservationMixin
 from .migration import TaskMigrationMixin
 from .models import (
     MAX_EXPLICIT_SEQ_JUMP,
@@ -148,11 +149,8 @@ class _ConsolidationGroup:
 
 
 class TaskBoard(
-    TaskBoardViewsMixin,
-    TaskCasBodyMixin,
-    TaskSyncStateMixin,
-    TaskMigrationMixin,
-    TaskLeasesMixin,
+    TaskBoardViewsMixin, TaskCasBodyMixin, TaskSyncStateMixin,
+    TaskMigrationMixin, TaskLeasesMixin, PathObservationMixin,
 ):
     """Project-scoped deterministic Task DAG + path lease manager."""
 

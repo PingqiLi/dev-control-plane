@@ -15,7 +15,7 @@ from .models import (
     TaskRecord, active_delivery_fence, is_shared_non_exclusive_path, paths_overlap, remaining_claim_paths,
     resolve_shared_non_exclusive_paths,
 )
-from .path_scope import find_paths_outside_owned, resolve_path_scope_policy
+from .path_scope import find_paths_outside_owned, resolve_path_scope_policy, sensitive_path
 
 
 def load_project_config(conn: Connection, project_id: str) -> dict[str, Any]:
@@ -27,6 +27,12 @@ def load_project_config(conn: Connection, project_id: str) -> dict[str, Any]:
         return {}
     config = stored.get("config", stored)
     return config if isinstance(config, dict) else {}
+
+
+def delivery_conflict(conflict):
+    path, held, holder, _ = conflict
+    return {"path": path, "held_path": held, "holder_path": held, "holder_task_id": holder,
+            "reason": "path_lease_conflict", "next_action": "Wait for release and retry land."}
 
 
 class PathConflictError(DetailedConflictError):
@@ -52,6 +58,7 @@ class _PathReservations:
         ts = time.time() if now is None else now
         self.config = load_project_config(conn, project_id)
         self.patterns, self.protected = resolve_shared_non_exclusive_paths(self.config)
+        self.policy = resolve_path_scope_policy(self.config)
         self.exclusive: dict[str, tuple[str, str]] = {}
         self.shared: dict[str, tuple[str, str]] = {}
         for held in conn.execute(
@@ -86,7 +93,8 @@ class _PathReservations:
             self.reserve(paths, owner["task_id"], owner["owner_thread"])
 
     def is_shared(self, path: str) -> bool:
-        return is_shared_non_exclusive_path(path, shared_patterns=self.patterns, protected_paths=self.protected)
+        return (is_shared_non_exclusive_path(path, shared_patterns=self.patterns)
+                and not sensitive_path(path, self.policy))
 
     def reserve(self, paths: Iterable[str], task_id: str, owner: str) -> None:
         for path in paths:
@@ -105,7 +113,7 @@ class _PathReservations:
     def validate_delivery(self, task: TaskRecord, changed: tuple[str, ...], added: tuple[str, ...]) -> dict:
         """Check permission and live occupancy separately, then return the extra fence reservations."""
         owned = task.delivery_scope or ()
-        policy = resolve_path_scope_policy(self.config)
+        policy = self.policy
         outside = find_paths_outside_owned(
             changed, owned, added_paths=added, policy=policy,
             other_exclusive_paths=self.exclusive, other_shared_paths=self.shared,
@@ -122,9 +130,14 @@ class _PathReservations:
             raise DetailedConflictError(
                 f"{prefix}path lease conflict: '{path}' overlaps '{held}' held by task {holder}. "
                 "Wait for release and retry land.",
-                {"path": path, "holder_path": held, "holder_task_id": holder},
+                delivery_conflict(conflict),
             )
         if outside:
+            if policy.mode == "read_only":
+                raise ConflictError(f"read_only project prohibits task delivery for {label}")
+            if policy.mode in ("strict", "adaptive"):
+                raise ConflictError(f"paths outside owned_paths for {label}: {', '.join(outside)}. "
+                                    "Review project policy and update the task scope before landing.")
             if not owned:
                 raise ConflictError(f"protected paths require explicit owned_paths for {label}: "
                                     f"{', '.join(outside)}. Update the task scope before landing.")
@@ -186,6 +199,9 @@ def replace_task_paths(
     )
 
     if paths != task.owned_paths:
+        from .path_observations import invalidate_observations
+
+        invalidate_observations(conn, *key, ts)
         conn.execute("UPDATE tasks SET owned_paths_json = ? WHERE project_id = ? AND task_id = ?",
                      (canonical_text(paths), *key))
     if "released_claim_paths" in ctx:
