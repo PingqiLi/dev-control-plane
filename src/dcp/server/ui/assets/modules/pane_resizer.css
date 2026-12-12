@@ -1,0 +1,122 @@
+/* Resizable Left Sidebar & Right Task Inspector Drawer (Strict CSP, Light & Dark, Domain-neutral)
+ * Auto-appended into settings.css by static.py after app.css and settings.css. */
+
+.pane-resizer {
+  display: none;
+}
+
+@media (min-width: 960px) {
+  .app-shell {
+    grid-template-columns: var(--sidebar-w, 224px) minmax(0, 1fr);
+  }
+  body[data-inspector-open="1"] .app-shell {
+    grid-template-columns: var(--sidebar-w, 224px) minmax(0, 1fr) var(--inspector-w, clamp(380px, 30vw, 464px));
+  }
+  .app-sidebar {
+    position: relative;
+    min-width: 0;
+  }
+  body[data-inspector-open="1"] .inspector-pane {
+    position: relative;
+  }
+  html body[data-inspector-open="1"] .board-stale-banner {
+    right: calc(var(--inspector-w, min(460px, 44vw)) + 20px);
+  }
+
+  .pane-resizer {
+    display: block;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    z-index: 60;
+    cursor: col-resize;
+    touch-action: none;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    margin: 0;
+  }
+  .pane-resizer-sidebar {
+    right: 0;
+  }
+  .pane-resizer-inspector {
+    left: 0;
+  }
+  .pane-resizer::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: transparent;
+    transition: background-color 120ms ease, box-shadow 120ms ease;
+  }
+  .pane-resizer-sidebar::after {
+    right: 0;
+  }
+  .pane-resizer-inspector::after {
+    left: 0;
+  }
+  .pane-resizer:hover::after,
+  .pane-resizer:focus-visible::after,
+  .pane-resizer.is-dragging::after {
+    background: var(--accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+  .pane-resizer:focus-visible {
+    outline: none;
+  }
+
+  body.is-pane-resizing,
+  body.is-pane-resizing * {
+    cursor: col-resize !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+  }
+  body.is-pane-resizing iframe {
+    pointer-events: none;
+  }
+}
+
+/* Overlay Inspector Mode: 960px..1319px (all layouts) */
+@media (min-width: 960px) and (max-width: 1319px) {
+  body[data-inspector-open="1"] .app-shell {
+    grid-template-columns: var(--sidebar-w, 224px) minmax(0, 1fr);
+  }
+  body[data-inspector-open="1"] .inspector-pane {
+    position: fixed;
+    top: var(--topbar-height, 50px);
+    right: 0;
+    bottom: 0;
+    height: auto;
+    max-height: calc(100dvh - var(--topbar-height, 50px));
+    width: var(--inspector-w, min(440px, 82vw));
+  }
+  html body[data-layout="dag"][data-inspector-open="1"] .dag-tray,
+  html body[data-layout="dag"][data-inspector-open="1"] .dag-toolbar {
+    margin-right: var(--inspector-w, min(440px, 82vw));
+  }
+  html body[data-layout="dag"][data-inspector-open="1"] .dag-minimap {
+    right: calc(var(--inspector-w, min(440px, 82vw)) + 12px);
+  }
+  html body[data-layout="dag"][data-inspector-open="1"] .dag-legend {
+    max-width: calc(100% - var(--inspector-w, min(440px, 82vw)) - 216px);
+  }
+}
+
+/* Overlay Inspector Mode: 1320px..1679px in 4-column Kanban board layout */
+@media (min-width: 1320px) and (max-width: 1679px) {
+  body[data-layout="board"][data-inspector-open="1"] .app-shell {
+    grid-template-columns: var(--sidebar-w, 224px) minmax(0, 1fr);
+  }
+  body[data-layout="board"][data-inspector-open="1"] .inspector-pane {
+    position: fixed;
+    top: var(--topbar-height, 50px);
+    right: 0;
+    bottom: 0;
+    height: auto;
+    max-height: calc(100dvh - var(--topbar-height, 50px));
+    width: var(--inspector-w, min(456px, 34vw));
+  }
+}
