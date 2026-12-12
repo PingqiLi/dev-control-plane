@@ -1,6 +1,7 @@
 """Replay the same task state through HTTP, the CLI and the independent reviewer."""
 import json
 import shlex
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -202,6 +203,7 @@ def test_legacy_commit_and_live_context_refer_to_same_rejection(app):
 
 def test_unchanged_ordinary_author_request_never_fetches_more_review_data(app, monkeypatch, capsys):
     from dcp.cli.client import _LocalAppClient
+    monkeypatch.chdir(app.db.path.parent)
     calls = []
     original = _LocalAppClient.request
 
@@ -212,7 +214,15 @@ def test_unchanged_ordinary_author_request_never_fetches_more_review_data(app, m
     monkeypatch.setattr(_LocalAppClient, "request", capture)
     plain = cli(app, capsys)
     assert "open_findings" not in plain and "optional_rebuttal" not in plain
-    assert calls == [("GET", "/v1/projects/demo/tasks/T/context?view=author&paths=lean")]
+    # This reader has no binding to the active author. Inspecting the task
+    # must remain one read and must not spend the author's presentation budget.
+    (method, url), = calls
+    target = urlsplit(url)
+    assert method == "GET" and target.path == "/v1/projects/demo/tasks/T/context"
+    assert parse_qs(target.query, keep_blank_values=True) == {
+        "view": ["author"], "paths": ["lean"], "read_intent": ["preview"],
+    }
+    assert app.tasks.get("demo", "T").claim_token not in url
 
 
 def test_pre_land_and_post_land_use_same_round_after_live_rejection_and_infra_retry(tmp_path):
