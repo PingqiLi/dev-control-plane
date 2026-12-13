@@ -107,7 +107,8 @@ def build_worker_prompt(
         )
 
     compound_line = (
-        "\n   - 上下文含 `compound_lessons` 时，动手前核对 `mechanism`/`check` 并在提交前逐条落实。"
+        "\n   - 动手前核对 `compound_lessons` 并扫一眼 `compound_mount.catalog`（相关卡直接读对应文档）；"
+        "若审查打回返工，同单补齐回归测试，跨模块契约坑或 >=2 轮返工顺手更新/新增经验卡。"
         if has_compound
         else ""
     )
@@ -346,7 +347,8 @@ def build_goal_prompt(
         land_cmd = f"dcp land --project {pid} --task <TASK_ID> --commit HEAD --wait"
 
     compound_line = (
-        "\n- 知识沉淀：上下文含 `compound_lessons` 时，实施前核对 `mechanism`/`check` 并在提交前落实。"
+        "\n- 知识沉淀：实施前核对 `compound_lessons` 并扫读 `compound_mount.catalog` 按需查阅文档；"
+        "审查打回返工时同单补齐回归测试，跨模块契约坑或 >=2 轮返工顺手沉淀经验卡。"
         if has_compound
         else ""
     )

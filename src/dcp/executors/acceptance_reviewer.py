@@ -1928,7 +1928,7 @@ def run_per_task_reviewers_parallel(
     author_model_review_prompts: dict[str, str] | None = None,
     deadline_monotonic: float | None = None,
     per_attempt_timeout_cap_sec: float | None = None,
-    first_pass: FirstPassPlan | None = None,
+    first_pass: FirstPassPlan | None = None, solution_catalog_lines: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run event-driven concurrent read-only reviews with optional smart cohort coalescing,
     checkpoint resume, zero-barrier immediate failover, in-run circuit breaker, transient retry,
@@ -2190,7 +2190,7 @@ def run_per_task_reviewers_parallel(
             mechanical_checks=mechanical_checks,
             semantic_bucket_prefixes=semantic_bucket_prefixes,
             author_model_review_prompts=author_model_review_prompts,
-            min_reject_confidence=min_reject_confidence,
+            min_reject_confidence=min_reject_confidence, solution_catalog_lines=solution_catalog_lines,
         )
         prompt_cache[key] = p
         return p
@@ -3715,6 +3715,7 @@ def run_pre_land_candidate_review(
     *, task_packet: dict[str, Any], base_sha: str, head_sha: str,
     candidate_tree_oid: str, workdir: Path, project_config: dict[str, Any] | None = None,
     cancel_event: threading.Event | None = None, on_reviewer_call: Callable[[], Any] | None = None,
+    solution_catalog_lines: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Review the pinned candidate with the same baseline selection as batch acceptance."""
     for name, oid in (("base_sha", base_sha), ("head_sha", head_sha), ("candidate_tree_oid", candidate_tree_oid)):
@@ -3780,6 +3781,7 @@ def run_pre_land_candidate_review(
         escalating_preferred_order=policy["escalating_preferred_order"],
         rubric_file_content=rubric_text, project_rubric_notes=policy["rubric_notes"],
         author_model_review_prompts=policy["author_model_review_prompts"],
+        solution_catalog_lines=solution_catalog_lines,
         max_transient_retries=policy["max_transient_retries"], transient_retry_delay_sec=policy["transient_retry_delay_sec"],
         deadline_monotonic=deadline, per_attempt_timeout_cap_sec=per_attempt_cap, precompute_diff_max_chars=diff_budget,
         **quorum,
@@ -4103,6 +4105,7 @@ def build_batch_acceptance_prompt(
     mechanical_checks: Sequence[dict[str, Any]] | None = None,
     author_model_review_prompts: dict[str, str] | None = None,
     min_reject_confidence: float = 0.75,
+    solution_catalog_lines: Sequence[str] | None = None,
 ) -> str:
     """Build a high-signal, community-calibrated read-only acceptance prompt (zero project hardcoding).
 
@@ -4163,6 +4166,18 @@ def build_batch_acceptance_prompt(
     if rubric_sections:
         joined = "\n\n".join(rubric_sections)
         project_rubric_xml = f"\n<project_rubric>\n{joined}\n</project_rubric>\n"
+    solution_catalog_xml = ""
+    catalog_entries = [str(line).strip() for line in (solution_catalog_lines or ()) if str(line).strip()]
+    if catalog_entries:
+        catalog_body = "\n".join(f"- {entry}" for entry in catalog_entries)
+        solution_catalog_xml = (
+            "\n<solution_catalog>\n"
+            "Active verified solution cards (past pitfalls). Scan this index against the actual diff and its callers; "
+            "read any overlapping file directly to check whether a known pitfall regressed. Keep strict quote-first "
+            "grounding — never reject without concrete code evidence:\n"
+            f"{catalog_body}\n"
+            "</solution_catalog>\n"
+        )
 
     mechanical_checks_xml = ""
     if mechanical_checks:
@@ -4198,6 +4213,7 @@ def build_batch_acceptance_prompt(
         f"- Populate `files` on every proposal with the affected repo-relative paths. Use an empty array if no path applies.\n"
         f"</anti_false_positive_rules>\n"
         f"{project_rubric_xml}"
+        f"{solution_catalog_xml}"
         f"{mechanical_checks_xml}"
         f"{prefixes_xml}"
         f"{batch_context_xml}\n"

@@ -74,6 +74,7 @@ from ...pipeline import (
     reconcile_goal_alignment,
     sync_task_completion_best_effort,
 )
+from ...pipeline.compound import compound_review_config
 from ...pipeline.github_policy import resolve_github_sync_policy
 from ...pipeline.goal_calibration import calibrate_confirmed_tasks, confirm_project_calibration, preview_project_calibration
 from ...pipeline.merge import _resolve_repo_target_head
@@ -686,6 +687,7 @@ class AcceptanceRouterMixin:
                         policy["disabled_reviewers"] = sorted(policy["profiles"])
         return {
             "review": {"post_land": policy, "pre_land": {k: pre_cfg[k] for k in _ROUTING_FIELDS if k in pre_cfg}},
+            **({"compound": compound_cfg} if (compound_cfg := compound_review_config(proj.spec.config)) else {}),
             "active_cooldowns": cooldowns,
             "downstream_tasks": downstream,
             "trigger": trigger,

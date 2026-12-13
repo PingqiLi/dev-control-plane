@@ -426,7 +426,7 @@ def test_guide_section_order_and_run_disclosure():
         assert len(re.findall(r'<p class="compound-section-desc">[^<]+</p>', panel)) == 5
     switches = re.findall(r' title="([^"]+)">([^<]+ · [开关])</span>', current)
     assert len(switches) == 6
-    assert ("刻意关闭以保持独立审查视角，避免与作者共享盲区", "复审注入 · 关") in switches
+    assert ("审查时按需提供活跃经验卡目录，提醒核验历史高发雷区并坚持实证审查", "复审注入 · 关") in switches
     assert ("高价值补测或卡片更新自动转为低优任务并受配额上限保护", "自动建治理单 · 关") in switches
     front, older = current.split('<details class="compound-older-runs"><summary>查看更早的 2 条运行记录</summary>')
     assert re.findall(r"<h3>(run \d)</h3>", front) == ["run 4", "run 3"]

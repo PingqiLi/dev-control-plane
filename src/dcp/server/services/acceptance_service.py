@@ -32,6 +32,7 @@ from dcp.executors.acceptance_reviewer import (
     parse_quota_reset_seconds,
 )
 from dcp.pipeline import GoalCatalog
+from dcp.pipeline.compound import compound_review_config
 from dcp.pipeline.rework_policy import decide_rework
 from dcp.pipeline.goal_catalog import build_task_lookup_maps, resolve_catalog_item_bindings
 from dcp.pipeline.milestone_views import evaluate_task_acceptance_rule, has_acceptance_rules
@@ -338,6 +339,8 @@ def _worker_project_config(spec, cfg, *, cooldown_profiles=(), review_profile=No
     catalog = config.get("goal_catalog") or {}
     if "repo_relpath" in catalog:
         result["goal_catalog"] = {"repo_relpath": catalog["repo_relpath"]}
+    if compound_cfg := compound_review_config(spec.config):
+        result["compound"] = compound_cfg
     return result
 
 

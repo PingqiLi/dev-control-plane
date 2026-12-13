@@ -15,6 +15,7 @@ from ...core.projects import (
     resolve_compound_summary_language,
 )
 from ...core.schema import check_exact_keys, loads_strict_json, require
+from ...core.tasks import TERMINAL_TASK_STATES
 from ...core.tasks.models import TaskRecord, get_task_spec_rev
 from ...core.tasks.path_inputs import PathEvidence
 from ...pipeline.compound import (
@@ -23,6 +24,8 @@ from ...pipeline.compound import (
     build_compound_distill_dossier,
     build_compound_global_overview,
     build_compound_status_view,
+    build_rework_compound_prompt,
+    build_solution_catalog,
     collect_compound_signals,
     create_compound_curate_task,
     dismiss_compound_proposal,
@@ -69,10 +72,19 @@ def list_audit_page(db: Any, pid: str, query: dict[str, str]) -> dict[str, Any]:
 
 def append_compound_guide_rule(rules: list[str], config: dict[str, Any], commands: dict[str, str]) -> None:
     if is_compound_subfeature_enabled(config, "inject_author"):
+        solutions_dir = resolve_compound_config(config)["solutions_dir"]
         rules.append(
-            f"After claiming a task, read `compound_lessons` in `{commands['context']}`. Use each lesson's "
-            f"`mechanism` and `check` as guardrails before coding and verify them before `{commands['land']}`. "
-            "Consult `compound_more_cards` when touching overlapping modules."
+            f"After claiming a task, read `compound_lessons` and scan `compound_mount.catalog` in `{commands['context']}` "
+            f"(even if `paths` is empty or unmatched). Use each lesson's `mechanism` and `check` as guardrails before "
+            f"coding and verify them before `{commands['land']}`. Consult `compound_more_cards` and relevant cards in "
+            f"`{solutions_dir}/` when touching overlapping modules. On rework after review rejection, add regression "
+            f"tests for fixed major/blocker findings in the same commit; for reusable cross-module contract pitfalls or "
+            f">=2 rework rounds (never trivial typos), update or add a concise card under `{solutions_dir}/` in the same commit."
+        )
+    if is_compound_subfeature_enabled(config, "inject_review"):
+        rules.append(
+            "Reviewers receive the active solution catalog (`<solution_catalog>`) to check overlapping pitfalls against "
+            "the actual diff while maintaining strict quote-first grounding."
         )
     if is_compound_enabled(config):
         lang = resolve_compound_summary_language(config)
@@ -178,7 +190,17 @@ def attach_author_compound_lessons(
     )
     if "path_domains" in projected:
         ctx["path_domains"] = projected["path_domains"]
-    ctx.update(_author_fields(projected))
+    author_fields = _author_fields(projected)
+    if not projected.get("holdout") and task_rec.state not in TERMINAL_TASK_STATES:
+        catalog = build_solution_catalog(spec)
+        if catalog:
+            author_fields["compound_mount"]["catalog"] = catalog
+        if isinstance(ctx.get("rework_guidance"), dict):
+            ctx["rework_guidance"] = {
+                **ctx["rework_guidance"],
+                "compound_rework_prompt": build_rework_compound_prompt(spec.config),
+            }
+    ctx.update(author_fields)
     if present and previous is not None and "notes" not in ctx:
         try:
             _record_presentation(db, spec, task_rec, projected, previous)

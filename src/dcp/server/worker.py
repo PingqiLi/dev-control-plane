@@ -72,6 +72,7 @@ from ..pipeline import (
     sync_task_completion_best_effort,
     validate_catalog_governance_diff,
 )
+from ..pipeline.compound import load_reviewer_solution_catalog
 from ..pipeline.verify_dispatch import operation_outcome
 from ..pipeline.goal_catalog import catalog_ref, completion_requirements
 from ..pipeline.issue_sync import resolve_github_sync_policy
@@ -431,6 +432,7 @@ def _gated_review_route(cfg, op, task):
 def _review_candidate(cfg, app, op, cancel_event, **kwargs):
     try:
         with _review_slot(app.db.path.parent, op.project_id, cfg, cancel_event) as cancel:
+            kwargs.setdefault("solution_catalog_lines", load_reviewer_solution_catalog(kwargs.get("project_config"), kwargs.get("workdir")))
             review = run_pre_land_candidate_review(cancel_event=cancel, **kwargs)
             if cancel.is_set() and review.get("verdict") not in ("reject", "uncertain"):
                 raise TimeoutError("pre-land review deadline expired")
@@ -476,6 +478,7 @@ def _observe_local_shadow(app, spec, op, cfg, packet: dict[str, Any] | Exception
                     task_packet=packet, base_sha=payload["authoritative_base_sha"], head_sha=payload["commit_sha"],
                     candidate_tree_oid=payload["candidate_tree_oid"], workdir=workdir,
                     project_config=project_config, cancel_event=cancel, on_reviewer_call=count_call,
+                    solution_catalog_lines=load_reviewer_solution_catalog(project_config, workdir),
                 )
                 if cancel.is_set() and review.get("verdict") not in ("reject", "uncertain"):
                     review = {**review, "verdict": "error", "error": "local shadow review cancelled or timed out"}

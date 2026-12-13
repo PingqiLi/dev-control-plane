@@ -6,6 +6,10 @@ from .cards import (
     load_compound_cards, match_compound_cards_for_task, parse_compound_card_markdown,
     preview_compound_match, project_task_compound_context, project_task_compound_lessons, scan_compound_card_drift,
 )
+from .catalog import (
+    build_rework_compound_prompt, build_solution_catalog, compound_review_config,
+    format_solution_catalog_entry, load_reviewer_solution_catalog,
+)
 from .state import (
     COMPOUND_KV_KEY, COMPOUND_KV_NAMESPACE, COMPOUND_SCHEMA_VERSION, COMPOUND_TELEMETRY_KV_KEY,
     compute_proposal_id, load_compound_state, load_compound_telemetry, load_task_receipts, record_compound_injection_receipt,

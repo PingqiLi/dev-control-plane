@@ -47,6 +47,7 @@ from ..executors.acceptance_reviewer import (
 )
 from ..executors.reviewer_profiles import resolve_reviewer_profiles, select_fixed_post_land_reviewers
 from ..harnesses import HarnessRegistry
+from ..pipeline.compound import load_reviewer_solution_catalog
 from ..pipeline.wake import rework_wake_id
 from ..pipeline.review_policy import prepare_landed_review
 from .errors import NETWORK_ERRORS
@@ -701,7 +702,7 @@ def _run_single_acceptance_batch(
             workdir=workdir,
             profiles_by_task=profiles_by_task,
             project_rubric_notes=rubric_notes or None,
-            rubric_file_content=rubric_file_content,
+            rubric_file_content=rubric_file_content, solution_catalog_lines=load_reviewer_solution_catalog(status, workdir),
             max_workers=max_workers,
             available_profiles=all_profiles,
             standby_profiles=standby_profiles,

@@ -49,6 +49,7 @@ from ..core.schema import check_sha256, load_config_file, loads_strict_json
 from ..executors import DockerLimits, HostBudget, HostCapacityGate, parse_cpus, parse_memory_mb
 from ..executors.acceptance_reviewer import run_pre_land_candidate_review
 from ..executors.docker_host import parse_container_user
+from ..pipeline.compound import load_reviewer_solution_catalog
 from ..pipeline.goal_catalog import TASK_TRACK_CHOICES, TASK_TRACK_SPECS
 from ..pipeline.merge import prune_project_bare_repos
 from ..pipeline.milestone_views import validate_milestone_views_config
@@ -1679,6 +1680,7 @@ def _review_pulled_candidate(workdir, claim, git_lock=None, *, cancel):
             task_packet=claim["task_packet"], base_sha=base, head_sha=head,
             candidate_tree_oid=job["candidate_tree_oid"], workdir=tree, cancel_event=cancel,
             project_config=with_review_section(config, pre_land=pre_land),
+            solution_catalog_lines=load_reviewer_solution_catalog(config, tree),
         )
 
 
