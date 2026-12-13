@@ -35,7 +35,7 @@ def claim_worktree(args, pid, resp, client, emit):
     task = resp["task"]
     try:
         tree = create_worktree(args.task_id, project_id=pid, root_dir=args.worktree_dir,
-                               fetch=not args.no_fetch, registry_path=registry_path(args))
+                               fetch=not args.no_fetch, hydrate=not args.no_hydrate, registry_path=registry_path(args))
         path = Path(tree["worktree_path"])
         if not bind_task_claim(pid, task, cwd=path, explicit=True):
             raise ValidationError(f"could not bind claim to {path}")

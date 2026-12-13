@@ -327,6 +327,7 @@ def load_mirrors_registry(path: Path | None = None) -> dict[str, dict[str, Any]]
         out[pid.strip()] = {
             "project_id": pid.strip(),
             "mirror_repo_path": mirror_path,
+            **({"worktree": entry["worktree"]} if "worktree" in entry else {}),
             "canonical_remote": str(entry.get("canonical_remote") or DEFAULT_CANONICAL_REMOTE).strip()
             or DEFAULT_CANONICAL_REMOTE,
             "main_branch": str(entry.get("main_branch") or DEFAULT_MAIN_BRANCH).strip() or DEFAULT_MAIN_BRANCH,
@@ -410,6 +411,7 @@ def register_local_mirror(
     entry: dict[str, Any] = {
         "project_id": pid,
         "mirror_repo_path": str(target_root),
+        **({"worktree": existing["worktree"]} if "worktree" in existing else {}),
         "canonical_remote": eff_remote,
         "main_branch": eff_branch,
         "guard_files": eff_guard_files,
@@ -2085,11 +2087,12 @@ def create_worktree(
     project_id: str | None = None,
     branch: str | None = None,
     root_dir: Path | None = None,
+    hydrate: bool = True,
     fetch: bool = True,
     registry_path: Path | None = None,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    import tempfile
+    from . import worktree_env
 
     slug = _safe_filename(name).lower()
     if not slug:
@@ -2130,10 +2133,11 @@ def create_worktree(
         raise RuntimeError(f"unable to resolve {canonical_ref} in {mirror_dir}")
     base_sha = base_res.stdout.strip()
 
-    target_root = (root_dir or (Path(tempfile.gettempdir()) / "dcp-worktrees")).expanduser()
+    primary, _ = resolve_primary_repo_root(mirror_dir)
+    target_root, settings = worktree_env.configure(primary, read_local_dcp_file(primary), entry, root_dir, hydrate)
     target_root.mkdir(parents=True, exist_ok=True)
     wt_path = target_root / f"{_safe_filename(pid)}-{slug}"
-    if wt_path.exists():
+    if wt_path.exists() or wt_path.is_symlink():
         raise RuntimeError(f"worktree destination already exists: {wt_path}")
 
     eff_branch = str(branch or f"dcp/{slug}").strip()
@@ -2155,6 +2159,7 @@ def create_worktree(
         "project_id": pid,
         "mirror_repo_path": str(mirror_dir),
         "worktree_path": str(wt_path.resolve()),
+        "hydration": worktree_env.hydrate(primary, wt_path, settings, _git_bytes),
         "branch": eff_branch,
         "base_ref": canonical_ref,
         "base_commit": base_sha,

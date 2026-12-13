@@ -132,6 +132,14 @@ def _add_project_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_worktree_options(parser, *, create=False):
+    flags = ["--worktree-dir", "--root"] if create else ["--worktree-dir"]
+    parser.add_argument(*flags, type=Path, help="override the configured parent directory for new worktrees")
+    parser.add_argument("--no-hydrate", action="store_true", help="skip copying, cloning and sharing local paths")
+    parser.add_argument("--no-fetch", action="store_true", help="skip fetching canonical remote before creation")
+    parser.add_argument("--mirrors-file", type=Path, help="override local_mirrors.json registry path")
+
+
 def _add_verify_capacity_args(parser):
     parser.add_argument(
         "--max-verify-memory",
@@ -151,9 +159,7 @@ def _register_task_claim(p_task_sub):
     t_claim.add_argument("--id", required=True, dest="task_id")
     t_claim.add_argument("--worktree", nargs="?", type=Path, const=True,
                          help="create a bound worktree, or bind an existing checkout at PATH")
-    t_claim.add_argument("--worktree-dir", type=Path, help="parent directory for new worktrees")
-    t_claim.add_argument("--no-fetch", action="store_true")
-    t_claim.add_argument("--mirrors-file", type=Path, help="local mirror registry for --worktree")
+    _add_worktree_options(t_claim)
     t_claim.add_argument("--owner", help="Codex and Antigravity use the current session ID; required for other harnesses")
     t_claim.add_argument(
         "--harness",
@@ -999,9 +1005,7 @@ def build_parser() -> argparse.ArgumentParser:
     wt_cr.add_argument("name", help="task ID or short worktree slug (e.g. CLI-48)")
     _add_project_arg(wt_cr)
     wt_cr.add_argument("--branch", default=None, help="branch name to create (default: dcp/<slug>)")
-    wt_cr.add_argument("--root", type=Path, default=None, help="parent directory for worktrees (default: <tmp>/dcp-worktrees)")
-    wt_cr.add_argument("--no-fetch", action="store_true", help="skip fetching canonical remote before creating worktree")
-    wt_cr.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
+    _add_worktree_options(wt_cr, create=True)
 
     wt_gc = p_wt_sub.add_parser("gc", help="inspect local worktrees; --apply prunes metadata and removes eligible worktrees")
     wt_gc.add_argument("--project", default=None, help="target project ID (defaults to all registered mirrors)")
@@ -1326,8 +1330,8 @@ def _load_rebuttal_evidence(raw: str) -> Any:
 
 
 def _claim_task(pid: str, args: argparse.Namespace, client: CliClient) -> int:
-    if (args.worktree_dir or args.no_fetch or args.mirrors_file) and args.worktree is not True:
-        raise UsageError("--worktree-dir, --no-fetch and --mirrors-file require --worktree creation")
+    if (args.worktree_dir or args.no_fetch or args.no_hydrate or args.mirrors_file) and args.worktree is not True:
+        raise UsageError("--worktree-dir, --no-fetch, --no-hydrate and --mirrors-file require --worktree creation")
     registry = project_harness_registry(client, pid)
     harness = _resolve_required_harness(args, registry)
     if harness == "human" and args.worktree and not args.owner:
@@ -2326,7 +2330,8 @@ def _handle_worktree(args: argparse.Namespace) -> int:
                 args.name,
                 project_id=getattr(args, "project", None),
                 branch=getattr(args, "branch", None),
-                root_dir=getattr(args, "root", None),
+                root_dir=args.worktree_dir,
+                hydrate=not args.no_hydrate,
                 fetch=not bool(getattr(args, "no_fetch", False)),
                 registry_path=args.mirrors_file or local_delivery.registry_path(args),
             )

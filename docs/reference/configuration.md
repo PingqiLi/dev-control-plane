@@ -85,6 +85,36 @@ token_env = "DCP_API_TOKEN"
 
 Use `--config` for another profile or `--db` for a local database. [Connection modes](cli.md)
 
+### Worktree location and hydration
+
+Add an optional `[worktree]` table to the **primary checkout's** `.dcp.toml`. Both [worktree creation commands](cli.md#creating-worktrees) read this table. Keep local inputs and any in-repository worktree parent in Git's ignore rules.
+
+```toml
+[worktree]
+root_dir = ".worktrees"
+copy_paths = [".env.local", "fixtures/local"]
+cow_clone_paths = [".venv", "node_modules"]
+cow_fallback = "skip"
+shared_readonly_paths = ["datasets/reference"]
+```
+
+The CLI chooses the parent in this order:
+
+1. `--worktree-dir` (relative to the current directory if given a relative path).
+2. The project's `worktree.root_dir` in the local mirror registry.
+3. `[worktree].root_dir` in the primary checkout.
+4. `dcp-worktrees` under the system temporary directory.
+
+A configured parent can be an absolute local path or a relative path inside the primary checkout. To override individual settings on one machine, add a `"worktree"` object to the existing project entry under `projects` in `local_mirrors.json`. For example, `"worktree": {"root_dir": ".local-trees", "copy_paths": []}` replaces the parent and clears the copy list while retaining other project settings. Select a different registry with `--mirrors-file`.
+
+Each list defaults to empty. Paths are literal and relative to the primary checkout. DCP processes them in the following order.
+
+- `copy_paths` creates independent copies of files and directories.
+- `cow_clone_paths` requests copy-on-write clones using `cp -cR` on macOS after a same-volume clone check, or `cp -a --reflink=always` on Linux. If cloning fails, `"skip"` records a warning in `hydration.skipped`. Set `cow_fallback = "copy"` to allow a full independent copy. DCP never substitutes a link to a writable dependency directory.
+- `shared_readonly_paths` creates links only to existing files or trees that are already read-only throughout and contain no symlinks. DCP checks permissions at creation and leaves the source unchanged. Keep these sources read-only for the lifetime of the worktree.
+
+DCP skips missing sources, existing destinations, paths tracked in either checkout, directories containing tracked files, and unsafe entries. Absolute hydration paths, parent traversal, `.git` components and symlinks along a declared path are forbidden. A copied or cloned tree may contain relative symlinks only if they stay within that tree. An external interpreter link in a virtual environment, for example, causes DCP to skip that environment.
+
 ## Server and proxy
 
 Server options include `--host`, `--port`, `--workers`, `--auth-config`, `--trusted-proxy-config` and rotating log options. Proxy access is **server-local**. The proxy file uses flat fields, without a `[proxy_access]` wrapper. Project policy cannot grant a proxy identity access. [Proxy configuration and launch examples](../operations/self-hosting.md)

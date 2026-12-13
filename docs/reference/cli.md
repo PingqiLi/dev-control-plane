@@ -71,6 +71,19 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
 | `coord` | Supervise host relays and run opt-in headless consumers | `relay`, `consume`, `install-service`, `doctor`, `setup-sidecar`, `install-hooks`, `uninstall-hooks` |
 
+## Creating worktrees
+
+```sh
+dcp worktree create <TASK_ID> --worktree-dir .worktrees
+dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree --no-hydrate
+```
+
+Both commands create a checkout from the canonical branch and apply the primary checkout's [worktree settings](configuration.md#worktree-location-and-hydration). Use `--worktree-dir` to override the parent for this invocation. The create command also accepts `--root` as an alias. Use `--no-fetch` to reuse the local canonical ref or `--mirrors-file` to select a local registry.
+
+The JSON receipt includes `worktree_path` and a `hydration` object. The `copied` list includes full copies made by explicit fallback. The `cow_cloned` and `shared` lists report successful clones and read-only links. Check `skipped` for entries with `path` and `reason` before using the checkout. Skipped paths do not fail creation. With `--no-hydrate`, the configured parent still applies, all four lists are empty and `disabled` is true.
+
+For a claim, use the bare `--worktree` flag to create and bind a new checkout. Passing an existing path to `--worktree` only binds that checkout and rejects creation options, including `--no-hydrate`.
+
 ## Verification, schedules and snapshots
 
 `dcp verify --aggregate nightly --commit <SHA> --no-reuse` requests a fresh run and generates a new operation ID. To retry the same submission after a lost response, supply the same explicit `--operation-id` and arguments. With reuse enabled, workers can wait for an identical in-flight plan for the same project and commit and reuse passing evidence.
