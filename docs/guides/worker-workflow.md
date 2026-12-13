@@ -14,7 +14,16 @@ dcp task claim --id <TASK_ID> --harness human --worktree
 
 Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, planned `paths`, dependencies, any injected `compound_lessons` and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
 
-For parallel workers, each claims its own task in a separate worktree. On a path conflict, negotiate with the holder or pick other ready work. Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID> --claim-token <TOKEN>`. [Coordination](coordination.md)
+Each parallel worker claims its own task in a separate worktree. If the
+guide advertises `parallel_paths`, ordinary tasks can plan the same file and
+use the claim command above. Only request a lease when competing writes must
+wait. For example, a generator that needs exclusive access can use
+`dcp task claim --id <TASK_ID> --harness codex --worktree --exclusive-paths src/generated`.
+Release the reservation early with
+`dcp task release-paths --id <TASK_ID> --paths src/generated` in the bound worktree.
+If an explicit request conflicts, coordinate with the holder.
+
+Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID> --claim-token <TOKEN>`. [Coordination](coordination.md)
 
 ## Coordinate path changes
 

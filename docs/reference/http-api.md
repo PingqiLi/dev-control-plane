@@ -22,6 +22,27 @@ Submit land with `commit_sha`, and for claimed work include `task_id` and `claim
 
 Read or settled mutation responses generally return 200, and creation may return 201. A malformed request, missing credential, insufficient permission or absent entity can produce 400, 401, 403 or 404 respectively. On a 409 conflict or 412 precondition failure, refresh the relevant claim, spec or operation version. A busy database can return 503 with `Retry-After: 2`. Preserve operation identity when checking an ambiguous write. [Route definitions](../../src/dcp/server/app.py) · [Scope definitions](../../src/dcp/core/auth.py)
 
+## Optional exclusive claim paths
+
+Check `GET /v1/projects/{p}/guide?compact=true` before requesting a lease.
+When `path_capabilities.parallel_paths` is true, the claim POST accepts an
+optional `exclusive_paths` array of literal repository-relative files or
+directories. For example, send
+`{"owner_thread":"worker-1","harness":"human","exclusive_paths":["src/generated"]}`.
+Omit this field for ordinary parallel development. Overlapping task plans
+neither acquire a lease nor block each other.
+
+Before relying on exclusivity, confirm the normalized paths in
+`task.context.claim_exclusive_paths` and `task.reserved_paths` in the claim
+receipt. Older servers can ignore unknown request fields. A client that
+does not receive confirmation must inspect the task before proceeding.
+The CLI checks this automatically for explicit requests. A successful CLI
+receipt includes `exclusive_paths` even when creating a worktree.
+
+Use `POST /v1/projects/{p}/tasks/{t}/release-paths` with `claim_token` and
+`paths` to surrender a reservation. Check `task.reserved_paths` for remaining
+holds. The task plan and permission checks are independent of that release.
+
 ## Author context
 
 The CLI, automatic worktree claim and unattended dispatcher request

@@ -288,7 +288,10 @@ def _render_props_card(
                     f'{count}</dt><dd>{values}{caption}</dd></div>')
 
     plan = t.get("owned_paths") or ()
-    path_row("预计修改", plan, note="" if plan else "未填写")
+    plan_note = "" if plan else "未填写"
+    if plan and info.get("parallel_paths") is True and st not in ("done", "cancelled", "awaiting_acceptance"):
+        plan_note = "填写计划不会自动锁定文件"
+    path_row("预计修改", plan, note=plan_note)
     if "exclusive" in info and not det_lease_expired:
         exclusive = info["exclusive"]
         path_row("排他占用", exclusive, note="" if exclusive else "暂无排他占用")
@@ -993,7 +996,7 @@ def _task_actions(t, ctx, st, active_pid, tid, pre_land_review_enabled, last_acc
         consequence = (
             "确认后按验收策略结算，通过后解锁下游任务。"
             if st == "awaiting_acceptance"
-            else "提交后释放当前路径锁；需要独立验收的任务将进入待验收队列。"
+            else "提交后释放已持有的租约。需要独立验收的任务将进入待验收队列。"
         )
         btn_cls = "btn btn-sm btn-primary" if not claim_btn else "btn btn-sm btn-ghost"
         action_btns.append(

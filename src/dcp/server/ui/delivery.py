@@ -777,7 +777,7 @@ def render_delivery_panel(
         f'<span class="delivery-lease-task">{task_heading(l["task_id"], l["task_id"])}</span></div>'
         f'{session_line(l["task_id"], l["owner_thread"])}</article>'
         for l in leases
-    ) or '<p class="muted">当前没有任务占用代码路径。</p>'
+    ) or '<p class="muted">当前没有任务持有排他路径租约。</p>'
     result_rows = "".join(op_row(op) for op in recent_history_ops) or '<p class="muted">暂无已结束的操作。</p>'
     resources_html = (
         f'<div class="delivery-resources-group">{"".join(resource_blocks)}</div>'
@@ -794,7 +794,7 @@ def render_delivery_panel(
                 {overview_html}
                 {resources_html}
                 <section class="delivery-section"><h3>其他正在验证或合入的任务</h3>{work_rows}</section>
-                <section class="delivery-section"><h3>开发中的代码路径</h3><p class="muted">进行中的任务会锁定下列文件范围，避免多个执行者同时修改。</p>{path_rows}</section>
+                <section class="delivery-section"><h3>排他占用的代码路径</h3><p class="muted">这里只显示当前持有排他租约的路径。其他任务的改动涉及这些路径时，合入前需等待释放。</p>{path_rows}</section>
                 <section class="delivery-section delivery-results"><h3>最近结果（{len(recent_history_ops)}）</h3>{result_rows}</section>
               </div>
             </details>

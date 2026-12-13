@@ -49,7 +49,8 @@ def _path_progress(args, pid, receipt, op, result):
     conflict = result.get("path_conflict")
     if isinstance(conflict, dict):
         receipt["path_conflict"] = conflict
-        if (kind == "path_wait_timeout" and conflict.get("path") and conflict.get("holder_task_id")
+        explicit_wait = kind == "path_wait" and conflict.get("explicit") and wait.get("status") == "waiting"
+        if ((kind == "path_wait_timeout" or explicit_wait) and conflict.get("path") and conflict.get("holder_task_id")
                 and not (wait or {}).get("truncated")):
             packet = {"project_id": pid, "task_id": tid}
             receipt["recovery"]["coordination_command"] = command(args, *release_args(packet, conflict))

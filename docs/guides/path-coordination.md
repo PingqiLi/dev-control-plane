@@ -9,11 +9,34 @@ test ran. Follow the active project's delivery policy in `dcp guide`.
 
 | Question | Evidence to read | Missing or incomplete evidence |
 |---|---|---|
-| Which work can start together? | The explicit task plan and current reservations of active claims | Never infer a repository-wide reservation from an empty plan |
+| Which work can start together? | Dependencies, project policy and any requested leases. With parallel plans, overlapping plans do not block selection or claim. | Never infer a repository-wide reservation from an empty plan |
 | Which checks or lessons might help at the start? | Specific entry points confirmed at the target commit, plus the other planned paths | Keep explicit plans, including planned new files. Leave unresolved references unknown |
 | Which checks might a candidate need? | Only that candidate's path list, optionally identified by its base and commit | A preview is advisory. Discard a stale preview when either revision changes |
 | What governs review and delivery? | The independently established Git change, current claim, other active reservations and project rules | Recompute incomplete evidence before considering an exemption |
 | What did an author see and what actually shipped? | Presentation receipts for lessons and the actual before/after target commits for delivered paths | A historical plan can support simulation. It cannot establish either fact |
+
+## When two tasks plan the same file
+
+Look for `path_capabilities.parallel_paths` in `dcp guide --json`. When enabled,
+two authors can both plan `src/registry.py`, claim different tasks and work in
+separate worktrees. The plan still informs checks and experience cards.
+A path in a plan acquires no lease, even when it names a directory or a new file.
+Changing a plan does not change an explicit lease.
+
+At land, DCP checks actual writes against current reservations and tries the
+merge against the latest target. Compatible edits can proceed after verification.
+For a content conflict, the submitting author reconciles both changes in the
+original worktree, tests and submits a new commit. DCP never picks one version
+automatically when Git reports a conflict.
+
+If a task needs exclusive access, request the smallest necessary prefix at
+claim time with `--exclusive-paths`. An overlapping plan alone still permits
+another author to start. The lease blocks competing lease requests and
+overlapping writes at land. Releasing it leaves the plan intact. A lease
+does not grant approval to change a protected file.
+Explicit leases stay with the holder during a wait cycle. If two holders
+need each other's files, use the coordination command on the waiting
+receipt and release a finished prefix. The queued delivery resumes on release.
 
 ## Read the evidence
 

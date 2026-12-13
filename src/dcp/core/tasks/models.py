@@ -33,6 +33,7 @@ SERVER_RESERVED_CONTEXT_KEYS: frozenset[str] = frozenset(
         "delivery_fence",
         "dependency_resume",
         "released_claim_paths",
+        "claim_exclusive_paths",
         "consolidated_into",
         "consolidated_children",
         "completed_via_consolidation",
@@ -172,7 +173,7 @@ def changed_spec_fields(
 
 
 def clear_claim_metadata(ctx: dict[str, Any]) -> None:
-    for key in ("claimed_at", "claim_spec_rev", "released_claim_paths"):
+    for key in ("claimed_at", "claim_spec_rev", "released_claim_paths", "claim_exclusive_paths"):
         ctx.pop(key, None)
 
 
@@ -300,9 +301,12 @@ def normalize_depends_on(raw_deps: Any, *, self_task_id: str | None = None) -> t
 
 
 def remaining_claim_paths(paths: Iterable[str], context: Mapping[str, Any]) -> tuple[str, ...]:
-    """Declared paths still reserved by this claim (including non-exclusive shares)."""
+    """Read the reservation source pinned at claim, even after a policy change."""
+    # An explicit empty list means no leases. A missing field identifies an
+    # older claim whose planned paths are still its reservations.
+    requested = context.get("claim_exclusive_paths", paths)
     released = set(context.get("released_claim_paths") or ())
-    return tuple(path for path in paths if path not in released)
+    return tuple(path for path in requested if path not in released)
 
 
 def normalize_owned_paths(raw_paths: Any) -> tuple[str, ...]:
@@ -686,7 +690,8 @@ class TaskRecord:
 
     def reservation_snapshot(self) -> TaskRecord:
         """Keep owned_paths as the remaining working set for legacy reservation readers."""
-        if self.context.get("released_claim_paths") and self._holds_claim:
+        if ("claim_exclusive_paths" not in self.context
+                and self.context.get("released_claim_paths") and self._holds_claim):
             return replace(self, owned_paths=self.reserved_paths)
         return self
 

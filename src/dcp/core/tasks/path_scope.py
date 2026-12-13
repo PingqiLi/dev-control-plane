@@ -24,8 +24,11 @@ ADAPTIVE_DELIVERY_ENABLED = True
 
 def path_capabilities(config: Mapping[str, Any] | None) -> dict[str, Any]:
     mode = resolve_path_mode(config)
-    return {"mode": mode, "observations": mode == "adaptive",
+    caps = {"mode": mode, "observations": mode == "adaptive",
             "automatic_delivery": mode == "adaptive" and ADAPTIVE_DELIVERY_ENABLED}
+    if (config or {}).get("tasks", {}).get("parallel_paths"):
+        caps["parallel_paths"] = True
+    return caps
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,7 @@ class PathScopePolicy:
     protected_paths: tuple[str, ...] = ()
     mode: str = "legacy"
     adaptive_paths: tuple[str, ...] | None = None
+    parallel_paths: bool = False
 
 
 def _norm_rel(path: str) -> str:
@@ -85,6 +89,7 @@ def resolve_path_scope_policy(project_config: Mapping[str, Any] | None) -> PathS
         new_test_prefixes=prefixes,
         protected_paths=tuple(dict.fromkeys(protected)),
         mode=mode,
+        parallel_paths=tasks.get("parallel_paths", False),
         adaptive_paths=normalize_owned_paths(tasks["adaptive_paths"]) if "adaptive_paths" in tasks else None,
     )
 

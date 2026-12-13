@@ -42,6 +42,10 @@ def _blocking_path(packet, paths, db):
         # A shared reservation has no lease row but can still block a parent claim.
         with db.read() as conn:
             reservations = _PathReservations(conn, packet["project_id"], excluding=packet["task_id"])
+            if reservations.policy.parallel_paths:
+                # A plan cannot block a claim. Only an actual write or an
+                # explicit lease request warrants a coordination prompt.
+                return None
             if blocked := reservations.conflict(paths):
                 return blocked[:3]
         return None

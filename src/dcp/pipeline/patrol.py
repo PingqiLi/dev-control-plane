@@ -208,6 +208,10 @@ def _releasable_expired_claim(task, now):
 
 
 def _path_contention(spec, tasks, leases, resolved, now):
+    if spec.config.get("tasks", {}).get("parallel_paths"):
+        # Ready tasks can always start from a plan. Actual conflicts are
+        # surfaced by explicit acquisition and the delivery operation.
+        return
     patterns, protected = resolve_shared_non_exclusive_paths(spec.config)
 
     def shared(path):

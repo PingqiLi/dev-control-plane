@@ -29,6 +29,12 @@ from .path_reservations import load_project_config
 from .path_observations import discard_observations
 
 
+def _imported_context(spec: TaskSpec) -> dict[str, Any]:
+    """A tracker can edit the plan but cannot change claim or delivery holds."""
+    return {k: v for k, v in spec.context.items()
+            if k not in ("claim_exclusive_paths", "released_claim_paths", "delivery_fence")}
+
+
 def _parse_iso_utc(raw: Any) -> datetime | None:
     """Parse an ISO-8601 timestamp string into a UTC-aware `datetime`, or return None."""
     if not isinstance(raw, str):
@@ -658,6 +664,7 @@ class TaskSyncStateMixin:
         check_text(spec.task_id, "task_id", allow_whitespace=False)
         clean_title = check_text(spec.title, "title", max_len=300)
         norm_paths = normalize_owned_paths(spec.owned_paths)
+        imported = _imported_context(spec)
         ts = time.time() if now is None else now
         is_closed = external_state.lower() == "closed"
 
@@ -683,7 +690,7 @@ class TaskSyncStateMixin:
             ).fetchone()
 
             if existing is None:
-                init_ctx = dict(spec.context)
+                init_ctx = dict(imported)
                 if body_staged is not None:
                     b_sha, b_bytes, b_excerpt = body_staged
                     self._apply_text_slot_meta(  # type: ignore[attr-defined]
@@ -696,8 +703,7 @@ class TaskSyncStateMixin:
                     )
                     init_deps = ()
                 init_paths = norm_paths
-                # Preserve owned_paths even when overlapping an active path lease so the scheduler
-                # queues this unclaimed task until the active lease releases instead of bypassing mutual exclusion.
+                # Preserve the full plan. The project decides which paths to reserve on claim.
                 state = "ready" if self._deps_satisfied(conn, project_id, init_deps) else "pending"
                 conn.execute(
                     "INSERT INTO tasks("
@@ -798,7 +804,7 @@ class TaskSyncStateMixin:
                         protected.add(f)
 
             merged_ctx = dict(cur.context)
-            merged_ctx.update(spec.context)
+            merged_ctx.update(imported)
             if merged_ctx.get("github_updated_at") is None and cur.context.get("github_updated_at") is not None:
                 merged_ctx["github_updated_at"] = cur.context["github_updated_at"]
             if "labels" in protected:

@@ -10,7 +10,7 @@ from .review_feedback import cleared, open_items, select_feedback
 from .interface_contracts import interface_view
 from .fsm import get_blocked_since, get_effective_block_kind, get_escalation_kind, get_escalation_source
 from .models import (TASK_CONTEXT_TEXT_LIMIT, TaskRecord, build_spec_status, spec_thin_warning,
-                     acceptance_contract_sha256, get_task_spec_rev)
+                     acceptance_contract_sha256, get_task_spec_rev, remaining_claim_paths)
 
 
 _SYMMETRY_REWORK_PROMPT = (
@@ -425,6 +425,10 @@ class TaskBoardViewsMixin:
                 l for l in self.active_leases(project_id) if l["task_id"] != task_id
             ],
         }
+        if task._holds_claim and task.context.get("claim_exclusive_paths"):
+            # Do not expose internal delivery fences as user-requested leases.
+            if exclusive := remaining_claim_paths(task.planned_paths, task.context):
+                packet["exclusive_paths"] = list(exclusive)
         if interfaces is not None:
             packet["interface_contracts"] = interfaces
         if self.land_checklist is not None:

@@ -40,6 +40,7 @@ from ..core.tasks import (
     DEFAULT_ESCALATION_KIND,
     ESCALATION_KINDS,
     SERVER_ONLY_ESCALATION_KINDS,
+    normalize_owned_paths,
 )
 from ..core.logging import (
     DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES, close_rotating_handler, configure_rotating_file_logging,
@@ -141,6 +142,31 @@ def _add_verify_capacity_args(parser):
         "--max-verify-cpus",
         default=os.environ.get("DCP_MAX_VERIFY_CPUS") or None,
         help="host-wide verification CPU budget (e.g. 10.0; env DCP_MAX_VERIFY_CPUS)",
+    )
+
+
+def _register_task_claim(p_task_sub):
+    t_claim = p_task_sub.add_parser("claim", description="Claim a task and record its token in the matching local worktree.")
+    _add_project_arg(t_claim)
+    t_claim.add_argument("--id", required=True, dest="task_id")
+    t_claim.add_argument("--worktree", nargs="?", type=Path, const=True,
+                         help="create a bound worktree, or bind an existing checkout at PATH")
+    t_claim.add_argument("--worktree-dir", type=Path, help="parent directory for new worktrees")
+    t_claim.add_argument("--no-fetch", action="store_true")
+    t_claim.add_argument("--mirrors-file", type=Path, help="local mirror registry for --worktree")
+    t_claim.add_argument("--owner", help="Codex and Antigravity use the current session ID; required for other harnesses")
+    t_claim.add_argument(
+        "--harness",
+        default=None,
+        metavar="HARNESS",
+        help="claiming harness name or registered alias (defaults to DCP_HARNESS)",
+    )
+    t_claim.add_argument("--author-model", help="optional developing model id")
+    t_claim.add_argument("--lease-seconds", type=float, help="optional claim lease TTL in seconds (auto-reclaimed on expiry)")
+    t_claim.add_argument(
+        "--exclusive-paths", action="extend", nargs="+", metavar="PATH",
+        help="reserve paths only for this claim on parallel projects (space or comma separated). "
+             "Ordinary changes need no reservation. A lease does not grant write permission.",
     )
 
 
@@ -489,7 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="extend",
         nargs="*",
         default=[],
-        help="exclusive repo-relative file/dir paths owned by this task to prevent parallel edit conflicts (space or comma separated)",
+        help="planned repository paths (space or comma separated). Check dcp guide for reservation policy",
     )
     t_add.add_argument(
         "--ac",
@@ -553,8 +579,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow removing depends_on edges even if an active gate-labeled prerequisite becomes detached from Goal Catalog",
     )
-    t_upd.add_argument("--paths", action="extend", nargs="+", default=None, help="replace exclusive owned paths (use --clear-paths to clear)")
-    t_upd.add_argument("--clear-paths", action="store_true", help="clear all owned paths")
+    t_upd.add_argument("--paths", action="extend", nargs="+", default=None, help="replace the task path plan (use --clear-paths to clear)")
+    t_upd.add_argument("--clear-paths", action="store_true", help="clear the task path plan")
     t_upd.add_argument("--ac", action="extend", nargs="+", default=None, help="replace acceptance criteria list (use --clear-ac to clear)")
     t_upd.add_argument("--clear-ac", action="store_true", help="clear all acceptance criteria")
     t_upd.add_argument(
@@ -620,7 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
     note_source.add_argument("--file", type=Path, help="read worklog text from a UTF-8 file")
     t_note.add_argument("--kind", default="note")
 
-    t_next = p_task_sub.add_parser("next", help="deterministically pick next conflict-free ready tasks")
+    t_next = p_task_sub.add_parser("next", help="select ready tasks under the project scheduling and reservation policy")
     _add_project_arg(t_next)
     register_selection(t_next)
 
@@ -635,24 +661,8 @@ def build_parser() -> argparse.ArgumentParser:
     t_ctx.add_argument("--bind", action="store_true", help="bind the active claim to this checkout")
     t_ctx.add_argument("--full", action="store_true", help="extend the author packet with raw notes, issue body and rework metadata")
 
-    t_claim = p_task_sub.add_parser("claim", description="Acquire a server lease and record its token in the matching local worktree.")
-    _add_project_arg(t_claim)
-    t_claim.add_argument("--id", required=True, dest="task_id")
     t_ctx.add_argument("--worktree", type=Path, help="checkout in which to bind the active claim")
-    t_claim.add_argument("--worktree", nargs="?", type=Path, const=True,
-                         help="create a bound worktree, or bind an existing checkout at PATH")
-    t_claim.add_argument("--worktree-dir", type=Path, help="parent directory for new worktrees")
-    t_claim.add_argument("--no-fetch", action="store_true")
-    t_claim.add_argument("--mirrors-file", type=Path, help="local mirror registry for --worktree")
-    t_claim.add_argument("--owner", help="Codex and Antigravity use the current session ID; required for other harnesses")
-    t_claim.add_argument(
-        "--harness",
-        default=None,
-        metavar="HARNESS",
-        help="claiming harness name or registered alias (defaults to DCP_HARNESS)",
-    )
-    t_claim.add_argument("--author-model", help="optional developing model id")
-    t_claim.add_argument("--lease-seconds", type=float, help="optional claim lease TTL in seconds (auto-reclaimed on expiry)")
+    _register_task_claim(p_task_sub)
 
     t_hb = p_task_sub.add_parser("heartbeat", help="renew claim lease for an active claimed task")
     _add_project_arg(t_hb)
@@ -666,10 +676,10 @@ def build_parser() -> argparse.ArgumentParser:
     t_ack.add_argument("--rev", required=True, type=int, dest="expected_rev", help="exact spec_rev read from `dcp task context`")
     t_ack.add_argument("--claim-token", dest="claim_token", default=None, help="claim token (auto-read from local worktree claim file when omitted)")
 
-    t_rel = p_task_sub.add_parser("release-paths", help="explicitly surrender finished owned_paths on an active claimed task")
+    t_rel = p_task_sub.add_parser("release-paths", help="release reservations while preserving the task plan")
     _add_project_arg(t_rel)
     t_rel.add_argument("--id", required=True, dest="task_id")
-    t_rel.add_argument("--paths", action="extend", nargs="+", required=True, help="repo-relative owned_paths to surrender")
+    t_rel.add_argument("--paths", action="extend", nargs="+", required=True, help="reserved repository paths to release")
     t_rel.add_argument("--claim-token", dest="claim_token", default=None, help="claim token (auto-read from local worktree claim file when omitted)")
     t_rel.add_argument("--reason", default=None, help="optional audit reason")
 
@@ -1315,6 +1325,61 @@ def _load_rebuttal_evidence(raw: str) -> Any:
     return text
 
 
+def _claim_task(pid: str, args: argparse.Namespace, client: CliClient) -> int:
+    if (args.worktree_dir or args.no_fetch or args.mirrors_file) and args.worktree is not True:
+        raise UsageError("--worktree-dir, --no-fetch and --mirrors-file require --worktree creation")
+    registry = project_harness_registry(client, pid)
+    harness = _resolve_required_harness(args, registry)
+    if harness == "human" and args.worktree and not args.owner:
+        args.owner = os.environ.get("USER") or _git_text(Path.cwd(), "config", "user.name").stdout.strip()
+    claim_body: dict[str, Any] = {
+        "owner_thread": registry.detect_identity(os.environ, harness=harness, session=args.owner, claim=True)[1],
+        "harness": harness,
+        "author_model": getattr(args, "author_model", None) or os.environ.get("DCP_AUTHOR_MODEL") or None,
+    }
+    if getattr(args, "lease_seconds", None) is not None:
+        claim_body["lease_seconds"] = float(args.lease_seconds)
+    exclusive = getattr(args, "exclusive_paths", None)
+    if exclusive is not None:
+        exclusive = list(normalize_owned_paths(_parse_csv_values(exclusive)))
+        if not exclusive:
+            raise UsageError("--exclusive-paths requires at least one path")
+        # Old servers ignore unknown claim fields. Negotiate before any mutation.
+        guide = client.request("GET", f"/v1/projects/{_q(pid)}/guide?compact=true")
+        caps = guide.get("path_capabilities")
+        if not isinstance(caps, dict) or caps.get("parallel_paths") is not True:
+            raise UsageError("This project does not advertise parallel_paths. No claim was submitted.")
+        claim_body["exclusive_paths"] = exclusive
+    resp = client.request("POST", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/claim", claim_body)
+    if not isinstance(resp.get("task"), dict) or not resp["task"].get("claim_token"):
+        raise InvalidResponse("Claim receipt requires task.claim_token")
+    if exclusive:
+        task = resp["task"]
+        context = task.get("context")
+        held = task.get("reserved_paths")
+        if (task.get("project_id") != pid or task.get("task_id") != args.task_id
+                or not isinstance(context, dict) or context.get("claim_exclusive_paths") != exclusive
+                or not isinstance(held, list) or not all(path in held for path in exclusive)):
+            return emit_error(
+                "exclusive_paths_unconfirmed", "The task was claimed but the receipt did not confirm "
+                "the requested leases. Inspect the claim before editing or retrying.",
+                next_action=task_command(args, pid, args.task_id, "show"),
+                details={"claim_active": True, "requested_exclusive_paths": exclusive},
+            )
+        # Automatic worktree creation returns only a compact task identity.
+        resp["exclusive_paths"] = exclusive
+    if args.worktree is True:
+        return local_delivery.claim_worktree(args, pid, resp, client, _emit)
+    bound = bind_task_claim(pid, resp["task"], cwd=args.worktree, explicit=bool(args.worktree), claiming=True)
+    resp["claim_bound"] = bool(bound)
+    if bound:
+        path_observation.refresh(client, pid, args.task_id, resp["task"]["claim_token"],
+                                 resp.pop("path_observation", None), cwd=args.worktree, initialize=True)
+    else:
+        resp["next_action"] = task_command(args, pid, args.task_id, "context", "--bind")
+    return _emit(resp)
+
+
 def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient) -> int:
     act = args.action
     if act == "consolidate":
@@ -1457,32 +1522,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
             ),
         )
     if act == "claim":
-        if (args.worktree_dir or args.no_fetch or args.mirrors_file) and args.worktree is not True:
-            raise UsageError("--worktree-dir, --no-fetch and --mirrors-file require --worktree creation")
-        registry = project_harness_registry(client, pid)
-        harness = _resolve_required_harness(args, registry)
-        if harness == "human" and args.worktree and not args.owner:
-            args.owner = os.environ.get("USER") or _git_text(Path.cwd(), "config", "user.name").stdout.strip()
-        claim_body: dict[str, Any] = {
-            "owner_thread": registry.detect_identity(os.environ, harness=harness, session=args.owner, claim=True)[1],
-            "harness": harness,
-            "author_model": getattr(args, "author_model", None) or os.environ.get("DCP_AUTHOR_MODEL") or None,
-        }
-        if getattr(args, "lease_seconds", None) is not None:
-            claim_body["lease_seconds"] = float(args.lease_seconds)
-        resp = client.request("POST", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/claim", claim_body)
-        if not isinstance(resp.get("task"), dict) or not resp["task"].get("claim_token"):
-            raise InvalidResponse("Claim receipt requires task.claim_token")
-        if args.worktree is True:
-            return local_delivery.claim_worktree(args, pid, resp, client, _emit)
-        bound = bind_task_claim(pid, resp["task"], cwd=args.worktree, explicit=bool(args.worktree), claiming=True)
-        resp["claim_bound"] = bool(bound)
-        if bound:
-            path_observation.refresh(client, pid, args.task_id, resp["task"]["claim_token"],
-                                     resp.pop("path_observation", None), cwd=args.worktree, initialize=True)
-        else:
-            resp["next_action"] = task_command(args, pid, args.task_id, "context", "--bind")
-        return _emit(resp)
+        return _claim_task(pid, args, client)
     if act == "heartbeat":
         resp = client.request("POST", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/heartbeat",
                               {"claim_token": args.claim_token, "lease_seconds": float(args.lease_seconds)})

@@ -985,8 +985,8 @@ class TasksRouterMixin:
         self._check_claim_orphan_gate(pid, tid, owner_thread=body.get("owner_thread"))
         try:
             rec = self.tasks.claim_task(
-                pid,
-                tid,
+                pid, tid,
+                exclusive_paths=body.get("exclusive_paths", ()),
                 owner_thread=body.get("owner_thread"),
                 harness=body.get("harness"),
                 author_model=str(body.get("author_model") or "").strip() or None,

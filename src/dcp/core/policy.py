@@ -52,6 +52,9 @@ def resolve_path_mode(config):
     mode = tasks.get("path_mode", "legacy")
     require(mode in ("legacy", "strict", "read_only", "adaptive"),
             "tasks.path_mode must be legacy, strict, read_only or adaptive")
+    parallel = tasks.get("parallel_paths", False)
+    require(type(parallel) is bool, "tasks.parallel_paths must be a boolean")
+    require(not parallel or mode == "adaptive", "tasks.parallel_paths requires adaptive path mode")
     return mode
 
 

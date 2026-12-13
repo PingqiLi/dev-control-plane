@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -44,7 +45,8 @@ def git(repo, *args, check=True):
 
 
 class Rehearsal:
-    def __init__(self, root):
+    def __init__(self, root, *, parallel_plans=False):
+        self.parallel_plans = parallel_plans
         self.root, self.repo, self.mirror = root, root / "remote.git", root / "main"
         self.db = StateDB(root / "state.db")
         self.app = ControlPlaneApp(self.db)
@@ -70,7 +72,10 @@ class Rehearsal:
             "main",
             "generic.v1",
             {
-                "tasks": {"path_mode": "adaptive", "shared_non_exclusive_paths": ["registry.py"]},
+                "tasks": (
+                    {"path_mode": "adaptive", "parallel_paths": True} if parallel_plans
+                    else {"path_mode": "adaptive", "shared_non_exclusive_paths": ["registry.py"]}
+                ),
                 "merge": {"target_branch": "main", "strategy": "squash", "local_only": True},
                 "verify": {
                     "repo_path": str(self.repo),
@@ -127,7 +132,7 @@ class Rehearsal:
         require(p.returncode == 0, f"local {args[0]} failed ({p.returncode})")
         return json.loads(p.stdout)
 
-    def claim(self, tid, *paths):
+    def claim(self, tid, *paths, exclusive_paths=()):
         work = self.root / tid
         git(self.mirror, "fetch", "origin", "main")
         git(self.mirror, "worktree", "add", "-b", tid, str(work), "origin/main")
@@ -144,8 +149,11 @@ class Rehearsal:
             "human",
             "--worktree",
             str(work),
+            *(["--exclusive-paths", *exclusive_paths] if exclusive_paths else []),
         )
         require(r["claim_bound"], "worktree was not bound")
+        if self.parallel_plans:
+            require(r["task"]["reserved_paths"] == list(exclusive_paths), "unexpected claim reservation")
         ctx = self.cli(work, "task", "context", "--id", tid)["context"]
         require(
             ctx["paths"] == list(paths) and "active_other_leases" not in ctx, "unexpected path context"
@@ -225,10 +233,77 @@ def cycle(demo):
     return {"authors": 2, "checks_while_waiting": 0, "resumed": 2, "preserved_changes": 4}
 
 
+def ordinary_overlap(demo):
+    """Both authors name the same ordinary file and submit against the same base."""
+    path = "lib/features.py"
+    original = "left = 0\n" + "# keep hunks separate\n" * 12 + "right = 0\n"
+    seed = demo.claim("SEED", path)
+    demo.commit(seed, {path: original})
+    require(demo.run(demo.submit(seed)).state == "succeeded", "missing overlap fixture")
+    left, right = demo.claim("TOP", path), demo.claim("BOTTOM", path)
+    require(not demo.app.tasks.active_leases("demo"), "plan created a path lease")
+    demo.commit(left, {path: original.replace("left = 0", "left = 1")})
+    demo.commit(right, {path: original.replace("right = 0", "right = 1")})
+    first, second = demo.submit(left), demo.submit(right)
+    require(demo.run(first).state == "succeeded", "first planned edit failed")
+    base = demo.tip()
+    before = demo.counts()
+    merged = demo.run(second)
+    require(merged.state == "succeeded" and merged.attempts == 1, "ordinary overlap waited")
+    proof = merged.result["merge_preview"]
+    require(
+        proof["basis"] == "integration_tree" and proof["verification_status"] == "passed"
+        and proof["base_sha"] == base and proof["tree_oid"] == git(demo.repo, "rev-parse", "main^{tree}")
+        and proof["tree_oid"] != proof["candidate_tree_oid"],
+        "the published tree did not match the verified combination",
+    )
+    require(git(demo.repo, "show", "main:" + path) == original.replace("= 0", "= 1").strip(), "lost edit")
+    require(demo.counts()["task_messages"] == before["task_messages"], "clean merge notified author")
+    return {"authors": 2, "leases": 0, "attempts_after_advance": merged.attempts, "combined_ci": True}
+
+
+def exclusive_wait(demo):
+    """An independent explicit hold defers publication, even after worker restart."""
+    path = "one.txt"
+    owner = demo.claim("OWNER", "two.txt", exclusive_paths=(path,))
+    writer = demo.claim("WRITER", path)
+    holder = demo.app.tasks.get("demo", owner.name)
+    require(holder.reserved_paths == (path,) and holder.planned_paths == ("two.txt",), "lease changed plan")
+    demo.commit(writer, {path: "2"})
+    oid = demo.submit(writer)
+    expected = demo.tip()
+    before = demo.counts()
+    waiting = demo.run(oid)
+    require(
+        waiting.state == "queued" and waiting.result["path_conflict"]["holder_task_id"] == owner.name
+        and expected == demo.tip() and demo.counts()["verification_runs"] == before["verification_runs"],
+        "explicit hold did not defer only the writer's delivery",
+    )
+    reopened = StateDB(demo.db.path)
+    app = ControlPlaneApp(reopened)
+    try:
+        app.tasks.release_task_paths("demo", owner.name, claim_token=holder.claim_token, paths=[path])
+        require(app.ops.get("demo", oid).result["path_wait"]["status"] == "ready", "release did not wake")
+        require(WorkerPool(app).run_once(project_id="demo", operation_id=oid, run_maintenance=False),
+                "delivery did not resume")
+        result = app.ops.get("demo", oid)
+        require(result.state == "succeeded" and result.attempts == 2, "expected exactly one resumed attempt")
+        require(not WorkerPool(app).run_once(run_maintenance=False), "duplicate delivery")
+    finally:
+        app.shadow_reviews.stop()
+        app.workspaces.drain_warm_pool()
+        reopened.close()
+    require(git(demo.repo, "show", "main:" + path) == "2", "resumed edit missing")
+    demo.commit(owner, {"two.txt": "3"})
+    require(demo.run(demo.submit(owner)).state == "succeeded", "owner could not finish after release")
+    return {"resumed_after_restart": 1, "checks_while_waiting": 0}
+
+
 def collision(demo):
-    """Two previously unplanned additions race. Retry with a refreshed candidate."""
-    a, b = demo.claim("ADD1"), demo.claim("ADD2")
+    """Two authors add the same new path. Retry with a refreshed candidate."""
     path = "lib/new_module.py"
+    plan = (path,) if demo.parallel_plans else ()
+    a, b = demo.claim("ADD1", *plan), demo.claim("ADD2", *plan)
     demo.commit(a, {path: "a=1\n"})
     demo.commit(b, {path: "b=1\n"})
     first, second = demo.submit(a), demo.submit(b)
@@ -243,6 +318,13 @@ def collision(demo):
         demo.tip() == tip and before["verification_runs"] == demo.counts()["verification_runs"],
         "add/add ran CI or advanced main",
     )
+    require(rejected.result["error_code"] == "merge_conflict", "missing add/add conflict code")
+    with demo.db.read() as conn:
+        notices = conn.execute(
+            "SELECT target_task_id FROM task_messages WHERE from_principal='dcp:merge-conflict' "
+            "AND target_task_id IN ('ADD1','ADD2')"
+        ).fetchall()
+    require([r[0] for r in notices] == [b.name], "wrong add/add notification recipient")
     git(b, "fetch", "origin", "main")
     require(git(b, "rebase", "origin/main", check=False) != 0, "missing add/add conflict")
     (b / path).write_text("a=1\nb=1\n")
@@ -282,10 +364,10 @@ def rollback(demo):
     return True
 
 
-def exercise():
+def exercise(*, parallel_plans=False):
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="dcp-delivery-") as folder:
-        demo = Rehearsal(Path(folder))
+        demo = Rehearsal(Path(folder), parallel_plans=parallel_plans)
         try:
             a, b = demo.claim("CSV", "registry.py"), demo.claim("PDF", "registry.py")
             demo.commit(a, {"registry.py": "formats = ['core', 'csv']\n"})
@@ -356,7 +438,10 @@ def exercise():
             require(not demo.app.tasks.get("demo", "NEW").owned_paths, "plan mutated")
             for p, text in files.items():
                 require(git(demo.repo, "show", "main:" + p) == text.strip(), "incomplete expansion")
-            cycle_result = cycle(demo)
+            if parallel_plans:
+                coordination = dict(overlap=ordinary_overlap(demo), exclusive=exclusive_wait(demo))
+            else:
+                coordination = dict(cycle=cycle(demo))
             add_collision = collision(demo)
             restored = rollback(demo)
             left, right = demo.claim("LEFT", "one.txt"), demo.claim("RIGHT", "two.txt")
@@ -390,7 +475,7 @@ def exercise():
                 spec_acknowledgements=demo.calls["task ack"],
                 guarded_combination=True,
                 totals=demo.counts(),
-                cycle=cycle_result,
+                **coordination,
                 add_collision=add_collision,
                 strict_rollback=restored,
             )
@@ -399,4 +484,7 @@ def exercise():
 
 
 if __name__ == "__main__":
-    print(json.dumps(exercise(), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--parallel-plans", action="store_true", help="exercise independent plans and leases")
+    args = parser.parse_args()
+    print(json.dumps(exercise(parallel_plans=args.parallel_plans), indent=2))

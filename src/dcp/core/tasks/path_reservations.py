@@ -10,7 +10,7 @@ from sqlite3 import Connection
 from typing import Any
 
 from ..errors import ConflictError, DetailedConflictError, StaleClaimError
-from ..schema import canonical_text, loads_strict_json
+from ..schema import canonical_text, check_safe_relpath, loads_strict_json, require
 from .fsm import is_claim_holding_task
 from .models import (
     TaskRecord, active_delivery_fence, get_task_spec_rev, is_shared_non_exclusive_path, paths_overlap, remaining_claim_paths,
@@ -106,21 +106,37 @@ class _PathReservations:
             ):
                 continue
             paths = remaining_claim_paths(loads_strict_json(owner["owned_paths_json"]), ctx)
-            self.reserve(paths, owner["task_id"], owner["owner_thread"])
+            self.reserve(paths, owner["task_id"], owner["owner_thread"], exclusive="claim_exclusive_paths" in ctx)
 
     def is_shared(self, path: str) -> bool:
         return (is_shared_non_exclusive_path(path, shared_patterns=self.patterns)
                 and not sensitive_path(path, self.policy))
 
-    def reserve(self, paths: Iterable[str], task_id: str, owner: str) -> None:
+    def claim_paths(self, task: TaskRecord, requested) -> tuple[str, ...]:
+        """A parallel claim receives only the explicit, literal prefixes it requested."""
+        require(isinstance(requested, (list, tuple)), "exclusive_paths must be a list of relative paths")
+        if not self.policy.parallel_paths:
+            require(not requested, "exclusive_paths requires tasks.parallel_paths")
+            return task.planned_paths
+        paths = {}
+        for value in requested:
+            path = check_safe_relpath(value, "exclusive_paths")
+            require(path != "." and not path.startswith("-") and not any(c in path for c in "*?[\\"),
+                    "exclusive_paths must contain literal paths below the repository root")
+            paths[path] = None
+        return tuple(paths)
+
+    def reserve(self, paths: Iterable[str], task_id: str, owner: str, *, exclusive: bool = False) -> None:
         for path in paths:
-            occupied = self.shared if self.is_shared(path) else self.exclusive
+            occupied = self.shared if not exclusive and self.is_shared(path) else self.exclusive
             occupied[path] = (task_id, owner)
 
-    def conflict(self, paths: Iterable[str]) -> tuple[str, str, str, str] | None:
+    def _groups(self, path: str, exclusive: bool):
+        return (self.exclusive,) if not exclusive and self.is_shared(path) else (self.exclusive, self.shared)
+
+    def conflict(self, paths: Iterable[str], *, exclusive: bool = False) -> tuple[str, str, str, str] | None:
         for path in paths:
-            groups = (self.exclusive,) if self.is_shared(path) else (self.exclusive, self.shared)
-            for occupied in groups:
+            for occupied in self._groups(path, exclusive):
                 for held, (task_id, owner) in occupied.items():
                     if paths_overlap(path, held):
                         return path, held, task_id, owner
@@ -129,8 +145,7 @@ class _PathReservations:
     def delivery_conflicts(self, changed, added, owned):
         """Enumerate overlap with every active owner, including exact shared additions."""
         for path in changed:
-            groups = (self.exclusive,) if self.is_shared(path) else (self.exclusive, self.shared)
-            for occupied in groups:
+            for occupied in self._groups(path, False):
                 for held, (holder, owner) in occupied.items():
                     if paths_overlap(path, held):
                         yield path, held, holder, owner
@@ -179,20 +194,20 @@ class _PathReservations:
                 extra.setdefault(key, []).append(path)
         return extra
 
-    def conflict_error(self, conn, project_id, requester, conflict, paths):
+    def conflict_error(self, conn, project_id, requester, conflict, paths, *, exclusive=False):
         holder = conflict[2]
         blocked = dict.fromkeys(held for path in paths
-                                for group in ((self.exclusive,) if self.is_shared(path) else (self.exclusive, self.shared))
+                                for group in self._groups(path, exclusive)
                                 for held, (tid, _) in group.items() if tid == holder and paths_overlap(path, held))
         return PathConflictError(conn, project_id, requester, conflict, list(blocked))
 
 
     def write_leases(self, conn: Connection, project_id: str, task_id: str, owner: str,
-                     paths: Iterable[str], ts: float) -> None:
+                     paths: Iterable[str], ts: float, *, exclusive: bool = False) -> None:
         conn.executemany(
             "INSERT INTO path_leases(project_id, path_prefix, task_id, owner_thread, acquired_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            ((project_id, path, task_id, owner, ts) for path in paths if not self.is_shared(path)),
+            ((project_id, path, task_id, owner, ts) for path in paths if exclusive or not self.is_shared(path)),
         )
 
 
@@ -209,6 +224,7 @@ def replace_task_paths(
         task.state, task.context, owner_thread=task.owner_thread, claim_token=task.claim_token,
     )
     key = (task.project_id, task.task_id)
+    explicit = "claim_exclusive_paths" in task.context
     active = remaining_claim_paths(paths, task.context) if holding else ()
     current = {row[0] for row in conn.execute(
         "SELECT path_prefix FROM path_leases WHERE project_id = ? AND task_id = ?", key,
@@ -216,11 +232,13 @@ def replace_task_paths(
     exclusive: set[str] = set()
     if holding or check_unclaimed_conflicts:
         reservations = _PathReservations(conn, task.project_id, excluding=task.task_id, now=ts)
-        conflict = reservations.conflict(active if holding else paths)
+        requested = active if holding or reservations.policy.parallel_paths else paths
+        conflict = reservations.conflict(requested, exclusive=explicit)
         if conflict:
-            raise reservations.conflict_error(conn, *key, conflict, active if holding else paths)
-        exclusive = {p for p in active if not reservations.is_shared(p)}
-        reservations.write_leases(conn, *key, task.owner_thread or "unknown", sorted(exclusive - current), ts)
+            raise reservations.conflict_error(conn, *key, conflict, requested, exclusive=explicit)
+        exclusive = {p for p in active if explicit or not reservations.is_shared(p)}
+        reservations.write_leases(conn, *key, task.owner_thread or "unknown", sorted(exclusive - current), ts,
+                                   exclusive=explicit)
 
     conn.executemany(
         "DELETE FROM path_leases WHERE project_id = ? AND task_id = ? AND path_prefix = ?",
@@ -235,7 +253,8 @@ def replace_task_paths(
                      (canonical_text(paths), *key))
     if "released_claim_paths" in ctx:
         released = set(task.context.get("released_claim_paths") or ())
-        remaining_releases = [p for p in paths if p in released] if holding else []
+        original = task.context.get("claim_exclusive_paths", paths)
+        remaining_releases = [p for p in original if p in released] if holding else []
         if remaining_releases:
             ctx["released_claim_paths"] = remaining_releases
         else:

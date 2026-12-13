@@ -41,7 +41,15 @@ def _path_scope_rule(config):
     if caps["mode"] == "strict":
         return "Strict path policy. Declare all changed paths, including new files, before delivery."
     if caps["automatic_delivery"]:
-        return ("Adaptive path coordination is active. The plan may be empty. Ordinary related changes are "
+        overlap = (
+            "With parallel plans, `--paths` reserves nothing. Tasks may plan the same file and work in "
+            "separate worktrees. Land checks actual writes against active leases and the latest target. "
+            "Only when necessary, request a claim lease with `--exclusive-paths <path>`. "
+            "A lease grants no additional write permission. "
+            if caps.get("parallel_paths") else ""
+        )
+        return ("Adaptive path coordination is active. The plan may be empty. " + overlap +
+                "Ordinary related changes are "
                 "checked automatically at land without extra commands or hooks. Follow path_advisory when present. "
                 "Protected paths and project restrictions still require explicit approval.")
     pending = "Discovery is advisory. Automatic delivery is not enabled. " if caps["observations"] else ""

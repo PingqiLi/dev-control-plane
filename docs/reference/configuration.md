@@ -25,7 +25,9 @@ Run `dcp project lint project.toml` before registration. Inspect the effective p
 
 ## Task path coordination
 
-The registered project selects a `[tasks]` policy. A task may omit paths at creation. A literal `.` declares the whole repository and normally excludes other writers. An empty plan alone never grants that lock.
+The registered project selects a `[tasks]` policy. A task may omit paths at creation.
+A literal `.` in the plan declares the whole repository. With the default
+reservation policy, claiming that plan normally excludes other writers.
 
 | `path_mode` | Task-linked delivery |
 | --- | --- |
@@ -40,9 +42,19 @@ For example, a project can restrict automatic expansion to specific directories.
 protected_paths = ["src/release"]
 [tasks]
 path_mode = "adaptive"
+parallel_paths = true
 adaptive_paths = ["src", "tests"]
 shared_non_exclusive_paths = ["docs"]
 ```
+
+Set `parallel_paths = true` to separate the task plan from claim reservations.
+This option requires `path_mode = "adaptive"` and defaults to false. On a new
+parallel claim, overlapping plans can run together. No planned path creates a
+reservation. The optional `--exclusive-paths` claim argument requests exclusive
+access even under a shared prefix. Specify literal files or subdirectories,
+without wildcards or a whole-repository lock. A reservation does not extend
+the allowed delivery scope. Keep existing leases until their normal release.
+Changing the policy does not retroactively acquire or drop claim reservations.
 
 Use literal repository-relative paths. An omitted `adaptive_paths` permits ordinary files throughout the repository. An empty list disables expansion. Protected prefixes, migration and serialized paths, the goal catalog, root dotfiles and dot-directories, CI entrypoints, shared test configuration and package initializers require an explicit declaration. Explicit declarations still respect review, verification, serialization and governance rules. Under adaptive coordination `allow_new_test_files = false` disables implicit additions under the test prefixes and `allow_new_sibling_splits = false` disables other implicit additions. Verify the service capability before relying on automatic expansion.
 

@@ -520,10 +520,11 @@ class TaskLeasesMixin:
         )
         selected: list[TaskRecord] = []
         for task in ranked:
-            if reservations.conflict(task.owned_paths):
+            paths = reservations.claim_paths(task, ())
+            if reservations.conflict(paths):
                 continue
             selected.append(task)
-            reservations.reserve(task.owned_paths, task.task_id, "")
+            reservations.reserve(paths, task.task_id, "")
             if len(selected) >= limit:
                 break
         return selected
@@ -538,6 +539,7 @@ class TaskLeasesMixin:
         author_model: str | None = None,
         lease_seconds: float | None = None,
         now: float | None = None,
+        exclusive_paths: Sequence[str] = (),
         _dispatch_limit: int | None = None,
     ) -> TaskRecord:
         """Atomically claim a ready task (re-verifying DAG deps) with required `harness`, fencing `claim_token`, and optional lease."""
@@ -569,7 +571,9 @@ class TaskLeasesMixin:
                     raise ConflictError("worker concurrency limit reached")
             reservations = _PathReservations(conn, project_id, now=ts)
             clean_harness = canonical_name(clean_harness, reservations.config.get("harnesses"))
-            lease_conflict = reservations.conflict(task.owned_paths)
+            requested = reservations.claim_paths(task, exclusive_paths)
+            explicit = reservations.policy.parallel_paths
+            lease_conflict = reservations.conflict(requested, exclusive=explicit)
             if lease_conflict is None:
                 ctx = loads_strict_json(row["context_json"])
                 active_fence = self._active_delivery_fence(ctx, ts)
@@ -584,6 +588,10 @@ class TaskLeasesMixin:
                 ctx.pop("delivery_fence", None)
                 ctx["owner_gen"] = int(ctx.get("owner_gen") or 0) + 1
                 ctx.pop("released_claim_paths", None)
+                if explicit:
+                    ctx["claim_exclusive_paths"] = list(requested)
+                else:
+                    ctx.pop("claim_exclusive_paths", None)
                 ctx["claimed_at"] = ts
                 ctx.pop("last_heartbeat_at", None)
                 cur_spec_rev = get_task_spec_rev(ctx)
@@ -601,13 +609,14 @@ class TaskLeasesMixin:
                     (owner_thread, claim_token, lease_until, canonical_text(ctx), ts, project_id, task_id),
                 )
                 discard_observations(conn, project_id, task_id)
-                reservations.write_leases(conn, project_id, task_id, owner_thread, task.owned_paths, ts)
+                reservations.write_leases(conn, project_id, task_id, owner_thread, requested, ts, exclusive=explicit)
                 updated = conn.execute(
                     "SELECT * FROM tasks WHERE project_id = ? AND task_id = ?",
                     (project_id, task_id),
                 ).fetchone()
                 return TaskRecord.from_row(updated)
-            error = reservations.conflict_error(conn, project_id, task_id, lease_conflict, task.owned_paths)
+            error = reservations.conflict_error(conn, project_id, task_id, lease_conflict, requested,
+                                                exclusive=explicit)
 
         req_p, held_p, holder_tid, holder_owner = lease_conflict
         try:

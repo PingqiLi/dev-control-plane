@@ -763,6 +763,10 @@ def render_modals(
     gh_checked_attr = " checked" if (is_github_provider and auto_close_on_complete) else ""
     gh_default_flag = "1" if (is_github_provider and auto_close_on_complete) else "0"
     gh_provider_flag = "1" if is_github_provider else "0"
+    caps = (prompt_kw or {}).get("path_capabilities") or {}
+    plan_note = ""
+    if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True and caps.get("parallel_paths") is True:
+        plan_note = '<small class="muted">新认领的任务可并行修改普通文件，合入时核对冲突。</small>'
     worker_prompt_modal_html = render_worker_prompt_modal(
         active_pid=active_pid,
         worker_prompt_template=worker_prompt_template,
@@ -774,7 +778,7 @@ def render_modals(
   <datalist id="priority-presets"><option value="10">P0</option><option value="30">P1</option><option value="60">P2</option><option value="100">P3</option></datalist>
   <dialog id="dlg-requeue-task" class="modal" aria-labelledby="requeue-task-heading">
     <form method="dialog" class="modal-body"><h2 id="requeue-task-heading">强制打回返工</h2>
-      <p>任务 <code></code> 将退出验收队列，释放当前路径锁，重新进入开发流程。</p>
+      <p>任务 <code></code> 将退出验收队列，释放已持有的租约，重新进入开发流程。</p>
       <button class="btn" value="cancel" autofocus>保留当前状态</button>
       <button class="btn" value="confirm">确认打回返工</button></form>
   </dialog>
@@ -800,7 +804,7 @@ def render_modals(
         <label class="field"><span>延后小时数（可选）</span><input name="defer_hours" type="number" min="0" step="any" class="text-input"></label>
         <label class="{gh_complete_wrap_cls}"><input type="checkbox" name="sync_github"> 同步 GitHub Issue</label>
         <label class="field"><span>前置依赖任务 ID（逗号分隔，可选）</span><input name="depends_on" class="text-input" placeholder="T-1, gh-101"></label>
-        <label class="field"><span>预计修改路径（每行一条）</span><textarea name="owned_paths" class="text-input" rows="3"></textarea></label>
+        <label class="field"><span>预计修改路径（每行一条）</span><textarea name="owned_paths" class="text-input" rows="3"></textarea>{plan_note}</label>
         <label class="field"><span>探索性关注项（每行一条，可选 · 非阻断但须给结论）</span><textarea name="exploratory_acceptance" class="text-input" rows="2" placeholder="可选：记录附带观察/验证点，允许给出负结论或留待后续单"></textarea></label>
       </details>
       <div class="actions-row">
@@ -832,7 +836,7 @@ def render_modals(
       <details><summary>高级设置</summary>
       <label class="field"><span>自动重试上限</span><input name="max_auto_retries" type="number" required min="0" max="50" class="text-input"></label>
       <label class="field"><span>前置依赖任务 ID（逗号分隔，留空则清空依赖）</span><input name="depends_on" id="edit-task-depends" class="text-input" placeholder="T-1, gh-101"></label>
-      <label class="field"><span>预计修改路径（每行一条）</span><textarea name="owned_paths" id="edit-task-paths" class="text-input" rows="3"></textarea></label>
+      <label class="field"><span>预计修改路径（每行一条）</span><textarea name="owned_paths" id="edit-task-paths" class="text-input" rows="3"></textarea>{plan_note}</label>
       <label class="field"><span>探索性关注项（每行一条，可选 · 非阻断但须给结论）</span><textarea name="exploratory_acceptance" id="edit-task-exploratory-acceptance" class="text-input" rows="3"></textarea></label>
       <label class="field"><span>变更理由（写入审计日志，可选）</span><input name="reason" id="edit-task-reason" class="text-input" placeholder="例如：拆分观察窗后更新验收口径"></label>
       </details>
@@ -902,7 +906,7 @@ def render_modals(
     <form method="dialog" id="form-cancel-task" class="modal-body">
       <h2 id="cancel-task-heading">取消任务 <code id="cancel-task-id-label"></code></h2>
       <div class="modal-error hidden" id="cancel-task-error" role="alert"></div>
-      <p>确认后将取消任务并释放路径锁。</p>
+      <p>确认后将取消任务并释放已持有的租约。</p>
       <label class="field"><span>取消原因（可选）</span><textarea name="reason" maxlength="500" class="text-input"></textarea></label>
       <div class="actions-row"><button type="submit" class="btn btn-primary">确认取消任务</button>
       <button type="button" class="btn btn-ghost js-close-dialog">返回</button></div>

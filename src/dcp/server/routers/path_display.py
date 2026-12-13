@@ -43,6 +43,9 @@ def add_path_details(app, task, row, operations, config, leases):
     now = time.time()
     info = {}
     row["path_info"] = info
+    caps = path_capabilities(config)
+    if caps.get("parallel_paths") and (not task.claim_token or "claim_exclusive_paths" in task.context):
+        info["parallel_paths"] = True
     if task.state in ("done", "awaiting_acceptance") or (
         task.state == "escalated" and not task.claim_token and task.context.get("completion_summary")
     ):
@@ -57,8 +60,9 @@ def add_path_details(app, task, row, operations, config, leases):
     if fence or (task.claim_token and (task.claim_lease_until is None or task.claim_lease_until > now)):
         held = {l["path_prefix"] for l in leases if l["task_id"] == task.task_id}
         info["exclusive"] = sorted(held.union(fence.get("exclusive_paths", ())))
-        info["shared"] = sorted(set(task.reserved_paths).union(fence.get("shared_paths", ())) - held)
-        if path_capabilities(config)["observations"]:
+        shared = set(task.reserved_paths).union(fence.get("shared_paths", ()))
+        info["shared"] = sorted(shared.difference(info["exclusive"]))
+        if caps["observations"]:
             observed = app.tasks.path_observations(task.project_id, task.task_id, now=now)
             if observed["paths"]:
                 info["observed"] = observed["paths"]

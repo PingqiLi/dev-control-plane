@@ -101,8 +101,14 @@ def validate_wait(conn, op, paths, added_paths, ts):
         if (holder, held) in seen:
             continue
         seen.add((holder, held))
-        blockers.append({"path": path, "held_path": held, "holder_task_id": holder,
-                         "holder_owner_gen": generation(task_at(conn, op.project_id, holder))})
+        owner = task_at(conn, op.project_id, holder)
+        blocker = {"path": path, "held_path": held, "holder_task_id": holder,
+                   "holder_owner_gen": generation(owner)}
+        if owner and held in (owner.context.get("claim_exclusive_paths") or ()) and (
+            held not in (owner.context.get("released_claim_paths") or ())
+        ):
+            blocker["explicit"] = True
+        blockers.append(blocker)
         if len(blockers) == MAX_EDGES:
             break
     return task, blockers
@@ -118,7 +124,8 @@ def wait_result(op, task, blockers, ts):
     wait = {"version": 1, "status": status, "started_at": started, "deadline": deadline, "retries": retries,
             "commit_sha": op.payload["commit_sha"], "owner_gen": generation(task),
             "spec_rev": get_task_spec_rev(task.context), "blockers": blockers,
-            "can_yield": bool(op.payload.get("claim_token") and task.state == "claimed")}
+            "can_yield": bool(op.payload.get("claim_token") and task.state == "claimed"
+                              and "claim_exclusive_paths" not in task.context)}
     if previous.get("yielded_paths"):
         wait["yielded_paths"] = previous["yielded_paths"]
     result = {"delivered": False, "task_id": task.task_id, "path_wait": wait}
@@ -184,7 +191,7 @@ def yield_candidate(conn, pid, tid, ts):
         wait = result["path_wait"]
         task = task_at(conn, pid, holder)
         if (wait.get("truncated") or graph[source][1]["path_wait"].get("truncated")
-                or not task or task.state != "claimed" or not task.claim_token or not wait["can_yield"]
+                or not task or task.state != "claimed" or not task.claim_token
                 or generation(task) != wait["owner_gen"] or get_task_spec_rev(task.context) != wait["spec_rev"]
                 or (task.claim_lease_until is not None and task.claim_lease_until <= ts)
                 or held not in task.reserved_paths or has_active_delivery_fence(task.context, now=ts)):
@@ -195,6 +202,12 @@ def yield_candidate(conn, pid, tid, ts):
             "OR json_extract(payload_inline,'$.task_id')=?) LIMIT 1",
             (pid, row["aggregate_key"], "task:" + holder, holder),
         ).fetchone():
+            return None
+        # An explicit acquisition is never automatically surrendered. A
+        # pre-cutover automatic reservation in a mixed cycle may still yield.
+        if "claim_exclusive_paths" in task.context:
+            continue
+        if not wait["can_yield"]:
             return None
         # Age credits a waiting author one priority point every 15 seconds.
         rank = (task.priority - int((ts - wait["started_at"]) // 15), wait["started_at"], holder)

@@ -978,7 +978,7 @@ def render_task_groups(
             pl_prio = 1 if pl_status in ("claimed", "pending") else 2
             prioritized_chips.append((pl_prio, pl_chip_cls, pl_tip, pl_label))
         if tid in ready_next_ids and not unmet_deps:
-            prioritized_chips.append((2, "chip-go", "无路径锁冲突，可立即开工", "可立即开工"))
+            prioritized_chips.append((2, "chip-go", "前置依赖已满足，可立即开工", "可立即开工"))
         goal_tip = meta["goal_tip"]
         if goal_al and scope_val == "goal" and (goal_al.get("unaccepted_items") or []):
             prioritized_chips.append((3, "chip-goal", goal_tip, "准入必做"))

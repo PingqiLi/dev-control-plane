@@ -48,6 +48,9 @@ def _path_instruction(capabilities):
     if caps.get("mode") == "strict":
         return "修改和新增文件都要在声明的 `paths` 范围内。"
     if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True:
+        if caps.get("parallel_paths") is True:
+            return ("`paths` 是可选计划，普通文件可并行修改。DCP 在交付时自动检查合并结果，"
+                    "仅需独占时在认领命令中加 `--exclusive-paths`。受保护路径仍须授权。")
         return "按任务需要修改相关文件，`paths` 可为空。DCP 在交付时自动检查，受保护路径仍须授权。"
     return "参考任务的 `paths`，按项目指南核对允许修改与新增文件的范围。"
 
@@ -150,7 +153,7 @@ def build_worker_prompt(
         f"4. 遇阻规范上报（禁止猜测需求或越界修改；操作已领取任务时必须携带本 Worker `task claim` 回执中的 `task.claim_token`，防止陈旧会话误伤其他 Worker 接管的任务）\n"
         f"   - {_recovery_instruction(pid)}\n"
         f"   - 需要新决策时执行 `dcp task escalate --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\"`。\n"
-        f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"` 挂起并释放路径锁。"
+        f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"` 挂起并释放已持有的租约。"
     )
 
 
