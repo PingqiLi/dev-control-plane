@@ -9,7 +9,8 @@ from ..schema import canonical_text, check_text
 from .author_packet import read_author_packet
 
 
-def dispatch_workers(board, project_id, host, candidates, *, request, workdir, timeout_sec, max_concurrent):
+def dispatch_workers(board, project_id, host, candidates, *, request, workdir, timeout_sec, max_concurrent,
+                     permission: str = "workspace_dev", clamp_permission: bool = False):
     def launch(candidate):
         task_id = candidate.task_id
         owner = f"dispatch-{task_id}-{uuid.uuid4().hex[:8]}"
@@ -26,11 +27,15 @@ def dispatch_workers(board, project_id, host, candidates, *, request, workdir, t
                 raise StaleClaimError("dispatch claim changed before worker launch")
             cwd = workdir(task) if callable(workdir) else workdir
             try:
-                result = host.headless_run.run(mode="workspace_write", prompt=canonical_text(packet),
+                result = host.headless_run.run(mode="workspace_write" if permission == "workspace_dev" else permission,
+                                               permission=permission, clamp_permission=clamp_permission,
+                                               prompt=canonical_text(packet),
                                                workdir=Path(cwd or "."), timeout_sec=timeout_sec)
             except (TimeoutError, TimeoutExpired):
-                return dict(address, outcome="uncertain", detail="worker launch timed out")
+                return dict(address, effective_permission=None, outcome="uncertain", detail="worker launch timed out")
 
+            # Older runners may not report a grant. Never guess the result of a downgrade.
+            address["effective_permission"] = result.get("effective_permission", None if clamp_permission else permission)
             if result.get("uncertain"):
                 return dict(address, outcome="uncertain", detail=result["error"])
             if not result["ok"]:

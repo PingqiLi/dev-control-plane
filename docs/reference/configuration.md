@@ -186,9 +186,29 @@ acp_wake_enabled = true
 ```
 
 - `acp_cmd` supplies both headless modes. Use an argv list or a quoted command string such as `"my-agent acp"`. DCP splits the string with `shlex` and runs the resulting argv without a shell. The executable must be literal. Other arguments can use `{model}`, `{effort}`, `{workdir}`, `{mode}` and `{timeout_sec}`. Prompts travel over stdin.
-- Keep `binary`, `readonly_cmd`, `write_cmd` and HTTP settings (`http_llm`, `wire_format`, `api_base`, `api_key_env`) out of this table. ACP replaces preset commands and their credential allowlists. DCP passes basic runtime variables and explicitly allowed keys, stripping DCP and GitHub tokens even if listed.
+- Keep `binary`, `readonly_cmd`, `write_cmd`, `dev_cmd`, `full_cmd` and HTTP settings (`http_llm`, `wire_format`, `api_base`, `api_key_env`) out of this table. ACP replaces preset commands and their credential allowlists. DCP passes basic runtime variables and explicitly allowed keys, stripping DCP and GitHub tokens even if listed.
 - `acp_wake_enabled = true` is shorthand for `wake_driver = "acp"`. Both require `acp_cmd`. ACP wake is opt-in and conflicts with `hook_only`, `wake_cmd` and other wake drivers. The agent must support `session/load`.
 - Reviews and wakes allow single-use read and search permissions only. Write workers may also edit files and execute commands. See [ACP setup and isolation](../extending/harnesses.md#connect-an-acp-agent-over-stdio) for the permission and delivery rules.
+
+## Machine-local harness permissions
+
+Configure each harness in `~/.config/dcp/harnesses.toml` or the file selected by `DCP_HARNESSES_FILE`. Project manifests cannot set command templates or raise the ceiling.
+
+```toml
+[harnesses.codex]
+max_permission = "readonly"
+
+[harnesses.local_agent]
+max_permission = "workspace_dev"
+readonly_cmd = ["local-agent", "review", "{prompt}"]
+dev_cmd = ["local-agent", "edit", "--directory", "{workdir}", "{prompt}"]
+```
+
+The levels in ascending order are `readonly`, `workspace_dev` and `workspace_full`. Each harness defaults to a **ceiling** of `workspace_dev`. To enable full access, the operator must set `max_permission = "workspace_full"` and the caller must explicitly request that level. Review the [native permission mappings](../extending/harnesses.md#choose-headless-permissions) before enabling it.
+
+For a custom CLI, set `readonly_cmd`, `dev_cmd` and optionally `full_cmd` for the levels it supports. The legacy `write_cmd` still works in place of `dev_cmd`. Supplying both is an error. Defining `full_cmd` alone never raises the ceiling. HTTP harnesses support read-only requests and reject CLI command templates.
+
+DCP expands placeholders in individual arguments and launches the executable directly. The first argument must be a fixed executable. Omit `{prompt}` to receive the prompt on stdin. A custom command must enforce the permissions it advertises. The subprocess environment excludes `DCP_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` and copies of their values, even when the variable names appear in `env_allowlist`.
 
 ## Host routing and schedules
 

@@ -13,6 +13,8 @@ from .schema import require
 
 ALIASES = {"agy": "antigravity", "claude": "claude-code"}
 BUILTINS = ("antigravity", "claude-code", "codex", "generic", "http_llm")
+PERMISSIONS = ("readonly", "workspace_dev", "workspace_full")
+_RUN_COMMANDS = ("readonly_cmd", "write_cmd", "dev_cmd", "full_cmd")
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 SESSION_ADDRESS = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}|%[0-9]{1,16})")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -36,7 +38,7 @@ def canonical_name(value, declarations=None):
 
 _METADATA = {"family", "aliases", "session_env", "hook_format", "model", "timeout_sec", "json_schema"}
 _LOCAL_FIELDS = _HTTP | _METADATA | {
-    "binary", "readonly_cmd", "write_cmd", "wake_cmd", "wake_driver", "wake_url",
+    "binary", *_RUN_COMMANDS, "max_permission", "wake_cmd", "wake_driver", "wake_url",
     "wake_mode", "env_allowlist", "http_llm", "session_check_cmd", "acp_cmd", "acp_wake_enabled",
 }
 
@@ -76,6 +78,7 @@ def validate_harnesses(config, *, machine_local=False):
         if "json_schema" in fields:
             require(isinstance(fields["json_schema"], dict), "json_schema must be a table")
         for key, choices in (
+            ("max_permission", PERMISSIONS),
             ("hook_format", (*BUILTINS[:4], "claude", "agy")),
             ("wake_mode", ("hook_only", "external_queue", "observed_wake")),
             ("wake_driver", ("command", "tmux", "webhook", "acp")),
@@ -93,7 +96,8 @@ def validate_harnesses(config, *, machine_local=False):
                 require(url.scheme in ("http", "https") and url.hostname
                         and url.username is None and url.password is None and not url.query and not url.fragment,
                         f"invalid {key}")
-        for key in ("readonly_cmd", "write_cmd", "wake_cmd", "session_check_cmd", "acp_cmd"):
+        require(not ("dev_cmd" in fields and "write_cmd" in fields), "choose either dev_cmd or write_cmd")
+        for key in (*_RUN_COMMANDS, "wake_cmd", "session_check_cmd", "acp_cmd"):
             if key not in fields:
                 continue
             cmd = fields[key]
@@ -115,10 +119,10 @@ def validate_harnesses(config, *, machine_local=False):
         is_http = name == "http_llm" or "http_llm" in fields or "wire_format" in fields or "api_base" in fields
         if "acp_cmd" in fields:
             require(not is_http, "acp_cmd cannot be combined with HTTP configuration")
-            require(not ({"readonly_cmd", "write_cmd", "binary"} & set(fields)),
+            require(not ((set(_RUN_COMMANDS) | {"binary"}) & set(fields)),
                     "acp_cmd replaces readonly_cmd, write_cmd and binary")
         if is_http:
-            require(not ({"readonly_cmd", "write_cmd"} & set(fields)), "HTTP harnesses only support HTTP readonly runs")
+            require(not set(_RUN_COMMANDS).intersection(fields), "HTTP harnesses only support HTTP readonly runs")
         else:
             require("api_key_env" not in fields, "HTTP options require an HTTP harness")
         driver = fields.get("wake_driver")

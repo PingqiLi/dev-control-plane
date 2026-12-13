@@ -1,4 +1,4 @@
-"""Local CLI discovery and machine-local harness configuration suggestions."""
+"""Local CLI discovery, configuration suggestions and direct runs."""
 import json
 
 from ..executors.reviewer_profiles import ReviewerProfile, normalize_model_family, select_reviewers_for_author_family
@@ -6,11 +6,13 @@ from ..harnesses import HarnessRegistry
 from ..harnesses.health import version_of
 from ..harnesses.presets import PRESETS
 from ..harnesses.protocol import Harness
+from . import harness_run
 
 
 def register(sub):
-    harness = sub.add_parser("harness", help="inspect local CLI agents")
+    harness = sub.add_parser("harness", help="inspect and run local CLI agents")
     actions = harness.add_subparsers(dest="action", required=True)
+    harness_run.register(actions)
     detect = actions.add_parser("detect", help="find CLI agents and check local login status")
     output = detect.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="emit a machine-readable inventory")
@@ -77,6 +79,8 @@ def _print_toml(registry, agents, profiles, recommendations):
 
 def run(args, emit):
     registry = HarnessRegistry()
+    if args.action == "run":
+        return harness_run.run(args, registry, emit)
     agents, profiles, recommendations = _detect(registry)
     if args.json:
         return emit({"harnesses": agents, "recommendations": recommendations})

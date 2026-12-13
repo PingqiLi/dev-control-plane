@@ -8,11 +8,13 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable, TYPE_CHECKING
 from types import SimpleNamespace
 from urllib.error import URLError
+
+from .permissions import DEFAULT_MAX_PERMISSION, resolve_permission
 
 if TYPE_CHECKING:
     from .registry import HarnessRegistry
@@ -213,7 +215,10 @@ class CodexReviewerHarness:
             cmd_parts.extend(["-c", f'model_reasoning_effort="{profile.effort}"'])
         if schema is not None:
             cmd_parts.extend(["--output-schema", str(schema_path)])
-        cmd_parts.extend(["-o", str(output_file), prompt])
+        cmd_parts.extend(["-o", str(output_file)])
+        if prompt.startswith("-"):
+            cmd_parts.append("--")
+        cmd_parts.append(prompt)
         # Codex has no --print-timeout. The supervisor sends TERM at the
         # effective reviewer timeout and reserves its outer grace for cleanup.
         return PreparedReviewerInvocation(
@@ -337,21 +342,27 @@ def _failure(error):
 
 
 class HeadlessRunner:
-    def __init__(self, reviewer, writer=None, *, model="", schema=None, timeout_sec=600, binary=""):
+    def __init__(self, reviewer, writer=None, *, name=None, full_writer=None, max_permission=DEFAULT_MAX_PERMISSION,
+                 model="", schema=None, timeout_sec=600, binary=""):
+        self.name = name or getattr(reviewer or writer or full_writer, "name", "harness")
+        self.max_permission = max_permission
         self.binary = binary
         self.model = model
         self.schema = schema
         self.timeout_sec = timeout_sec
         self.reviewer = reviewer
         self.writer = writer
+        self.full_writer = full_writer
 
-    def run(self, *, mode, prompt, workdir, json_schema=None, timeout_sec=None, profile=None,
-            required_keys=(), cancel_event=None, model=None, **env_policy):
-        if mode not in ("workspace_write", "readonly"):
-            raise ValueError(f"unsupported headless mode: {mode}")
-        harness = self.writer if mode == "workspace_write" else self.reviewer
+    def run(self, *, mode="readonly", permission: str | None = None, clamp_permission: bool = False,
+            prompt, workdir, json_schema=None, timeout_sec=None, profile=None, required_keys=(),
+            cancel_event=None, model=None, **env_policy):
+        grant = resolve_permission(mode if permission is None else permission, ceiling=self.max_permission,
+                                   clamp=clamp_permission, harness=self.name)
+        harness = {"readonly": self.reviewer, "workspace_dev": self.writer,
+                   "workspace_full": self.full_writer}[grant.effective_permission]
         if harness is None:
-            return _failure(f"{mode} unavailable")
+            return {**_failure(f"{self.name}: {grant.effective_permission} unavailable"), **asdict(grant)}
         if json_schema is None:
             json_schema = self.schema
         timeout_sec = self.timeout_sec if timeout_sec is None else timeout_sec
@@ -359,7 +370,8 @@ class HeadlessRunner:
             raise ValueError("timeout_sec must be positive and finite")
         profile = profile or SimpleNamespace(model=model or self.model, effort="", binary=self.binary, timeout_sec=timeout_sec)
         result = _execute(harness, profile, prompt, workdir, json_schema, required_keys, cancel_event, **env_policy)
-        if mode == "workspace_write" and result["ok"]:
+        result.update(asdict(grant))
+        if grant.effective_permission != "readonly" and result["ok"]:
             # Codex emits JSONL thread.started, while print-mode hosts return a JSON envelope.
             for line in result["stdout_text"].splitlines():
                 try:

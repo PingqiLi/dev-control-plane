@@ -28,6 +28,7 @@ class Preset:
     env_allowlist: tuple[str, ...]
     auth: AuthProbe
     aliases: tuple[str, ...] = ()
+    full_cmd: tuple[str, ...] = ()
 
     def declaration(self) -> dict:
         """Return fresh TOML-compatible defaults, keeping native invocation builders intact."""
@@ -87,22 +88,29 @@ _CATALOG = (
         ("codex", "exec", "--sandbox", "read-only", "--ephemeral", "-C", "{workdir}", "{prompt}"),
         ("codex", "exec", "--json", "--sandbox", "workspace-write", "-C", "{workdir}", "{prompt}"),
         ("CODEX_HOME", "OPENAI_API_KEY"), AuthProbe("Run codex login.", status_args=("login", "status")),
+        full_cmd=("codex", "exec", "--json", "--sandbox", "danger-full-access", "-C", "{workdir}", "{prompt}"),
     ),
     Preset(
         "claude-code", "claude", ("claude",), "CLAUDE_CODE_SESSION_ID", "sonnet",
         ("claude", "--print", "--tools", "Read,Grep,Glob", "--output-format", "json"),
-        ("claude", "--print", "--output-format", "json", "{prompt}"),
+        ("claude", "--print", "--output-format", "json", "--permission-mode", "acceptEdits",
+         "--allowedTools", "Read,Edit,Write,Grep,Glob,Bash", "{prompt}"),
         ("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"),
         AuthProbe("Run claude auth login or set ANTHROPIC_API_KEY.", ("ANTHROPIC_API_KEY",),
                   status_args=("auth", "status")), aliases=("claude",),
+        full_cmd=("claude", "--print", "--output-format", "json", "--permission-mode",
+                  "bypassPermissions", "{prompt}"),
     ),
     Preset(
         "antigravity", "gemini", ("agy",), "ANTIGRAVITY_CONVERSATION_ID",
         DEFAULT_REVIEWER_PROFILES["gemini_neon_high"]["model"],
         ("agy", "--sandbox", "--disable-slash-commands", "--mode", "plan", "--print", "{prompt}"),
-        ("agy", "--sandbox", "--print", "{prompt}"),
+        ("agy", "--mode", "accept-edits", "--disable-slash-commands", "--settings", "{settings_path}",
+         "--output-format", "json", "--print-timeout", "{timeout_sec}s", "--print", "{prompt}"),
         _GOOGLE, AuthProbe("Run agy login.", _GOOGLE, (".gemini/antigravity-cli/antigravity-oauth-token",)),
         aliases=("agy",),
+        full_cmd=("agy", "--mode", "auto", "--dangerously-skip-permissions", "--disable-slash-commands",
+                  "--output-format", "json", "--print-timeout", "{timeout_sec}s", "--print", "{prompt}"),
     ),
 )
 PRESETS = {preset.name: preset for preset in _CATALOG}
@@ -129,7 +137,7 @@ def preset_settings(preset, settings, reserved):
     if "wire_format" in settings or "api_base" in settings:
         # A local HTTP replacement has no CLI capabilities.
         defaults = {"aliases": defaults["aliases"]}
-    elif {"readonly_cmd", "write_cmd", "acp_cmd"} & settings.keys():
+    elif settings.keys() & {"readonly_cmd", "write_cmd", "dev_cmd", "full_cmd", "acp_cmd"}:
         # Never grant credentials or extra execution modes to an existing custom command.
         defaults = {k: defaults[k] for k in ("aliases", "family")}
     elif "binary" not in settings and (binary := find_binary(preset.binaries)):

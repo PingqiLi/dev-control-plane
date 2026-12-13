@@ -66,7 +66,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `hook` | Manage cross-host sessionstart workspace freshness guard hooks | `session-start`, `task-watch`, `coord-watch`, `install`, `uninstall`, `status`, `inspect` |
 | `worktree` | Standard short-lived worktree creation and garbage collection | `create`, `gc` |
 | `doctor` | Check whether this checkout can deliver | — |
-| `harness` | Discover installed CLI agents and suggest local configuration | `detect` |
+| `harness` | Discover installed CLI agents, suggest configuration and run a local prompt | `detect`, `run` |
 | `notify` | Operator notification outbox | `status`, `list`, `test`, `claim`, `settle`, `reconcile` |
 | `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
@@ -99,6 +99,19 @@ dcp worktree gc --project <PROJECT_ID> --apply
 Inspection is the default. It runs no hooks and changes no reservations. Check each entry in `projects[].linked_worktrees` for eligibility, `port_slot`, `env` and `hooks.teardown`. Older worktrees without a slot get one only if teardown needs it.
 
 With `--apply`, DCP runs teardown immediately before removing each eligible checkout. Failure leaves that checkout and slot intact, records `remove_error` and continues with the other candidates. Use `--force` to proceed after a teardown failure or `--no-hooks` to skip teardown. Both options leave the usual Git removal safeguards in place. If another lifecycle operation holds the checkout lock, DCP skips removal even with `--force`. Check for running services yourself when bypassing teardown.
+
+## Run a local harness
+
+```sh
+dcp harness run --harness codex --prompt "Summarize the changes in this checkout"
+dcp harness run --harness claude --permission workspace_dev --model sonnet --workdir . --timeout 300 --prompt-file task.txt --json-schema response.json
+```
+
+Choose a registered name or alias with `--harness` and supply exactly one of `--prompt` and `--prompt-file`. Input files use UTF-8. The working directory defaults to the current directory. The harness supplies its default model and timeout (normally 600 seconds). An optional `--json-schema` file contains a JSON object. DCP extracts the structured response and checks required keys.
+
+`--permission` accepts `readonly` (default), `workspace_dev` or `workspace_full`. Requests above the [local ceiling](configuration.md#machine-local-harness-permissions) fail before launch. Add `--clamp-permission` to run at the ceiling instead. The command uses the local registry without a Core connection or database. The selected harness may contact its model provider.
+
+Success prints a JSON receipt with `harness`, `requested_permission`, `effective_permission`, `ceiling`, `clamped` and `payload`. Errors go to stderr. An uncertain timeout returns exit code 6. Check for side effects before retrying.
 
 ## Local harness discovery and preflight
 

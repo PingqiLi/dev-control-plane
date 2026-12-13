@@ -46,6 +46,20 @@ Check the CLI version and supported flags before enabling reviews. Gemini CLI ne
 - `missing` or `unauthenticated` means credentials are absent or the CLI reports a login failure. Follow the fix hint on the execution host and retry.
 - `unknown` means the probe was unavailable, timed out or the command has no built-in probe. Check the CLI manually.
 
+## Choose headless permissions
+
+Use `dcp harness run --harness agy --permission workspace_dev --prompt "Run pytest and fix failing tests"` for a local development turn. Direct runs default to `readonly`. Worker dispatch defaults to `workspace_dev`. Both use the same [machine-local ceiling](../reference/configuration.md#machine-local-harness-permissions).
+
+| Harness | `readonly` | `workspace_dev` | `workspace_full` |
+| --- | --- | --- | --- |
+| Antigravity (`agy`) | Sandbox and read-only settings | `accept-edits` with per-run settings for file edits, build tools, tests and Git queries | `auto` with permission checks skipped |
+| Claude Code (`claude`) | Read, Grep and Glob | `acceptEdits` with Read, Edit, Write, Grep, Glob and Bash preapproved | `bypassPermissions` |
+| Codex | Ephemeral read-only sandbox | `workspace-write` sandbox | `danger-full-access` sandbox |
+
+Antigravity disables slash commands and removes the temporary settings file after the run. Its development settings deny commands such as `git push`, `git reset --hard` and `sudo`, plus delegation, scheduling and browser tools. Development mode can execute arbitrary code through interpreters, builds or Bash. Use a separate sandbox for untrusted projects. Full access can affect files outside the working directory.
+
+Python callers can use `host.headless_run.run(permission="workspace_dev", prompt=prompt, workdir=path)`. An explicit `permission` takes precedence over `mode`. The legacy `workspace_write` request maps to `workspace_dev`. Set `clamp_permission=True` to accept a lower grant. A missing command for the effective permission fails the run.
+
 ## Declare a local reviewer
 
 A project may declare a family, model, aliases and a session environment variable under `[harnesses.orchard_reader]`. See the [advanced manifest](../../examples/advanced-policy/project.toml) for a reviewer profile referencing that name. On the operator's machine, configure an installed command in `~/.config/dcp/harnesses.toml` (or set `DCP_HARNESSES_FILE`):

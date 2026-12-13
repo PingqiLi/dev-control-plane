@@ -12,8 +12,9 @@ from urllib.parse import urlsplit
 
 from ..core.harness_policy import SESSION_ADDRESS
 from .builtins import GenericHarnessAdapter, _invoke
-from .headless import PreparedReviewerInvocation
+from .headless import PreparedReviewerInvocation, RUNTIME_ENV
 from .http_llm import _NoRedirect
+from .permissions import AGY_WORKSPACE_DEV_SETTINGS
 from .protocol import CAP_EXTERNAL_QUEUE, CAP_HOOK_ONLY, CAP_OBSERVED_WAKE, WakeAttemptResult, format_fixed_wake_prompt
 
 BASE_ENV = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
@@ -30,11 +31,14 @@ class CommandInvocation:
         self.env_allowlist = (*BASE_ENV, *env_allowlist)
         self.model = model
 
-    def prepare_invocation(self, profile, *, prompt, schema, workdir, schema_path, output_file, **_):
+    def _argv(self, values, **_):
+        return [part.format_map(values) for part in self.template]
+
+    def prepare_invocation(self, profile, *, prompt, schema, workdir, schema_path, output_file, temp_dir=None, **_):
         values = dict(prompt=prompt, model=profile.model or self.model, effort=profile.effort,
                       workdir=str(workdir), json_schema=json.dumps(schema), schema_path=str(schema_path),
                       output_file=str(output_file), timeout_sec=profile.timeout_sec)
-        argv = [part.format_map(values) for part in self.template]
+        argv = self._argv(values, temp_dir=temp_dir, schema=schema)
         if profile.binary:
             argv[0] = profile.binary
         if not argv[0]:
@@ -48,6 +52,38 @@ class CommandInvocation:
         if output_file and output_file.exists():
             return output_file.read_text(encoding="utf-8")
         return stdout_text
+
+
+class WorkspaceInvocation(CommandInvocation):
+    """Native worker templates need optional model/schema flags and per-run settings."""
+
+    def __init__(self, preset, *, full=False, env_allowlist=()):
+        from .builtins import resolve_codex_binary
+
+        template = preset.full_cmd if full else preset.write_cmd
+        if preset.name == "codex":
+            template = (resolve_codex_binary() or "codex", *template[1:])
+        super().__init__(preset.name, template, (*RUNTIME_ENV, *env_allowlist))
+
+    def _argv(self, values, *, temp_dir, schema):
+        if "{settings_path}" in self.template:
+            settings = temp_dir / "agy_workspace_dev_settings.json"
+            settings.write_text(json.dumps(AGY_WORKSPACE_DEV_SETTINGS, indent=2), encoding="utf-8")
+            values["settings_path"] = str(settings)
+        argv = super()._argv(values)
+        options = ["--model", values["model"]] if values["model"] else []
+        if schema is not None:
+            if self.name == "codex":
+                options.extend(["--output-schema", values["schema_path"], "-o", values["output_file"]])
+            elif self.name == "claude-code":
+                options.extend(["--json-schema", values["json_schema"]])
+            else:
+                options.extend(["--json-schema", values["schema_path"]])
+        if self.name != "antigravity" and values["prompt"].startswith("-"):
+            options.append("--")
+        position = self.template.index("--print-timeout") if self.name == "antigravity" else -1
+        argv[position:position] = options
+        return argv
 
 
 class ExternalWake(GenericHarnessAdapter):

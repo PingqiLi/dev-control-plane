@@ -710,10 +710,11 @@ def coord_hook_host(name, payload):
 def compose(name, spec):
     """Compose native defaults and validated per-capability overrides."""
     from .acp import ACPHeadlessRunner, ACPWakeAdapter
-    from .commands import ClaudeInvocation, CommandInvocation, ExternalWake
-    from .headless import AgyReviewerHarness, CodexReviewerHarness, HeadlessRunner, RUNTIME_ENV
+    from .commands import ClaudeInvocation, CommandInvocation, ExternalWake, WorkspaceInvocation
+    from .headless import AgyReviewerHarness, CodexReviewerHarness, HeadlessRunner
     from .hooks import HostHooks
     from .http_llm import HTTPReviewer
+    from .permissions import DEFAULT_MAX_PERMISSION
     from .protocol import Harness
     from .presets import PRESETS
     from ..core.harness_policy import ALIASES
@@ -743,30 +744,29 @@ def compose(name, spec):
         wake.capability = spec["wake_mode"]
     if "acp_cmd" in spec:
         return Harness(name, identity, hooks, wake, ACPHeadlessRunner(spec), family, aliases)
-    read = write = None
-    if name == "codex":
-        read = CodexReviewerHarness()
-        write = [resolve_codex_binary() or "codex", *PRESETS[name].write_cmd[1:]]
-    elif name == "antigravity":
-        read = AgyReviewerHarness()
-        write = PRESETS[name].write_cmd
-    elif name == "claude-code":
-        read = ClaudeInvocation()
-        write = PRESETS[name].write_cmd
+    env = spec.get("env_allowlist", ())
+    ceiling = spec.get("max_permission", DEFAULT_MAX_PERMISSION)
+    read = writer = full_writer = None
     if name == "http_llm" or "wire_format" in spec or "api_base" in spec:
         read = HTTPReviewer(name, spec)
-        write = None
-    if name == "generic" and read is None:
+    elif name in native:
+        readers = {"codex": CodexReviewerHarness, "antigravity": AgyReviewerHarness, "claude-code": ClaudeInvocation}
+        read = readers[name]()
+        writer = WorkspaceInvocation(PRESETS[name], env_allowlist=env)
+        if ceiling == "workspace_full":
+            full_writer = WorkspaceInvocation(PRESETS[name], full=True, env_allowlist=env)
+    elif name == "generic":
         # Generic print CLIs read the prompt on stdin. A profile or machine
         # configuration supplies the executable without another Python adapter.
-        read = CommandInvocation(name, [os.getenv("DCP_GENERIC_READONLY_BIN", "")], spec.get("env_allowlist", ()))
-        write = [os.getenv("DCP_GENERIC_WRITE_BIN", "")]
-    env = spec.get("env_allowlist", ())
+        read = CommandInvocation(name, [os.getenv("DCP_GENERIC_READONLY_BIN", "")], env)
+        writer = CommandInvocation(name, [os.getenv("DCP_GENERIC_WRITE_BIN", "")], env)
     if "readonly_cmd" in spec:
         read = CommandInvocation(name, spec["readonly_cmd"], env, model=spec.get("model", ""))
-    write = spec.get("write_cmd", write)
-    writer_env = (*RUNTIME_ENV, *env) if name in native and "write_cmd" not in spec else env
-    writer = CommandInvocation(name, write, writer_env) if write else None
-    headless = HeadlessRunner(read, writer, model=spec.get("model", ""), schema=spec.get("json_schema"),
+    if dev := spec.get("dev_cmd", spec.get("write_cmd")):
+        writer = CommandInvocation(name, dev, env)
+    if "full_cmd" in spec and ceiling == "workspace_full":
+        full_writer = CommandInvocation(name, spec["full_cmd"], env)
+    headless = HeadlessRunner(read, writer, name=name, full_writer=full_writer, max_permission=ceiling,
+                              model=spec.get("model", ""), schema=spec.get("json_schema"),
                               timeout_sec=spec.get("timeout_sec", 600), binary=spec.get("binary", ""))
     return Harness(name, identity, hooks, wake, headless, family, aliases)

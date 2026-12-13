@@ -132,8 +132,9 @@ class WakeCapability(Protocol):
 
 @runtime_checkable
 class HeadlessRunCapability(Protocol):
-    def run(self, *, mode: Literal["readonly", "workspace_write"], prompt: str, workdir: Path,
-            json_schema: dict | None = None, timeout_sec: float = 600, **options) -> dict: ...
+    def run(self, *, mode: Literal["readonly", "workspace_write", "workspace_dev", "workspace_full"] = "readonly",
+            permission: str | None = None, clamp_permission: bool = False, prompt: str, workdir: Path,
+            json_schema: dict | None = None, timeout_sec: float | None = None, **options) -> dict: ...
 
 
 @runtime_checkable
