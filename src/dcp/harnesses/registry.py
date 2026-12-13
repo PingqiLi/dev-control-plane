@@ -7,6 +7,7 @@ from ..core.harness_policy import BUILTINS, NAME, validate_harnesses
 from .builtins import compose, infer_hook_host
 from .declarative import declarations
 from .headless import HeadlessRunner, ReviewerHarness
+from .permissions import DEFAULT_MAX_PERMISSION, resolve_permission
 from .presets import PRESETS, preset_settings
 from .protocol import AgentHarness, Harness
 
@@ -30,7 +31,10 @@ class HarnessRegistry:
                 self.register(installed, replace=False)
                 if installed.name in specs:
                     metadata = specs.pop(installed.name)
-                    validate_harnesses({installed.name: metadata})
+                    # declarations() validates the ceiling as machine-only. Keep executable
+                    # overrides out of installed plugins while allowing that local restriction.
+                    public = {k: v for k, v in metadata.items() if k != "max_permission"}
+                    validate_harnesses({installed.name: public})
                     self.register(_configure_installed(self.resolve(installed.name), metadata))
             reserved = set(specs) | self._names.keys() | self._aliases.keys()
             for spec in specs.values():
@@ -151,12 +155,15 @@ def _configure_installed(host, metadata):
     settings = compose(host.name, metadata)
     runner = host.headless_run
     defaults = {k: metadata[k] for k in ("model", "json_schema", "timeout_sec") if k in metadata}
-    if defaults and isinstance(runner, HeadlessRunner):
+    ceiling = metadata.get("max_permission")
+    if isinstance(runner, HeadlessRunner) and (defaults or ceiling):
         runner = copy(runner)
+        if ceiling:
+            runner.max_permission = ceiling
         for key, value in defaults.items():
             setattr(runner, "schema" if key == "json_schema" else key, value)
-    elif defaults:
-        runner = _RunDefaults(runner, defaults)
+    elif defaults or ceiling:
+        runner = _RunDefaults(runner, defaults, ceiling)
     return Harness(host.name, settings.identity if "session_env" in metadata else host.identity,
                    settings.hooks if "hook_format" in metadata else host.hooks, host.wake, runner,
                    metadata.get("family", getattr(host, "family", "")),
@@ -164,11 +171,20 @@ def _configure_installed(host, metadata):
 
 
 class _RunDefaults:
-    def __init__(self, runner, defaults):
+    def __init__(self, runner, defaults, ceiling):
         self.runner = runner
         self.defaults = defaults
+        self.max_permission = ceiling or getattr(runner, "max_permission", DEFAULT_MAX_PERMISSION)
+        self.enforce_ceiling = ceiling is not None
 
     def run(self, **options):
+        if self.enforce_ceiling:
+            requested = options.get("permission")
+            grant = resolve_permission(options.get("mode", "readonly") if requested is None else requested,
+                                       ceiling=self.max_permission, clamp=options.get("clamp_permission", False))
+            options["permission"] = grant.effective_permission
+            if "mode" in options:
+                options["mode"] = grant.effective_permission
         return self.runner.run(**{**self.defaults, **options})
 
     def __getattr__(self, name):

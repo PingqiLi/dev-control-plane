@@ -20,6 +20,7 @@ from ..core.errors import ValidationError
 from .errors import emit_error
 from .hints import command
 from .client import CliClient, project_harness_registry, _q, _resolve_project_id, _with_request_timeout
+from .coord_dispatch import dispatch_command, register_dispatch
 from .coord_relay import (
     CoordRelayRunner, diagnose_local_coord, install_coord_hooks,
 )
@@ -161,6 +162,7 @@ def register_coord_subcommands(
 
     coord = sub.add_parser("coord", help="manage local harness wake delivery")
     hosts = coord.add_subparsers(dest="action", required=True)
+    register_dispatch(hosts, add_project_arg)
     relay = hosts.add_parser("relay", help="claim, deliver and settle pending wake notices")
     relay.add_argument("--harness", help="only deliver notices for this harness")
     polling = relay.add_mutually_exclusive_group()
@@ -452,6 +454,8 @@ def _coord_relay(args: argparse.Namespace, client: CliClient) -> dict[str, Any]:
 
 
 def dispatch_coord_command(args: argparse.Namespace, client: CliClient, *, emit: Callable[[Any], None]) -> int:
+    if args.command == "coord" and args.action in ("dispatch", "dispatch-status", "dispatch-worker"):
+        return dispatch_command(args, client, emit=emit, wait=_wait)
     if args.command == "coord" and args.action == "consume":
         from .coord_consumer import HeadlessMessageConsumer
 

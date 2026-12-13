@@ -70,7 +70,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `notify` | Operator notification outbox | `status`, `list`, `test`, `claim`, `settle`, `reconcile` |
 | `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
-| `coord` | Supervise host relays and run opt-in headless consumers | `relay`, `consume`, `install-service`, `doctor`, `setup-sidecar`, `install-hooks`, `uninstall-hooks` |
+| `coord` | Run host relays, headless consumers and queued subagents | `dispatch`, `dispatch-status`, `dispatch-worker`, `relay`, `consume`, `install-service`, `doctor`, `setup-sidecar`, `install-hooks`, `uninstall-hooks` |
 
 ## Creating worktrees
 
@@ -178,8 +178,15 @@ dcp msg reconcile --id <MESSAGE_ID> --outcome failed --detail "Recipient checked
 dcp coord relay --host-id build-host --max-iterations 2
 dcp coord install-service --backend systemd --host-id build-host --dry-run
 dcp coord consume --harness http_llm --model reviewer --kinds review_request --max-hops 3 --once
+dcp coord dispatch --project demo --to-host build-host --to-harness codex --workdir /srv/work/demo --prompt "Review the changes" --permission readonly --id review-1
+dcp coord dispatch-worker --project demo --allowed-root /srv/work --host-id build-host --harness codex --max-concurrent 2 --once
+dcp coord dispatch-status --project demo --id review-1
 ```
 
 The send flags `--to-model` and `--to-host` set the API fields `target_model` and `target_host_id`. Strict sender verification requires an active claim token for the sender task or the matching harness and owner session. Wait filters replies by the original message ID and optionally by kind. After checking an uncertain wake, reconcile with `delivered`, `failed` or, for a still-eligible pending message, `retry`.
 
 A bounded relay exits with code 6 when its result is uncertain. A user service can supervise it through `launchd`, `systemd` or `antigravity-sidecar`. The opt-in consumer starts a stateless read-only harness invocation for each matching request. A stable reply ID derived from the original `message_id` prevents duplicate replies, and the hop limit bounds reply chains. [Worker coordination](../guides/coordination.md)
+
+For dispatch, supply `--prompt` or a UTF-8 `--prompt-file`. Optional `--to-model`, `--to-host` and `--from-task` select the model, pin the host and record the caller. The runner timeout (`--timeout`, default 600 seconds) is independent of `--wait [SECONDS]` (default 600 when present). A wait timeout exits 5 and leaves the dispatch active. A completed wait exits 0 for success, 1 for failure or cancellation and 6 for an uncertain outcome. Use `dispatch-status` to retrieve the full output.
+
+The worker requires at least one `--allowed-root`. Repeat it or `--harness` to allow multiple directories or harnesses. The worker checks the resolved directory and the host's `max_permission` before launch. Choose `readonly` (default), `workspace_dev` or `workspace_full`. Only `--clamp-permission` permits a downgrade. Use `--once` for one batch or `--poll-seconds` (default 3) with optional `--max-iterations`. [Dispatch examples and safeguards](../guides/coordination.md#dispatching-headless-subagents)

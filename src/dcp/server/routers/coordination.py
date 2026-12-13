@@ -10,8 +10,9 @@ from ...core import (
     Authenticator, AuthorizationError, CoordinationStore, Principal, ProjectRegistry,
     ResourceConflictError, ResourceCoordinator, StateDB,
 )
+from ...core.dispatch_queue import DispatchQueueStore
 from ...core.harness_policy import canonical_name
-from ...core.schema import check_text, require
+from ...core.schema import check_exact_keys, check_text, require
 from .base import HttpResponse, Route
 
 
@@ -54,13 +55,24 @@ class CoordinationRouterMixin:
     def resources(self) -> ResourceCoordinator:
         return ResourceCoordinator(self.db)
 
+    @cached_property
+    def dispatch_queue(self) -> DispatchQueueStore:
+        return DispatchQueueStore(self.db)
+
     def coordination_routes(self) -> list[Route]:
         messages = r"^/v1/projects/(?P<pid>[^/]+)/messages"
         message = messages + r"/(?P<mid>[^/]+)"
         deliveries = r"^/v1/coordination/deliveries"
         resources = r"^/v1/projects/(?P<pid>[^/]+)/resources"
         resource = resources + r"/(?P<rkey>[^/]+)"
+        dispatches = r"^/v1/projects/(?P<pid>[^/]+)/dispatches"
+        dispatch = dispatches + r"/(?P<did>[^/]+)"
         return [
+            Route("POST", re.compile(dispatches + "$"), self._handle_enqueue_dispatch),
+            Route("GET", re.compile(dispatches + "$"), self._handle_list_dispatches),
+            Route("GET", re.compile(dispatch + "$"), self._handle_get_dispatch),
+            Route("POST", re.compile(r"^/v1/coordination/dispatches/claim$"), self._handle_claim_dispatches),
+            Route("POST", re.compile(dispatch + "/complete$"), self._handle_complete_dispatch),
             Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/harnesses$"), self._handle_project_harnesses),
             Route("GET", re.compile(r"^/v1/coordination/endpoints$"), self._handle_list_endpoints),
             Route("POST", re.compile(r"^/v1/coordination/endpoints/register$"), self._handle_register_endpoint),
@@ -82,6 +94,60 @@ class CoordinationRouterMixin:
             Route("POST", re.compile(resource + "/release$"), self._handle_release_resource),
             Route("POST", re.compile(resource + "/verify-fence$"), self._handle_verify_resource_fence),
         ]
+
+    def _handle_enqueue_dispatch(self, params, raw_body, headers, query):
+        pid = params["pid"]
+        principal = self._authenticate(headers, "tasks:write", pid)
+        project = self.projects.get(pid)
+        body = check_exact_keys(self._parse_json(raw_body), {"target_harness", "workdir", "prompt"}, "dispatch",
+                                optional={"dispatch_id", "idempotency_key", "target_model", "target_host_id",
+                                          "requested_permission", "clamp_permission", "timeout_sec",
+                                          "from_task_id", "from_harness", "from_thread"})
+        name = check_text(body["target_harness"], "target_harness")
+        body["target_harness"] = canonical_name(name, project.spec.config.get("harnesses"))
+        item = self.dispatch_queue.enqueue_dispatch(pid, **body)
+        if self.auth is not None and "tasks:read" not in principal.scopes:
+            # A write-only replay must not become a result lookup.
+            item = {k: item[k] for k in ("project_id", "dispatch_id", "state", "idempotent_replay") if k in item}
+        return HttpResponse(200 if item.get("idempotent_replay") else 201, {"dispatch": item})
+
+    def _handle_get_dispatch(self, params, raw_body, headers, query):
+        pid = params["pid"]
+        self._authenticate(headers, "tasks:read", pid)
+        item = self.dispatch_queue.get_dispatch(pid, params["did"], include_output=_query_flag(query, "include_output"))
+        return HttpResponse(200, {"dispatch": item})
+
+    def _handle_list_dispatches(self, params, raw_body, headers, query):
+        pid = params["pid"]
+        self._authenticate(headers, "tasks:read", pid)
+        items = self.dispatch_queue.list_dispatches(pid, state=query.get("state"),
+            from_task_id=query.get("from_task_id"), limit=int(query.get("limit", 50)))
+        return HttpResponse(200, {"dispatches": items})
+
+    def _handle_claim_dispatches(self, params, raw_body, headers, query):
+        principal = self._authenticate_coord_relay(headers)
+        body = self._parse_json(raw_body)
+        requested = _text_list(body.get("project_ids"), "project_ids")
+        allowed = self._relay_claim_projects(principal, requested)
+        if requested and not allowed.issuperset(requested):
+            raise AuthorizationError("not authorized for requested dispatch projects")
+        check_exact_keys(body, {"host_id", "harnesses"}, "dispatch claim",
+                         optional={"project_ids", "worker_id", "limit", "lease_seconds"})
+        items = self.dispatch_queue.claim_dispatches(sorted(allowed), host_id=body.get("host_id"),
+            harnesses=_text_list(body.get("harnesses"), "harnesses"), worker_id=body.get("worker_id", principal.name),
+            limit=body.get("limit", 1), lease_seconds=body.get("lease_seconds"))
+        return HttpResponse(200, {"dispatches": items})
+
+    def _handle_complete_dispatch(self, params, raw_body, headers, query):
+        pid = params["pid"]
+        principal = self._authenticate_coord_relay(headers)
+        if pid not in self._allowed_project_ids(principal):
+            raise AuthorizationError("not authorized for dispatch project")
+        body = check_exact_keys(self._parse_json(raw_body), {"claim_token", "state"}, "completion",
+                                optional={"ok", "effective_permission", "exit_code", "elapsed_s", "session_id",
+                                          "output", "error", "permission_decisions"})
+        item = self.dispatch_queue.complete_dispatch(pid, params["did"], **body)
+        return HttpResponse(200, {"dispatch": item})
 
     def _metadata_projects(self, headers, project_id):
         try:

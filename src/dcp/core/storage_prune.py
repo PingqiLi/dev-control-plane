@@ -85,6 +85,10 @@ def prune_history(db, current, cutoff, failed_cutoff, min_grace_seconds):
         # Older databases acquire the endpoint table on first coordination use.
         if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='coord_endpoints'").fetchone():
             results["pruned_coord_endpoints"] = delete_batch(conn, "coord_endpoints", "expires_at<=?", (current,))
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='subagent_dispatches'").fetchone():
+            from .dispatch_queue import prune_dispatches
+
+            results["pruned_subagent_dispatches"] = prune_dispatches(conn, current, BATCH_SIZE)
     for label, table, predicate, params in (
         ("publication_pins", "cas_pins", "owner_type='publication' AND created_at<?", (current - 3600,)),
         ("task_messages", "task_messages", "(state IN ('acked','acknowledged','expired','suppressed') AND updated_at<? "

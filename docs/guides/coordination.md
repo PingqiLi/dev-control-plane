@@ -79,6 +79,34 @@ To answer review requests using a configured read-only harness, start a consumer
 dcp coord consume --project <PROJECT_ID> --harness http_llm --model <MODEL> --kinds review_request --once
 ```
 
+## Dispatching headless subagents
+
+An agent in a restricted sandbox can enqueue work through an authenticated Core. An operator starts a worker on the host that has the checkout, harness binaries and machine-local `harnesses.toml`. Use the same Core and project for both commands. For local use, both processes can point to the same database with `--db`.
+
+```sh
+dcp coord dispatch-worker --project demo --host-id build-host \
+  --allowed-root /srv/work/demo --allowed-root /srv/reviews/demo \
+  --harness codex --harness claude-code --max-concurrent 2 --poll-seconds 2
+```
+
+Give each independent request its own project-scoped `--id`. Submit without waiting to let the worker run multiple turns in parallel. The paths below refer to directories on the worker host. Use separate worktrees for concurrent edits.
+
+```sh
+dcp coord dispatch --project demo --to-harness codex --to-host build-host \
+  --workdir /srv/work/demo --prompt "Check the test coverage" --id tests-1
+dcp coord dispatch --project demo --to-harness claude-code --to-host build-host \
+  --workdir /srv/reviews/demo --prompt-file review.txt --id review-1 --wait 90
+dcp coord dispatch-status --project demo --id tests-1
+```
+
+The caller needs `tasks:write` to enqueue and `tasks:read` to wait or check results. Workers need `notify:relay` or `tasks:write` for the project. Give these scopes only to trusted principals. A writer can request work on any worker serving that project. Without `--to-host`, any matching host can claim it. Without `--harness`, a worker advertises its registered harnesses, including configured ACP agents.
+
+- The worker resolves every `--allowed-root` at startup. It rejects a missing root or a non-directory. Each `--workdir` must be an existing absolute directory equal to or below one of those roots after resolving symlinks. Relative paths, `..` components and symlink escapes fail with `workdir_outside_allowed_roots`. This check controls the starting directory. Use an OS sandbox or a dedicated account to isolate what the harness can access after launch.
+- The default request is `readonly`. For edits, choose `--permission workspace_dev` (legacy `workspace_write`) or `workspace_full`. The machine-local harness ceiling defaults to `workspace_dev`. An excessive request fails before launch with `permission_exceeded`. Add `--clamp-permission` to accept a lower tier and check `effective_permission` in the receipt. [Harness configuration](../extending/harnesses.md)
+- Repeating the same request with the same ID returns its existing receipt. Changing the request under that ID causes a conflict. `--wait` only limits how long the caller polls. Check `dispatch-status` after a wait timeout. A runner timeout or expired worker lease produces `uncertain`. Inspect the host for side effects before issuing another request. Core never automatically runs it again.
+
+Core cancels unclaimed requests after seven days and retains terminal results for seven days. The status command reads full output from content storage. The project dispatch list returns bounded excerpts and accepts `state`, `from_task_id` and `limit` filters.
+
 ## Reading the local coordination check
 
 Run `dcp coord doctor` in the environment that starts the relay. In
