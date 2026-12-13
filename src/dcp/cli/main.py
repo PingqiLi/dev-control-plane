@@ -135,6 +135,7 @@ def _add_project_arg(parser: argparse.ArgumentParser) -> None:
 def _add_worktree_options(parser, *, create=False):
     flags = ["--worktree-dir", "--root"] if create else ["--worktree-dir"]
     parser.add_argument(*flags, type=Path, help="override the configured parent directory for new worktrees")
+    parser.add_argument("--no-hooks", action="store_true", help="skip the machine-local setup hook")
     parser.add_argument("--no-hydrate", action="store_true", help="skip copying, cloning and sharing local paths")
     parser.add_argument("--no-fetch", action="store_true", help="skip fetching canonical remote before creation")
     parser.add_argument("--mirrors-file", type=Path, help="override local_mirrors.json registry path")
@@ -1018,6 +1019,8 @@ def build_parser() -> argparse.ArgumentParser:
     gc_mode = wt_gc.add_mutually_exclusive_group()
     gc_mode.add_argument("--dry-run", action="store_true", help="inspect only; do not change local Git metadata")
     gc_mode.add_argument("--apply", action="store_true", help="prune dead local Git metadata and remove eligible clean linked worktrees")
+    wt_gc.add_argument("--force", action="store_true", help="continue removal after a failed teardown hook")
+    wt_gc.add_argument("--no-hooks", action="store_true", help="skip machine-local teardown hooks")
     wt_gc.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
 
     # 14. doctor
@@ -1330,8 +1333,8 @@ def _load_rebuttal_evidence(raw: str) -> Any:
 
 
 def _claim_task(pid: str, args: argparse.Namespace, client: CliClient) -> int:
-    if (args.worktree_dir or args.no_fetch or args.no_hydrate or args.mirrors_file) and args.worktree is not True:
-        raise UsageError("--worktree-dir, --no-fetch, --no-hydrate and --mirrors-file require --worktree creation")
+    if (args.worktree_dir or args.no_fetch or args.no_hydrate or args.no_hooks or args.mirrors_file) and args.worktree is not True:
+        raise UsageError("--worktree-dir, --no-fetch, --no-hydrate, --no-hooks and --mirrors-file require --worktree creation")
     registry = project_harness_registry(client, pid)
     harness = _resolve_required_harness(args, registry)
     if harness == "human" and args.worktree and not args.owner:
@@ -2323,6 +2326,8 @@ def _handle_hook(args: argparse.Namespace) -> int:
 
 
 def _handle_worktree(args: argparse.Namespace) -> int:
+    from .worktree_hooks import SetupFailed
+
     act = args.action
     if act == "create":
         try:
@@ -2332,9 +2337,12 @@ def _handle_worktree(args: argparse.Namespace) -> int:
                 branch=getattr(args, "branch", None),
                 root_dir=args.worktree_dir,
                 hydrate=not args.no_hydrate,
+                hooks=not args.no_hooks,
                 fetch=not bool(getattr(args, "no_fetch", False)),
                 registry_path=args.mirrors_file or local_delivery.registry_path(args),
             )
+        except SetupFailed as exc:
+            return emit_error("worktree_setup_failed", str(exc), details=exc.receipt)
         except (ValueError, RuntimeError) as exc:
             raise ValidationError(str(exc)) from exc
         # Worktree creation also accepts arbitrary slugs and works offline.
@@ -2370,6 +2378,8 @@ def _handle_worktree(args: argparse.Namespace) -> int:
                 project_id=getattr(args, "project", None),
                 stale_commits=int(getattr(args, "stale_commits", DEFAULT_BEHIND_WARN_COMMITS)),
                 apply=bool(getattr(args, "apply", False)),
+                hooks=not args.no_hooks,
+                force=args.force,
                 registry_path=getattr(args, "mirrors_file", None),
             )
         except (ValueError, RuntimeError) as exc:

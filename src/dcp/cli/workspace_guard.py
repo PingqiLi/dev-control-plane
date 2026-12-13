@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2088,11 +2088,12 @@ def create_worktree(
     branch: str | None = None,
     root_dir: Path | None = None,
     hydrate: bool = True,
+    hooks: bool = True,
     fetch: bool = True,
     registry_path: Path | None = None,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    from . import worktree_env
+    from . import worktree_env, worktree_hooks
 
     slug = _safe_filename(name).lower()
     if not slug:
@@ -2141,29 +2142,25 @@ def create_worktree(
         raise RuntimeError(f"worktree destination already exists: {wt_path}")
 
     eff_branch = str(branch or f"dcp/{slug}").strip()
-    add_res = _git_text(
-        mirror_dir,
-        "worktree",
-        "add",
-        "--no-track",
-        "-b",
-        eff_branch,
-        str(wt_path),
-        canonical_ref,
-        timeout=30,
-    )
-    if add_res.returncode != 0:
-        raise RuntimeError(f"git worktree add failed: {(add_res.stderr or add_res.stdout).strip()}")
+    config = worktree_hooks.configure(pid, hooks)
+    with ExitStack() as lifecycle:
+        with worktree_hooks.reserve(wt_path, name, config) as record:
+            add_res = _git_text(mirror_dir, "worktree", "add", "--no-track", "-b", eff_branch,
+                                str(wt_path), canonical_ref, timeout=30)
+            if add_res.returncode != 0:
+                raise RuntimeError(f"git worktree add failed: {(add_res.stderr or add_res.stdout).strip()}")
+            lifecycle.enter_context(worktree_hooks.checkout_lock(wt_path))
 
-    return {
-        "project_id": pid,
-        "mirror_repo_path": str(mirror_dir),
-        "worktree_path": str(wt_path.resolve()),
-        "hydration": worktree_env.hydrate(primary, wt_path, settings, _git_bytes),
-        "branch": eff_branch,
-        "base_ref": canonical_ref,
-        "base_commit": base_sha,
-    }
+        receipt = {
+            "project_id": pid,
+            "mirror_repo_path": str(mirror_dir),
+            "worktree_path": str(wt_path.resolve()),
+            "hydration": worktree_env.hydrate(primary, wt_path, settings, _git_bytes),
+            "branch": eff_branch,
+            "base_ref": canonical_ref,
+            "base_commit": base_sha,
+        }
+        return worktree_hooks.setup(receipt, record, config, hooks)
 
 
 def _detached_head_retain_reason(mirror: Path, head: str) -> str:
@@ -2189,9 +2186,13 @@ def gc_worktrees(
     project_id: str | None = None,
     stale_commits: int = DEFAULT_BEHIND_WARN_COMMITS,
     apply: bool = False,
+    hooks: bool = True,
+    force: bool = False,
     registry_path: Path | None = None,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
+    from . import worktree_hooks
+
     projects = load_mirrors_registry(registry_path)
     if project_id:
         entry = projects.get(project_id)
@@ -2227,8 +2228,8 @@ def gc_worktrees(
         after_list = _parse_worktree_porcelain(
             _git_text(mirror_resolved, "worktree", "list", "--porcelain", timeout=10).stdout
         )
+        slots = worktree_hooks.snapshot(prune=apply)
         wt_reports: list[dict[str, Any]] = []
-        removed_paths: list[str] = []
 
         for item in after_list:
             wt_p = Path(item["path"])
@@ -2287,20 +2288,15 @@ def gc_worktrees(
                 and eligible
             )
 
-            removed = False
-            remove_error = ""
-            if apply and removable:
-                rm_res = _git_text(mirror_resolved, "worktree", "remove", str(wt_resolved), timeout=20)
-                if rm_res.returncode == 0:
-                    removed = True
-                    removed_paths.append(str(wt_resolved))
-                else:
-                    remove_error = (rm_res.stderr or rm_res.stdout).strip()
-
+            branch = item.get("branch") or ("detached" if item.get("detached") else "")
+            lifecycle = worktree_hooks.collect(
+                mirror_resolved, wt_resolved, pid, branch, slots.get(str(wt_resolved)),
+                remove=apply and removable, enabled=hooks, force=force, git=_git_text,
+            )
             wt_reports.append(
                 {
                     "path": str(wt_resolved),
-                    "branch": item.get("branch") or ("detached" if item.get("detached") else ""),
+                    "branch": branch,
                     "head": wt_head[:12],
                     "behind_count": behind_count,
                     "dirty_files": dirty_count,
@@ -2309,9 +2305,8 @@ def gc_worktrees(
                     "broken_git": broken_git,
                     "is_current_cwd": is_current_cwd,
                     "removable_candidate": removable,
-                    "removed": removed,
+                    **lifecycle,
                     **({"retain_reason": retain_reason} if retain_reason else {}),
-                    **({"remove_error": remove_error} if remove_error else {}),
                 }
             )
 
@@ -2323,7 +2318,7 @@ def gc_worktrees(
                 "prunable_dead_metadata": prunable_before,
                 "pruned_dead_metadata": prunable_before if apply else 0,
                 "linked_worktrees": wt_reports,
-                "removed_count": len(removed_paths),
+                "removed_count": sum(row["removed"] for row in wt_reports),
                 "dry_run": not apply,
             }
         )

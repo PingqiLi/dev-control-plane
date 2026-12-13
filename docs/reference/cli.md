@@ -82,7 +82,22 @@ Both commands create a checkout from the canonical branch and apply the primary 
 
 The JSON receipt includes `worktree_path` and a `hydration` object. The `copied` list includes full copies made by explicit fallback. The `cow_cloned` and `shared` lists report successful clones and read-only links. Check `skipped` for entries with `path` and `reason` before using the checkout. Skipped paths do not fail creation. With `--no-hydrate`, the configured parent still applies, all four lists are empty and `disabled` is true.
 
-For a claim, use the bare `--worktree` flag to create and bind a new checkout. Passing an existing path to `--worktree` only binds that checkout and rejects creation options, including `--no-hydrate`.
+For a claim, use the bare `--worktree` flag to create and bind a new checkout. Passing an existing path to `--worktree` only binds that checkout and rejects creation options, including `--no-hydrate` and `--no-hooks`.
+
+Each new checkout gets a numeric `port_slot`. After hydration, DCP runs the optional [machine-local setup command](configuration.md#machine-local-worktree-hooks-and-ports). Use `--no-hooks` to skip setup while keeping hydration and port allocation. The receipt includes the hook environment in `env` and the outcome in `hooks.setup`.
+
+If setup fails, DCP exits nonzero and keeps the checkout and slot. The JSON error on stderr includes the stage, exit code, up to the last 4096 bytes of stderr and a timeout indicator when applicable. A failed claim setup leaves the lease active. Use the returned `claim_token` to continue or run the `next_action` command to requeue the task.
+
+### Collecting worktrees
+
+```sh
+dcp worktree gc --project <PROJECT_ID> --dry-run
+dcp worktree gc --project <PROJECT_ID> --apply
+```
+
+Inspection is the default. It runs no hooks and changes no reservations. Check each entry in `projects[].linked_worktrees` for eligibility, `port_slot`, `env` and `hooks.teardown`. Older worktrees without a slot get one only if teardown needs it.
+
+With `--apply`, DCP runs teardown immediately before removing each eligible checkout. Failure leaves that checkout and slot intact, records `remove_error` and continues with the other candidates. Use `--force` to proceed after a teardown failure or `--no-hooks` to skip teardown. Both options leave the usual Git removal safeguards in place. If another lifecycle operation holds the checkout lock, DCP skips removal even with `--force`. Check for running services yourself when bypassing teardown.
 
 ## Verification, schedules and snapshots
 

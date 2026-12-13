@@ -115,6 +115,37 @@ Each list defaults to empty. Paths are literal and relative to the primary check
 
 DCP skips missing sources, existing destinations, paths tracked in either checkout, directories containing tracked files, and unsafe entries. Absolute hydration paths, parent traversal, `.git` components and symlinks along a declared path are forbidden. A copied or cloned tree may contain relative symlinks only if they stay within that tree. An external interpreter link in a virtual environment, for example, causes DCP to skip that environment.
 
+### Machine-local worktree hooks and ports
+
+Configure commands in `~/.config/dcp/worktrees.toml` under the registered project ID. Set `DCP_WORKTREES_FILE` to an absolute path to select another file. Keep it outside Git checkouts, owned by the current user and writable only by that user. DCP ignores hook commands in checkout anchors and mirror registries.
+
+```toml
+[projects.demo]
+setup = ["/opt/tools/worktree-services", "start"]
+teardown = ["/opt/tools/worktree-services", "stop"]
+timeout_seconds = 60
+port_base = 10000
+port_stride = 100
+port_slots = 100
+```
+
+Replace `demo` and the example programs with your project ID and trusted local tools. Both commands are optional. Use a non-empty array of non-empty strings with an absolute executable or a program on the machine's PATH. DCP ignores relative PATH entries, rejects executables inside the mirror or linked checkout and passes arguments directly without shell expansion. Each command runs in the linked checkout with the operator's privileges. Avoid tools that automatically load untrusted scripts from that directory. The timeout applies separately to each command.
+
+The numeric settings above show the defaults. DCP assigns the lowest available integer slot starting at zero. It reserves a block of `port_stride` ports starting at `port_base + slot * port_stride`. Blocks must fit in ports 1 through 65535. If omitted, the slot count is capped at the number of complete blocks that fit. DCP avoids both duplicate slots and overlapping blocks across projects sharing the same guard state. It does not bind sockets or check other applications.
+
+The allocator uses a file lock and stores reservations in `worktree-ports.json` under `$DCP_STATE_DIR/workspace-guard` (by default `~/.local/state/dcp/workspace-guard`). Use the same state directory across invocations. Teardown keeps the original port assignment even if the settings change. Successful removal releases the slot. Allocation and applied garbage collection also reclaim entries for missing directories.
+
+Both hooks receive the following variables. The JSON receipt repeats these six values as strings in `env`.
+
+| Variable | Value |
+| --- | --- |
+| `DCP_WORKTREE_PATH` | Absolute checkout path |
+| `DCP_WORKTREE_NAME` | Checkout directory name |
+| `DCP_BRANCH` | Short Git branch name or `detached` |
+| `DCP_TASK_ID` | Original task ID or create argument, empty for a previously unregistered worktree |
+| `DCP_PORT_SLOT` | Reserved slot number |
+| `DCP_PORT_BASE` | First port of the reserved block |
+
 ## Server and proxy
 
 Server options include `--host`, `--port`, `--workers`, `--auth-config`, `--trusted-proxy-config` and rotating log options. Proxy access is **server-local**. The proxy file uses flat fields, without a `[proxy_access]` wrapper. Project policy cannot grant a proxy identity access. [Proxy configuration and launch examples](../operations/self-hosting.md)

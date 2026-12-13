@@ -19,6 +19,7 @@ from .errors import BOUNDARY_ERRORS, emit_error
 from .hints import author_hints, task_command
 from .path_observation import refresh
 from .quickstart import child_env
+from .worktree_hooks import SetupFailed
 from .workspace_guard import (bind_task_claim, create_worktree, _git_text, read_local_claim_state,
                               read_local_dcp_file, resolve_primary_repo_root)
 
@@ -33,9 +34,11 @@ def registry_path(args):
 
 def claim_worktree(args, pid, resp, client, emit):
     task = resp["task"]
+    tree = {}
     try:
         tree = create_worktree(args.task_id, project_id=pid, root_dir=args.worktree_dir,
-                               fetch=not args.no_fetch, hydrate=not args.no_hydrate, registry_path=registry_path(args))
+                               fetch=not args.no_fetch, hydrate=not args.no_hydrate, hooks=not args.no_hooks,
+                               registry_path=registry_path(args))
         path = Path(tree["worktree_path"])
         if not bind_task_claim(pid, task, cwd=path, explicit=True):
             raise ValidationError(f"could not bind claim to {path}")
@@ -48,9 +51,11 @@ def claim_worktree(args, pid, resp, client, emit):
         refresh(client, pid, args.task_id, task["claim_token"], resp.pop("path_observation", None),
                 cwd=path, initialize=True)
     except (*BOUNDARY_ERRORS, RuntimeError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, SetupFailed):
+            tree = exc.receipt
         release = task_command(args, pid, args.task_id, "requeue", "--claim-token", task["claim_token"])
         return emit_error("worktree_setup_failed", f"Claim lease is still active: {exc}", next_action=release,
-                          details={**resp, "claim_active": True, "claim_token": task["claim_token"]})
+                          details={**resp, **tree, "claim_active": True, "claim_token": task["claim_token"]})
     # The enriched context is the only author-facing copy of the task plan.
     receipt = {k: task[k] for k in ("project_id", "task_id", "claim_token", "state", "owner_thread") if k in task}
     claim = task.get("context") or {}
