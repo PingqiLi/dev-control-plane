@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import PureWindowsPath
 
 from .harness_policy import local_harness_settings, validate_harnesses
 from .review_policy import BLOCKING_SEVERITIES, candidate_reviewer_config, resolve_pre_land, review_cfg, review_post_land_cfg, review_signoff_cfg, validate_signoff
@@ -45,8 +46,17 @@ def resolve_protected_paths(config):
     return tuple(dict.fromkeys(paths))
 
 
-def resolve_path_mode(config):
-    """Resolve task path permissions from the registered project alone."""
+def check_exclusive_path(value, label):
+    """Apply the same literal path grammar to project grants and claim requests."""
+    path = check_safe_relpath(value, label)
+    require(path != "." and not path.startswith(("-", "!")) and not PureWindowsPath(path).drive
+            and not any(c in path for c in "*?[]\\"),
+            f"{label} must contain literal paths below the repository root")
+    return path
+
+
+def resolve_path_settings(config) -> tuple[str, tuple[str, ...]]:
+    """Validate the configured mode and the exceptions for new exclusive requests."""
     tasks = (config or {}).get("tasks", {})
     require(isinstance(tasks, Mapping), "tasks must be a mapping")
     mode = tasks.get("path_mode", "legacy")
@@ -55,7 +65,17 @@ def resolve_path_mode(config):
     parallel = tasks.get("parallel_paths", False)
     require(type(parallel) is bool, "tasks.parallel_paths must be a boolean")
     require(not parallel or mode == "adaptive", "tasks.parallel_paths requires adaptive path mode")
-    return mode
+    if "exclusive_path_prefixes" not in tasks:
+        return mode, ()
+    prefixes = tasks["exclusive_path_prefixes"]
+    require(parallel, "tasks.exclusive_path_prefixes requires tasks.parallel_paths")
+    require(isinstance(prefixes, list), "tasks.exclusive_path_prefixes must be a list")
+    return mode, tuple(dict.fromkeys(check_exclusive_path(p, "tasks.exclusive_path_prefixes") for p in prefixes))
+
+
+def resolve_path_mode(config):
+    """Resolve task path permissions from the registered project alone."""
+    return resolve_path_settings(config)[0]
 
 
 def validate_policy(config, provider, adapter):

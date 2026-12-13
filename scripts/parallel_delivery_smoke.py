@@ -73,7 +73,8 @@ class Rehearsal:
             "generic.v1",
             {
                 "tasks": (
-                    {"path_mode": "adaptive", "parallel_paths": True} if parallel_plans
+                    {"path_mode": "adaptive", "parallel_paths": True, "exclusive_path_prefixes": ["one.txt"]}
+                    if parallel_plans
                     else {"path_mode": "adaptive", "shared_non_exclusive_paths": ["registry.py"]}
                 ),
                 "merge": {"target_branch": "main", "strategy": "squash", "local_only": True},

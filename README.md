@@ -1,6 +1,6 @@
 # Dev Control Plane
 
-DCP is a self-hosted, local-first development control plane with **zero third-party runtime dependencies**. Humans and coding agents claim tasks from one board, reserve the files they need, verify a candidate commit in isolation and land it atomically with an exact-head compare-and-swap. A dependent task becomes ready automatically when its prerequisites finish.
+DCP is a self-hosted, local-first development control plane with **zero third-party runtime dependencies**. Humans and coding agents claim tasks from one board, work in separate checkouts, verify a candidate commit in isolation and land it atomically with an exact-head compare-and-swap. A dependent task becomes ready automatically when its prerequisites finish.
 
 [English documentation](docs/index.md) · [Agent setup template](docs/getting-started/agent-setup.md) · [中文入门与文档导航](docs/zh/index.md) · [Release notes](CHANGELOG.md)
 
@@ -8,12 +8,12 @@ DCP is a self-hosted, local-first development control plane with **zero third-pa
 | --- | --- |
 | DCP | Owns the task graph, path leases, verification receipts and the decision to advance the target branch. |
 | GitHub Issues / Actions | Track public work and run CI. DCP can mirror issues, observe checks and deliver through a PR. |
-| Linear | Plan and prioritize product work. Teams can turn a selected outcome into a DCP task with owned paths and acceptance criteria. |
+| Linear | Plan and prioritize product work. Teams can turn a selected outcome into a DCP task with planned paths and acceptance criteria. |
 | Coding agents (Codex, Claude Code, Antigravity, Cursor, Gemini CLI, custom CLIs) | Write or review changes in a session. A harness connects that session to a task, claim and isolated worktree. |
 
 ```text
-Human or agent A ── claim paths ── worktree A ─┐
-Human or agent B ── claim paths ── worktree B ─┴─► stage candidate
+Human or agent A ── claim task A ── worktree A ─┐
+Human or agent B ── claim task B ── worktree B ─┴─► stage candidate
                                                         │
                                            isolated verification + gate
                                                         │
@@ -53,7 +53,9 @@ dcp task add --title "Document how to run tests" --paths README.md --ac "README 
 dcp task claim --id T-1 --harness human --worktree
 ```
 
-Change into the returned `worktree_path`, edit `README.md` and commit the change there. Run `dcp land --wait` from that worktree, check `operation.state = succeeded` and `task_completion.state`, then sync your primary checkout with `git pull --ff-only dcp-local <DEFAULT_BRANCH>` (using `default_branch` from the `dcp init` receipt) and prune eligible worktrees with `dcp worktree gc --project <PROJECT_ID> --apply` (recently squash-merged worktrees may remain until eligible).
+Change into the returned `worktree_path` and run `dcp task context --id T-1`. The `paths` field is a plan. When `dcp guide` permits parallel plans, two tasks can name and edit the same file in separate worktrees. DCP checks the actual changes against the latest target at land. [How path coordination works](docs/guides/path-coordination.md)
+
+Edit `README.md` and commit the change there. Run `dcp land --wait` from that worktree, check `operation.state = succeeded` and `task_completion.state`, then sync your primary checkout with `git pull --ff-only dcp-local <DEFAULT_BRANCH>` (using `default_branch` from the `dcp init` receipt) and prune eligible worktrees with `dcp worktree gc --project <PROJECT_ID> --apply` (recently squash-merged worktrees may remain until eligible).
 
 - **Connect coding agents to your repo:** drop our copy-paste template into your repo's `AGENTS.md` / `CLAUDE.md` — [Agent setup guide](docs/getting-started/agent-setup.md)
 - **Full repository onboarding & troubleshooting:** [Onboard a repository](docs/getting-started/onboard-a-repository.md) · [Worker workflow](docs/guides/worker-workflow.md)

@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from ...core import ConflictError, NotFoundError
+from ...core.tasks.path_guidance import path_instruction
 from ...core.tasks.path_scope import path_capabilities
 from ...core.schema import check_exact_keys, check_text, require
 from ...core.tasks import OPERATOR_PRIVILEGED_DECISION_ACTIONS
@@ -351,7 +352,8 @@ class UiRouterMixin:
                 for t in self.tasks.next_ready_tasks(pid, limit=20)
             }
             ops_list = delivery_rows(self.ops.delivery_board(pid))
-            active_proj["path_capabilities"] = path_capabilities(active_proj.get("config"))
+            caps = path_capabilities(active_proj.get("config"))
+            active_proj["path_capabilities"] = {**caps, "instruction": path_instruction(caps)}
             if len(task_records) <= 12:
                 for record, row in zip(task_records, tasks_list):
                     add_path_details(self, record, row, ops_list, active_proj["config"], progress_data.get("active_leases") or ())

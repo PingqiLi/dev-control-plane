@@ -8,6 +8,7 @@ from ..projects import ProjectRegistry
 from ..schema import loads_strict_json
 from .review_feedback import cleared, open_items, select_feedback
 from .interface_contracts import interface_view
+from .path_guidance import author_path_guidance
 from .fsm import get_blocked_since, get_effective_block_kind, get_escalation_kind, get_escalation_source
 from .models import (TASK_CONTEXT_TEXT_LIMIT, TaskRecord, build_spec_status, spec_thin_warning,
                      acceptance_contract_sha256, get_task_spec_rev, remaining_claim_paths)
@@ -19,9 +20,8 @@ _SYMMETRY_REWORK_PROMPT = (
     "一次性成套实现并补齐对称回归测试收口。"
 )
 _LOCKED_SCOPE_REWORK_PROMPT = (
-    "当前已启用锁定清单返工（locked_rework_findings）：仅针对锁定条目修复并补齐定向回归测试，"
-    "严禁顺手重构无关路径以防引入新回归；动手前先一次性核对真实生产调用入口并对齐 owned_paths，"
-    "避免边修边多次扩展路径。"
+    "仅修复锁定清单（locked_rework_findings）中仍开放的问题，核对真实入口并补齐定向回归测试。"
+    "清单只限定问题范围，路径处理遵循本次任务的 path_guidance。"
 )
 _MAX_REWORK_FINDINGS = 10
 _MAX_PRIOR_REJECT_SUMMARIES = 4
@@ -425,6 +425,8 @@ class TaskBoardViewsMixin:
                 l for l in self.active_leases(project_id) if l["task_id"] != task_id
             ],
         }
+        config = ProjectRegistry(self.db).get(project_id).spec.config
+        packet["path_guidance"] = author_path_guidance(config, task)
         if task._holds_claim and task.context.get("claim_exclusive_paths"):
             # Do not expose internal delivery fences as user-requested leases.
             if exclusive := remaining_claim_paths(task.planned_paths, task.context):
@@ -466,7 +468,6 @@ class TaskBoardViewsMixin:
             packet["description_truncated"] = contract["status"] == "truncated"
             if contract["status"] in ("truncated", "missing_cas"):
                 packet["full_contract_hint"] = f"dcp task show --project {project_id} --id {task_id}"
-            config = ProjectRegistry(self.db).get(project_id).spec.config
             matched = _matched_path_rubrics(config, task.planned_paths)
             if matched:
                 packet["matched_rubrics"] = matched

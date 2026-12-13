@@ -19,13 +19,14 @@ PYTHONPATH=src python3 -m pytest -q tests/test_adaptive_delivery_identity.py tes
 
 The `--parallel-plans` run enables `tasks.parallel_paths` in an adaptive
 project with no shared-path exceptions. Both authors name the same existing
-file in their plans. They claim it in separate worktrees and submit against
+file in their plans. They claim separate tasks in their own worktrees and submit against
 the same base. The second delivery checks the combined tree on the updated
 branch and keeps both edits. No path lease or author message is needed for
 the clean merge. The same-line and new-file collisions also start with
 identical plans and exercise recovery by the second author.
 
-In a separate case an author explicitly reserves a file outside its plan.
+In a separate case the disposable project's policy permits an explicit
+reservation for a particular file. An author reserves it outside its plan.
 Another author can claim a task that names that file. Its delivery waits
 without starting CI, then resumes once after restart and release. The
 fixture releases the explicit reservation through the reopened server.

@@ -16,9 +16,11 @@ in the audit log.
 1. Read the note with `dcp msg read --id <MESSAGE_ID>`. The current status in
    `message.metadata` is `recheck`, `contract_changed`, `stale` or `expired`.
    Recheck the task in the queue even after a timeout.
-2. Check the live task with `dcp task show --id <TASK_ID>`. If another worker
-   holds a needed path, coordinate a release before claiming. Acknowledging a
-   message, receiving a reply or releasing a path cannot complete a dependency.
+2. Refresh `dcp guide` and check the live task with `dcp task show --id <TASK_ID>`.
+   With parallel plans, another worker can hold a path and you can still
+   claim the task normally. Coordinate a release only for a confirmed blocker.
+   Acknowledging a message, receiving a reply or releasing a path cannot
+   complete a dependency.
 3. Claim the task in a fresh worktree and read `dcp task context --id <TASK_ID>`.
    Compare the checkpoint with current upstream contracts and evidence. If
    `changed_contract_ids` lists an upstream task, check its new acceptance

@@ -1,6 +1,6 @@
 # Tasks, dependencies and leases
 
-A task contains an outcome, acceptance criteria, dependencies and repository-relative owned paths. A task enters the ready queue once its dependencies are satisfied. Claim checks the current graph and active reservations transactionally, so two workers can safely select the same next task and only one acquires its claim.
+A task contains an outcome, acceptance criteria, dependencies and an optional plan of repository-relative paths. A task enters the ready queue once its dependencies are satisfied. Only one worker can claim a given task at a time. Separate tasks can name the same file when the live project guide permits parallel plans.
 
 ```text
 pending ── prerequisites complete ──► ready ── claim ──► claimed
@@ -13,7 +13,9 @@ pending ── prerequisites complete ──► ready ── claim ──► cla
 Cancellation ends eligible work in cancelled.
 ```
 
-Overlapping exclusive paths conflict, including parent and child paths. Projects can configure shared paths under `tasks.shared_non_exclusive_paths`. Compatible shared claims can coexist, while an exclusive reservation still conflicts. Protected paths remain exclusive. `delivery_scope` records the permitted scope and `reserved_paths` shows what the owner currently holds. A holder can surrender a reservation early so another task can proceed.
+Check `dcp guide` for project policy and `dcp task context --id <TASK_ID>` for the current plan. New parallel claims take no reservation from the plan. A claim made under an earlier policy can still hold paths. The task record's `reserved_paths` shows its reservations, including temporary delivery holds. Older claims may derive these from the declared scope and the project's shared prefixes.
+
+Exclusive reservations cover descendants and conflict with overlapping parent reservations. They can delay a competing write at land. Releasing a reservation leaves the plan intact. Protected paths still require the appropriate declaration and authorization. DCP verifies actual Git changes and checks the latest target before publishing. [Path coordination](../guides/path-coordination.md)
 
 `owner_gen` identifies an ownership generation. The claim token fences updates by stale owners. Changes to the contract bump `spec_rev`. Read the updated task context and acknowledge that revision before delivery. On ambiguity, escalate with the current claim. An operator chooses an option against the active decision ID, then the board resumes, requeues or settles according to the decision. [Commands and receipts](../guides/worker-workflow.md)
 

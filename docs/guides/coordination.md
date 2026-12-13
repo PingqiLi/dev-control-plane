@@ -1,6 +1,10 @@
 # Coordinate concurrent workers
 
-The claim receipt identifies the holder of overlapping paths. Send a request with a return task ID. The holder can reply, finish work on the path and surrender the reservation. Wait on the message ID, then retry the claim once the board shows the path is available.
+Start with `dcp guide` and the current `dcp task context --id <TASK_ID>`. When parallel plans are enabled, two tasks can plan and edit the same file in separate worktrees. Continue ordinary work without contacting a peer just because the plans overlap. For a waiting delivery, [track the original operation](#wait-for-a-delivery-path).
+
+## Coordinate a confirmed reservation
+
+Only request a release when the conflict receipt identifies a blocking holder and a path. The requester can wait for a reply. The holder can finish the affected work and release the reservation. Retry a rejected claim after release. A queued delivery already has an operation ID and resumes automatically.
 
 ```sh
 dcp msg request-release --to-task T-2 --from-task T-1 --paths src/export.py --harness codex
@@ -24,7 +28,7 @@ holding a worker slot or polling the writer while a future retry is scheduled.
 
 Releasing the last blocking path makes a waiter eligible immediately. A retry must still check the current claim, task revision, target and complete Git diff. If a release races registration, the engine checks again inside the registration transaction. Duplicate notifications cannot run a second attempt. A newer authenticated submission supersedes the old queued candidate. Cancelling a wait leaves the local worktree intact.
 
-For a circular wait, the engine can surrender a blocking prefix owned by a safely paused, authenticated candidate. Priority, waiting time and task ID determine which candidate yields. The saved plan, commit and worktree survive. The receipt lists `yielded_paths` and the audit log records the release. An active merge, an unsettled side effect, a missing claimant or an abbreviated path prevents automatic surrender.
+For a circular wait, the engine can surrender an automatic reservation from a safely paused, authenticated candidate. Priority, waiting time and task ID determine which eligible candidate yields. The saved plan, commit and worktree survive. The receipt lists `yielded_paths` and the audit log records the release. Explicit leases stay with their holders. Where a waiting receipt provides a `coordination_command`, the authors can arrange release of a finished prefix. An active merge, an unsettled side effect, a missing claimant or an abbreviated path prevents automatic surrender.
 
 The fallback retry delay grows from 5 to 60 seconds. After 12 deferrals or 10 minutes the operation fails with `path_wait_timeout`. Inspect the holder and coordinate a release before submitting a new attempt. A temporary wait never creates a task dependency or a quality rejection.
 

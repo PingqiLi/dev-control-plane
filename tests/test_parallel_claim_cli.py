@@ -12,7 +12,8 @@ from test_guide_worktree_ux import _init_bare_and_mirror
 from test_shared_non_exclusive_paths_and_lean_context import add, make_app, post
 
 
-PARALLEL = {"tasks": {"path_mode": "adaptive", "parallel_paths": True}}
+PARALLEL = {"tasks": {"path_mode": "adaptive", "parallel_paths": True,
+                      "exclusive_path_prefixes": ["src", "docs"]}}
 CLAIM = ["task", "claim", "--project", "demo", "--id", "T-1", "--harness", "human", "--owner", "worker"]
 
 
@@ -69,7 +70,8 @@ def test_worktree_claim_confirms_lock_without_expanding_author_plan(tmp_path, mo
     assert receipt["context"]["paths"] == ["README.md"]
 
 
-@pytest.mark.parametrize("caps", [None, {}, {"parallel_paths": False}, {"parallel_paths": "true"}])
+@pytest.mark.parametrize("caps", [None, {}, {"parallel_paths": False}, {"parallel_paths": "true"},
+                                  {"parallel_paths": True}, {"parallel_paths": True, "exclusive_requests": "true"}])
 def test_old_or_disabled_server_gets_no_claim_post(tmp_path, monkeypatch, capsys, caps):
     app = make_app(tmp_path)
     add(app.tasks, "T-1", "src/a")
@@ -82,7 +84,9 @@ def test_old_or_disabled_server_gets_no_claim_post(tmp_path, monkeypatch, capsys
 
     monkeypatch.setattr(_LocalAppClient, "request", old_server)
     assert main(["--db", str(app.db.path), *CLAIM, "--exclusive-paths", "src/a"]) == 2
-    assert "parallel_paths" in json.loads(capsys.readouterr().err)["message"]
+    msg = json.loads(capsys.readouterr().err)["message"]
+    assert "No claim was submitted" in msg
+    assert ("exclusive requests" if caps and caps.get("parallel_paths") is True else "parallel_paths") in msg
     assert calls == [("GET", "/v1/projects/demo/guide?compact=true")]
     assert app.tasks.get("demo", "T-1").state == "ready"
 
@@ -123,7 +127,8 @@ def test_guide_describes_only_enabled_claim_capabilities(tmp_path, enabled):
     app = make_app(tmp_path, PARALLEL if enabled else {"tasks": {"path_mode": "adaptive"}})
     for query in ({}, {"compact": "true"}):
         guide = app.dispatch("GET", "/v1/projects/demo/guide", query=query).body
-        assert ("--exclusive-paths" in guide["markdown"]) == enabled
+        assert "--exclusive-paths" not in guide["markdown"]
+        assert guide["path_capabilities"].get("exclusive_requests", False) is enabled
         assert guide["path_capabilities"].get("parallel_paths", False) is enabled
         assert "--exclusive-paths" not in guide["commands"]["claim_worktree"]
     if not enabled:

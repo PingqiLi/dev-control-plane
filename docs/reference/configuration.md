@@ -9,7 +9,7 @@ Register a TOML or JSON manifest. Start from the [generic multi-lane template](.
 | `[project]` | Required `id`. Defaults include provider `local`, branch `main` and adapter `generic.v1`. For GitHub set `provider`, `host`, `repository_id` and `repo` (owner/name). |
 | `task_authority`, `delivery_mode` | Select the task authority and the Git delivery target. See [GitHub](../guides/github.md) for independent mirror and backup settings. |
 | `[[task_display_prefixes]]` | Map a category `label` to an ID `prefix`. Agents discover configured labels through the live guide. |
-| `[tasks]`, `protected_paths` | Shared non-exclusive paths and controlled new-file allowances. Declare protected repository paths as a top-level list. |
+| `[tasks]`, `protected_paths` | Path planning, claim reservations and automatic expansion. Declare protected repository paths as a top-level list. |
 | `[verify]` | Pick `executor`, canonical `repo_path`, optional cache key, image and runtime profile. Use `strategy = "commands"` or `"python_monorepo"`. |
 | `[[verify.commands]]` | Give each command a unique name and argv array in `cmd`. Optional controls include `cwd`, `paths`, stage, timeout, per-lane image and services. [Docker and PostgreSQL](../../examples/docker-postgres/project.toml) |
 | `[merge]` | Target branch, merge strategy, auto-merge and local-only delivery. Migration prefixes select Alembic validation and locks. Other serialized prefixes can protect shared infrastructure. |
@@ -45,22 +45,39 @@ path_mode = "adaptive"
 parallel_paths = true
 adaptive_paths = ["src", "tests"]
 shared_non_exclusive_paths = ["docs"]
+exclusive_path_prefixes = ["src/generated"]
 ```
 
 Set `parallel_paths = true` to separate the task plan from claim reservations.
 This option requires `path_mode = "adaptive"` and defaults to false. On a new
 parallel claim, overlapping plans can run together. No planned path creates a
-reservation. The optional `--exclusive-paths` claim argument requests exclusive
-access even under a shared prefix. Specify literal files or subdirectories,
-without wildcards or a whole-repository lock. A reservation does not extend
-the allowed delivery scope. Keep existing leases until their normal release.
-Changing the policy does not retroactively acquire or drop claim reservations.
+reservation. Check `dcp guide --json` for the registered policy and the
+current task receipt for actual reservations.
 
 Use literal repository-relative paths. An omitted `adaptive_paths` permits ordinary files throughout the repository. An empty list disables expansion. Protected prefixes, migration and serialized paths, the goal catalog, root dotfiles and dot-directories, CI entrypoints, shared test configuration and package initializers require an explicit declaration. Explicit declarations still respect review, verification, serialization and governance rules. Under adaptive coordination `allow_new_test_files = false` disables implicit additions under the test prefixes and `allow_new_sibling_splits = false` disables other implicit additions. Verify the service capability before relying on automatic expansion.
 
 Reports contain up to 256 files and 32 KiB per snapshot. They carry paths only, with added files marked separately. Identical reports keep their revision. Overlapping observations warn both authors when they next report. A conflicting exclusive reservation or an unauthorized file rejects the entire update. A complete empty report withdraws the author's suggestions. Missing or partial reports leave existing records intact.
 
 Observations belong to one claim generation. A release, scope edit or relevant project policy change invalidates the snapshot for refresh. Expired and replaced claims cannot supply evidence. Switching to a stricter mode leaves the task plan and explicit locks intact. The next delivery evaluates the current policy, regardless of the earlier report.
+
+### Exceptions for exclusive claims
+
+Use `tasks.exclusive_path_prefixes` only for work that genuinely requires
+competing writes to wait. The setting requires both `path_mode = "adaptive"`
+and `parallel_paths = true`. Omitting it or setting it to `[]` denies new
+exclusive requests. An entry permits a request for that literal
+repository-relative path or its descendants. It never acquires a lease by
+itself. The example permits `src/generated` and `src/generated/index.py`,
+but excludes `src` and `src/generated-old`. Wildcards and the repository
+root are invalid.
+
+For an approved exception, the [CLI](cli.md#exclusive-claim-exceptions)
+accepts `--exclusive-paths` at claim time. The server checks each requested
+path against the current list and active reservations. A confirmed lease
+blocks overlapping lease requests and competing deliveries even under a
+shared prefix. It grants no additional write permission. Narrowing or
+removing the list leaves existing leases in place until release. Remove
+the setting before disabling parallel plans.
 
 ### Delivery and path conflicts
 

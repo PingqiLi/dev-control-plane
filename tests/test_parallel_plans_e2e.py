@@ -25,7 +25,8 @@ def test_planned_same_file_uses_git_and_defers_only_for_an_explicit_holder():
 
 
 def test_board_separates_plans_from_live_exclusivity_and_keeps_prompts_light(tmp_path):
-    config = {"tasks": {"path_mode": "adaptive", "parallel_paths": True}}
+    config = {"tasks": {"path_mode": "adaptive", "parallel_paths": True,
+                        "exclusive_path_prefixes": ["src/only.py"]}}
     app = make_app(tmp_path, config)
     try:
         for tid in ("A", "B"):

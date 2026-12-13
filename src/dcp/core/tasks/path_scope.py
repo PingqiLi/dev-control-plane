@@ -7,11 +7,11 @@ same path rules to identify risks early, but it never proves what was changed.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..policy import resolve_path_mode, resolve_protected_paths
+from ..policy import resolve_path_mode, resolve_path_settings, resolve_protected_paths
 from .models import is_shared_non_exclusive_path, normalize_owned_paths, paths_overlap
 
 DEFAULT_NEW_TEST_PREFIXES: tuple[str, ...] = ("tests",)
@@ -42,6 +42,9 @@ class PathScopePolicy:
     mode: str = "legacy"
     adaptive_paths: tuple[str, ...] | None = None
     parallel_paths: bool = False
+    # Only new acquisitions use this rule. Changing the list does not change
+    # delivery permissions or invalidate a fence for an existing claim.
+    exclusive_path_prefixes: tuple[str, ...] = field(default=(), compare=False)
 
 
 def _norm_rel(path: str) -> str:
@@ -77,7 +80,7 @@ def resolve_path_scope_policy(project_config: Mapping[str, Any] | None) -> PathS
         prefixes = normalize_owned_paths([p for p in raw_prefixes if isinstance(p, str) and p.strip()])
     else:
         prefixes = DEFAULT_NEW_TEST_PREFIXES
-    mode = resolve_path_mode(cfg)
+    mode, exclusive_prefixes = resolve_path_settings(cfg)
     protected = list(resolve_protected_paths(cfg))
     if mode == "adaptive":
         for key in ("serialized_path_prefixes", "frozen_migration_prefixes"):
@@ -90,6 +93,7 @@ def resolve_path_scope_policy(project_config: Mapping[str, Any] | None) -> PathS
         protected_paths=tuple(dict.fromkeys(protected)),
         mode=mode,
         parallel_paths=tasks.get("parallel_paths", False),
+        exclusive_path_prefixes=exclusive_prefixes,
         adaptive_paths=normalize_owned_paths(tasks["adaptive_paths"]) if "adaptive_paths" in tasks else None,
     )
 

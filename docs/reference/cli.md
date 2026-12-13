@@ -106,6 +106,34 @@ With `--apply`, DCP runs teardown immediately before removing each eligible chec
 
 On the execution host, `dcp doctor` checks configured harnesses and reviewers. The `:auth` checks include a status, detail and fix hint. Missing executables and missing or rejected credentials fail preflight. Unknown status calls for manual verification. The checks use no model tokens. See [CLI presets and authentication](../extending/harnesses.md#detect-installed-cli-agents).
 
+## Exclusive claim exceptions
+
+Ordinary workers use the standard claim from `dcp guide`. When a project
+explicitly permits an exception, the claim command accepts
+`--exclusive-paths` for the smallest required file or directory. The CLI
+checks `path_capabilities.exclusive_requests` before submitting an explicit
+request. A false or missing value stops that request. A true value means
+the project has configured exceptions. Only the server can approve the
+specific paths. Inspect the claim receipt before relying on a reservation.
+
+For a project that permits `src/generated` under
+[`tasks.exclusive_path_prefixes`](configuration.md#exceptions-for-exclusive-claims),
+an operator can reserve a single generated file for a task.
+
+```sh
+dcp task claim --id <TASK_ID> --harness human --worktree --exclusive-paths src/generated/index.py
+```
+
+Release it from the bound worktree when the task no longer needs the hold.
+
+```sh
+dcp task release-paths --id <TASK_ID> --paths src/generated/index.py
+```
+
+Release leaves the task plan intact. A lease never replaces authorization
+for a protected change. For a shared external service, use the project's
+[resource coordination](../guides/coordination.md).
+
 ## Verification, schedules and snapshots
 
 `dcp verify --aggregate nightly --commit <SHA> --no-reuse` requests a fresh run and generates a new operation ID. To retry the same submission after a lost response, supply the same explicit `--operation-id` and arguments. With reuse enabled, workers can wait for an identical in-flight plan for the same project and commit and reuse passing evidence.

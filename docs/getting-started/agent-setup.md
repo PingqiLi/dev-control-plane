@@ -15,21 +15,21 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
    ```sh
    dcp guide
    ```
-   Read the returned task authority, allowed category labels, verification rules and delivery command.
+   Read the returned task authority, path policy, allowed category labels, verification rules and delivery command. Refresh the guide when resuming from a saved prompt.
 
 2. **Pick or claim one task in an isolated worktree:**
    ```sh
    dcp task next --limit 1
    dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree
    ```
-   Change into the returned `worktree_path`, then read the full task packet before editing:
+   Change into the returned `worktree_path`, then read the current task context before editing:
    ```sh
    dcp task context --id <TASK_ID>
    ```
    If `compound_lessons` are returned, read every lesson's `mechanism` and `check` before writing code and re-verify them before landing.
 
 3. **Implement and test in the bound worktree**
-   - Treat `paths` as the plan and follow the live guide. Strict mode requires every changed path to be declared. Read-only projects cannot deliver code.
+   - Treat `paths` as the plan. When the live guide permits parallel plans, use the ordinary claim above even if another task plans the same file, shared interface or refactor. Use separate worktrees. Check the current claim receipt for actual reservations.
    - When the guide confirms automatic delivery, related changes need no extra path commands or hooks. Read any `path_advisory`. Protected files still require explicit authorization. Otherwise follow the declared scope and the guide's listed exceptions.
    - Run targeted tests inside the worktree and commit your changes.
 
@@ -37,7 +37,7 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
    ```sh
    dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
    ```
-   Wait until `operation.state` is `succeeded` and inspect `task_completion.state` (`done` or `awaiting_acceptance`). If a wait times out, run the receipt's `follow_up_command`.
+   Wait until `operation.state` is `succeeded` and inspect `task_completion.state` (`done` or `awaiting_acceptance`). Follow the original operation during a path wait. If a wait times out, run the receipt's `follow_up_command`. For a merge conflict, reconcile both changes in the original worktree, retest and submit a new commit.
 
 5. **Escalate or block instead of guessing:**
    - Ambiguous requirement or design choice:

@@ -4,7 +4,7 @@
 
 ## Standard DCP delivery loop
 
-Before creating, changing, claiming or delivering a TaskBoard task, run `dcp guide` in the registered checkout. It returns the current task authority, semantic category labels and project-specific commands.
+Before creating, changing, claiming or delivering a TaskBoard task, run `dcp guide` in the registered checkout. It returns the current task authority, path policy, semantic category labels and project-specific commands. Refresh it when resuming work from an old prompt.
 
 1. Create, update and claim work through the TaskBoard (route external issue edits through DCP's mirror and changes to `main` through verified `dcp land`).
 2. Claim in a short-lived worktree, `cd` into the returned `worktree_path`, and read the live scope, acceptance criteria and any injected `compound_lessons` with `dcp task context --id <TASK_ID>`:
@@ -14,11 +14,11 @@ Before creating, changing, claiming or delivering a TaskBoard task, run `dcp gui
    dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree
    dcp task context --id <TASK_ID>
    ```
-3. Follow `dcp guide` for the active path policy. The author packet's `paths` is the plan. Keep changes within the declared scope and permitted exceptions unless the service explicitly enables adaptive delivery. Read any `path_advisory` and keep protected changes explicitly authorized. Run targeted tests locally, commit inside the worktree and submit with the active claim token:
+3. Treat `paths` as the plan. When the live guide permits parallel plans, different tasks can edit the same file in separate worktrees. Use the ordinary claim above even for shared interfaces or refactors. Check the current claim receipt for actual reservations and follow `path_advisory` for changed files. Respect project limits and protected-path approvals. Run targeted tests locally, commit inside the worktree and submit with the active claim token:
    ```sh
    dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
    ```
-4. Inspect both `operation.state` and `task_completion.state`. HTTP 202 confirms queueing; on wait timeout run the receipt's `follow_up_command`. Resolve an `uncertain` operation only after checking external effects.
+4. Inspect both `operation.state` and `task_completion.state`. HTTP 202 confirms queueing. Follow the same operation during a path wait. On timeout run the receipt's `follow_up_command`. For a merge conflict, the submitting author reconciles both edits in the original worktree, retests and submits a new commit. Resolve an `uncertain` operation only after checking external effects.
 5. For an ambiguous requirement, escalate the task, record the operator's answer against its decision ID, and acknowledge any new spec revision (`dcp task ack --id <TASK_ID> --rev <REV> --claim-token <TOKEN>`). [Worker workflow](docs/guides/worker-workflow.md)
 
 ## Local checkout discipline

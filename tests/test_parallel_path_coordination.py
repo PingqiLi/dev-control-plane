@@ -14,7 +14,8 @@ from test_path_wait_cycles import enqueue, release, take, wait
 from test_shared_non_exclusive_paths_and_lean_context import add, claim, make_app
 
 
-PARALLEL = {"tasks": {"path_mode": "adaptive", "parallel_paths": True}}
+PARALLEL = {"tasks": {"path_mode": "adaptive", "parallel_paths": True,
+                      "exclusive_path_prefixes": ["src/entry", "src/y", "a", "b"]}}
 
 
 @pytest.mark.parametrize("options", [

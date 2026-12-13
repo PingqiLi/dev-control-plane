@@ -14,14 +14,13 @@ dcp task claim --id <TASK_ID> --harness human --worktree
 
 Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, planned `paths`, dependencies, any injected `compound_lessons` and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
 
-Each parallel worker claims its own task in a separate worktree. If the
-guide advertises `parallel_paths`, ordinary tasks can plan the same file and
-use the claim command above. Only request a lease when competing writes must
-wait. For example, a generator that needs exclusive access can use
-`dcp task claim --id <TASK_ID> --harness codex --worktree --exclusive-paths src/generated`.
-Release the reservation early with
-`dcp task release-paths --id <TASK_ID> --paths src/generated` in the bound worktree.
-If an explicit request conflicts, coordinate with the holder.
+Each worker claims its own task in a separate worktree. If the live guide
+permits parallel plans, use the ordinary claim above even when two tasks
+plan the same file. Shared interfaces, registries and broad refactors can
+overlap. That overlap alone needs no extra reservation, plan edit or wait.
+The current claim receipt identifies any actual reservations. When resuming
+an existing claim, refresh the guide and task context before relying on a
+saved instruction.
 
 Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID> --claim-token <TOKEN>`. [Coordination](coordination.md)
 
@@ -42,10 +41,12 @@ observations intact. No edit hook or per-file command is required.
 
 A heartbeat can return a conflict. Only an explicit author response or a
 pre-submission advisory can present additional experience-card checks.
-Read `path_advisory` for any new checks and warnings. If two tasks need the
-same exclusive path, coordinate with the holder. For protected files, follow
-the project's approval policy. A report can be stale, so the server checks
-the real Git changes independently at delivery. [Path evidence](path-coordination.md)
+Read `path_advisory` for any new checks and warnings. A report can be stale.
+At land the server checks the actual Git changes against the current target,
+project rules and active reservations. Follow the receipt if it identifies
+a blocking holder. Protected changes still need authorization. Coordinate
+scarce external services through [resource leases](coordination.md).
+[Path evidence](path-coordination.md)
 
 ## Stage and land
 
@@ -83,7 +84,7 @@ dcp task decision --id <TASK_ID> --decision-id <DECISION_ID> --answer '{"questio
 dcp task ack --id <TASK_ID> --rev <REV> --claim-token <TOKEN>
 ```
 
-If an external dependency is not ready, park or block the task so its path leases are released cleanly:
+If an external dependency is not ready, park or block the task so its claim and any path leases are released cleanly:
 
 ```sh
 dcp task block --id <TASK_ID> --claim-token <TOKEN> --reason "Waiting for upstream schema migration"

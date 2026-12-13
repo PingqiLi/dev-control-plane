@@ -67,7 +67,7 @@ def _project(project):
     result = _pick(project, "project_id provider repository_slug default_branch adapter state ui_summary "
                             "ui_logo_url has_compound_content")
     if project.get("path_capabilities"):
-        result["path_capabilities"] = _pick(project["path_capabilities"], "mode automatic_delivery parallel_paths")
+        result["path_capabilities"] = _pick(project["path_capabilities"], "mode automatic_delivery parallel_paths instruction")
     config = project.get("config") or {}
     display = _pick(config, "delivery_mode task_display_prefixes milestone_views")
     for section, names in (

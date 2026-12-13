@@ -172,8 +172,8 @@ def _register_task_claim(p_task_sub):
     t_claim.add_argument("--lease-seconds", type=float, help="optional claim lease TTL in seconds (auto-reclaimed on expiry)")
     t_claim.add_argument(
         "--exclusive-paths", action="extend", nargs="+", metavar="PATH",
-        help="reserve paths only for this claim on parallel projects (space or comma separated). "
-             "Ordinary changes need no reservation. A lease does not grant write permission.",
+        help="advanced: reserve only explicitly permitted project prefixes for this claim. "
+             "Disabled by default. Ordinary work needs no reservation. A lease grants no write permission.",
     )
 
 
@@ -409,7 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_land.add_argument("--no-preflight", action="store_true", help="skip local worktree and push checks")
     p_land.add_argument("--expected-base")
     p_land.add_argument("--aggregate")
-    p_land.add_argument("--task", dest="task_id", help="settle this task with a non-empty change in its owned paths")
+    p_land.add_argument("--task", dest="task_id", help="link a non-empty change to this task under its live project policy")
     p_land.add_argument("--operation-id", help="reuse this delivery operation ID when retrying the same land")
     p_land.add_argument("--claim-token", dest="claim_token", help="optional fencing token from `dcp task claim`")
     p_land.add_argument("--ack-spec-rev", dest="ack_spec_rev", type=int, default=None, help="explicitly acknowledge task spec_rev atomically before landing")
@@ -1358,6 +1358,9 @@ def _claim_task(pid: str, args: argparse.Namespace, client: CliClient) -> int:
         caps = guide.get("path_capabilities")
         if not isinstance(caps, dict) or caps.get("parallel_paths") is not True:
             raise UsageError("This project does not advertise parallel_paths. No claim was submitted.")
+        if caps.get("exclusive_requests") is not True:
+            raise UsageError("This service or project has no confirmed permission for exclusive requests. "
+                             "No claim was submitted. For ordinary work, claim without a reservation.")
         claim_body["exclusive_paths"] = exclusive
     resp = client.request("POST", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/claim", claim_body)
     if not isinstance(resp.get("task"), dict) or not resp["task"].get("claim_token"):

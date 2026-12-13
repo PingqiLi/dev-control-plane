@@ -23,7 +23,7 @@ dcp status
    dcp task add --title "Document how to run tests" --paths README.md --ac "README includes the test command"
    dcp task claim --id T-1 --harness human --worktree
    ```
-2. Change into the returned `worktree_path`, edit `README.md`, commit your change, and land it:
+2. Change into the returned `worktree_path` and run `dcp task context --id T-1`. Check the `paths` plan against the current project guide. If parallel plans are enabled, another task can edit the same file in its own worktree. Edit `README.md`, commit your change and land it:
    ```sh
    dcp land --wait
    ```

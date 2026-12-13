@@ -18,6 +18,7 @@ def config(parallel=True):
         "tasks": {
             "path_mode": "adaptive",
             "parallel_paths": parallel,
+            **({"exclusive_path_prefixes": ["docs", "second", "unrelated", "protected", "src"]} if parallel else {}),
             "shared_non_exclusive_paths": ["docs"],
         },
         "protected_paths": ["protected"],

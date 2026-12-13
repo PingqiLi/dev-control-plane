@@ -7,7 +7,8 @@ from ...core.policy import delivery_mode_for
 from ...core.projects import resolve_compound_summary_language, resolve_project_summary_language
 from ...core.review_policy import public_review_settings
 from ...core.tasks import resolve_prefix_for_labels
-from ...core.tasks.path_scope import path_capabilities, resolve_path_scope_policy
+from ...core.tasks.path_guidance import agent_path_capabilities, path_instruction
+from ...core.tasks.path_scope import resolve_path_scope_policy
 from ...pipeline import resolve_goal_catalog_track_policy
 from ...pipeline.github_policy import resolve_github_sync_policy
 from ...pipeline.milestone_views import has_acceptance_rules, parse_acceptance_rules, parse_milestone_views
@@ -33,26 +34,17 @@ def _category_labels(prefix_rules):
     return category_labels
 
 
-def _path_scope_rule(config):
+def _path_scope_rule(config, caps):
     policy = resolve_path_scope_policy(config)
-    caps = path_capabilities(config)
+    rule = path_instruction(caps)
     if caps["mode"] == "read_only":
-        return "This project is read-only. Code changes cannot be delivered."
+        return "This project is read-only. " + rule
     if caps["mode"] == "strict":
-        return "Strict path policy. Declare all changed paths, including new files, before delivery."
+        return "Strict path policy. " + rule
     if caps["automatic_delivery"]:
-        overlap = (
-            "With parallel plans, `--paths` reserves nothing. Tasks may plan the same file and work in "
-            "separate worktrees. Land checks actual writes against active leases and the latest target. "
-            "Only when necessary, request a claim lease with `--exclusive-paths <path>`. "
-            "A lease grants no additional write permission. "
-            if caps.get("parallel_paths") else ""
-        )
-        return ("Adaptive path coordination is active. The plan may be empty. " + overlap +
-                "Ordinary related changes are "
-                "checked automatically at land without extra commands or hooks. Follow path_advisory when present. "
-                "Protected paths and project restrictions still require explicit approval.")
-    pending = "Discovery is advisory. Automatic delivery is not enabled. " if caps["observations"] else ""
+        return ("Adaptive path coordination is active. The plan may be empty. " + rule +
+                " Follow path_advisory and the current claim receipt. Use dcp res for shared runtime resources.")
+    pending = rule + " "
     exceptions = []
     if policy.allow_new_sibling_splits:
         exceptions.append("a sibling of a concrete owned file or a module in its matching stem subpackage")
@@ -201,6 +193,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
                      "Check operation.state and task_completion.state (done or awaiting_acceptance). "
                      "On timeout retain and run follow_up_command.")
     recovery_rule = _recovery_rule(commands)
+    caps = agent_path_capabilities(cfg)
+    scope_rule = _path_scope_rule(cfg, caps)
     prefix_summary = (
         ", ".join(f"`{it['label']}`->`{it['prefix']}`" for it in category_labels)
         if category_labels
@@ -217,6 +211,12 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         f"- **Allowed Harnesses**: {harnesses_str}", lang_line,
         f"- Claim in an isolated worktree with `{commands['claim_worktree']}`, then `cd` into the returned `worktree_path` before reading context or editing code. Codex and Antigravity claims automatically use the current session ID; other harnesses require `--owner`.",
     ]
+    if caps["mode"] == "read_only":
+        read_commands = {k: commands[k] for k in ("guide", "next", "context", "status_operation")}
+        read_lines = [*md_lines[:-1], scope_rule, "```bash", *read_commands.values(), "```"]
+        if compact:
+            return {"project_id": pid, "task_authority": task_authority, "category_labels": category_labels,
+                    "path_capabilities": caps, "commands": read_commands, "markdown": "\n".join(read_lines)}
     if compact:
         subset = {
             k: commands[k]
@@ -227,8 +227,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
             for k in ("next", "claim_worktree", "context", "ack", "decision", "land", "status_operation", "resolve")
         ]
         return {"project_id": pid, "task_authority": task_authority, "category_labels": category_labels,
-                "path_capabilities": path_capabilities(cfg),
-                "commands": subset, "markdown": "\n".join([*md_lines, _path_scope_rule(cfg), delivery_rule, recovery_rule, "```bash",
+                "path_capabilities": caps,
+                "commands": subset, "markdown": "\n".join([*md_lines, scope_rule, delivery_rule, recovery_rule, "```bash",
                                                           *compact_cmds, "```"])}
     md_lines.append("## Rules")
     milestone_views = parse_milestone_views(cfg)
@@ -243,8 +243,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "**NEVER** bypass `task add` / `task update` by calling raw external Issue CLIs (e.g. `gh issue create`/`edit`).",
         f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[], the claim token from task.claim_token, and the author packet from context. If context.spec_changed, read the revised contract before acknowledging it.",
         "On `task update`, `--add-label`/`--remove-label`/`--track` edit labels incrementally; `--label` replaces ALL existing labels (including category prefix labels).",
-        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. Declare known production entrypoints "
-        "with `--paths`. The author view shows the plan in `paths`. " + _path_scope_rule(cfg) +
+        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. Record planned paths "
+        "with `--paths`. The author view shows the plan in `paths`. " + scope_rule +
         f" Trace callers and reproduce failures. Before landing, check interfaces and recovery with `{commands['candidate_checks']}`.",
         f"**Lifecycle FSM & Human Decisions**: When blocked by missing operator authorization, policy trade-off, or scope exception, **NEVER** bury it silently with `{commands['block']}`; call `task escalate` with structured options so it enters the human decision inbox immediately (automatically tagging the active session; pass `--harness` when multiple session env vars exist, or `--session`/`--session-label` if needed). Use `task block --kind external_wait` only for objective external waits (and `--kind parked` for long-term deferred items). Use `{commands['evidence_wait']}` after landing code that only awaits runtime evidence, and `{commands['rebuttal']}` to attach structured counter-evidence to an acceptance finding.",
         "**Hard vs Exploratory Criteria**: Use `--ac` for hard, blocking acceptance criteria that must be delivered and verified. Use optional `--exploratory-ac` for side-by-side discovery/observation items that require an evidence-backed conclusion (or a concrete negative/no-action/deferred rationale) without blocking the main task on honest negative findings.",
@@ -414,6 +414,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         md_lines.extend(["", "## Acceptance Review Rubrics (`review.post_land`)", "```json",
                          json.dumps(public_rubrics, ensure_ascii=False, indent=2), "```"])
     md_lines.append(f"Author context: `GET /v1/projects/{pid}/tasks/<TASK_ID>/context?view=author&paths=lean` (use `task context --full` for diagnostics).")
+    if caps["mode"] == "read_only":
+        md_lines, commands = read_lines, read_commands
     markdown = "\n".join(md_lines)
     return {
         "project_id": spec.project_id,
@@ -425,7 +427,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "github_sync_auto_pull": github_sync_auto_pull,
         "delivery_mode": delivery_mode, "summary_language": proj_lang, "compound_summary_language": comp_lang,
         "category_labels": category_labels,
-        "harness_options": harness_options, "path_capabilities": path_capabilities(cfg),
+        "harness_options": harness_options, "path_capabilities": caps,
         "goal_catalog_policy": goal_catalog_policy,
         "milestone_views": milestone_views_dicts,
         "review": {**public_review, "mode": effective_review_mode(spec, review_gate),

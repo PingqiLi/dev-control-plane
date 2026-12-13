@@ -10,7 +10,8 @@ from sqlite3 import Connection
 from typing import Any
 
 from ..errors import ConflictError, DetailedConflictError, StaleClaimError
-from ..schema import canonical_text, check_safe_relpath, loads_strict_json, require
+from ..policy import check_exclusive_path
+from ..schema import canonical_text, loads_strict_json, require
 from .fsm import is_claim_holding_task
 from .models import (
     TaskRecord, active_delivery_fence, get_task_spec_rev, is_shared_non_exclusive_path, paths_overlap, remaining_claim_paths,
@@ -116,15 +117,17 @@ class _PathReservations:
         """A parallel claim receives only the explicit, literal prefixes it requested."""
         require(isinstance(requested, (list, tuple)), "exclusive_paths must be a list of relative paths")
         if not self.policy.parallel_paths:
-            require(not requested, "exclusive_paths requires tasks.parallel_paths")
+            require(not requested, "This project does not accept exclusive_paths without tasks.parallel_paths. "
+                                   "For ordinary work, use the normal claim from dcp guide.")
             return task.planned_paths
-        paths = {}
-        for value in requested:
-            path = check_safe_relpath(value, "exclusive_paths")
-            require(path != "." and not path.startswith("-") and not any(c in path for c in "*?[\\"),
-                    "exclusive_paths must contain literal paths below the repository root")
-            paths[path] = None
-        return tuple(paths)
+        paths = tuple(dict.fromkeys(check_exclusive_path(p, "exclusive_paths") for p in requested))
+        for path in paths:
+            require(
+                any(path == prefix or path.startswith(prefix + "/") for prefix in self.policy.exclusive_path_prefixes),
+                f"Project policy does not permit exclusive_paths for {path!r}. "
+                "For ordinary work, claim without a reservation. Land checks overlapping changes.",
+            )
+        return paths
 
     def reserve(self, paths: Iterable[str], task_id: str, owner: str, *, exclusive: bool = False) -> None:
         for path in paths:

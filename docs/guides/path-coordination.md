@@ -17,11 +17,14 @@ test ran. Follow the active project's delivery policy in `dcp guide`.
 
 ## When two tasks plan the same file
 
-Look for `path_capabilities.parallel_paths` in `dcp guide --json`. When enabled,
+Read `dcp guide --json` and the current `dcp task context --id <TASK_ID>`.
+When `path_capabilities.parallel_paths` is true for new claims,
 two authors can both plan `src/registry.py`, claim different tasks and work in
 separate worktrees. The plan still informs checks and experience cards.
 A path in a plan acquires no lease, even when it names a directory or a new file.
-Changing a plan does not change an explicit lease.
+Use the ordinary claim even for shared interfaces and refactors. Changing a
+plan does not change an explicit lease. Check a pre-existing claim's receipt
+for reservations retained through a policy change.
 
 At land, DCP checks actual writes against current reservations and tries the
 merge against the latest target. Compatible edits can proceed after verification.
@@ -29,14 +32,11 @@ For a content conflict, the submitting author reconciles both changes in the
 original worktree, tests and submits a new commit. DCP never picks one version
 automatically when Git reports a conflict.
 
-If a task needs exclusive access, request the smallest necessary prefix at
-claim time with `--exclusive-paths`. An overlapping plan alone still permits
-another author to start. The lease blocks competing lease requests and
-overlapping writes at land. Releasing it leaves the plan intact. A lease
-does not grant approval to change a protected file.
-Explicit leases stay with the holder during a wait cycle. If two holders
-need each other's files, use the coordination command on the waiting
-receipt and release a finished prefix. The queued delivery resumes on release.
+If an actual write encounters an exclusive reservation, follow the original
+operation. When a release needs coordination, use the current receipt's
+holder and path. The queued delivery rechecks the change after release.
+Protected changes still require authorization. [Coordination and recovery](coordination.md)
+· [Project path policy](../reference/configuration.md#task-path-coordination)
 
 ## Read the evidence
 
@@ -54,7 +54,7 @@ are repository-relative, such as `src/file.py`, `bin/run` or `README.md`.
 Commands, bare words, untracked files, symbolic links, directories and
 exploratory text do not create inferred entries. A confirmed file takes
 precedence over a planned ancestor for suggestions. Other planned files stay
-visible. The original directory reservation is unchanged. With no accessible
+visible. A recommendation leaves any existing reservation unchanged. With no accessible
 repository, use the existing plan and keep the unresolved suggestions advisory.
 
 Each projection carries a source, a status and available version information.

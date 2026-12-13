@@ -1,6 +1,6 @@
 # Dev Control Plane 中文文档
 
-DCP 是一个自托管、Local-First、**零第三方 Python 运行时依赖**的开发控制面。人类开发者与编码代理（Codex、Claude Code、Antigravity、Cursor、Gemini CLI 等）在同一块任务板上领取任务、协调文件路径锁、在隔离环境中验证提交，并在目标分支仍指向预期版本时以 exact-head CAS 原子合入。
+DCP 是一个自托管、Local-First、**零第三方 Python 运行时依赖**的开发控制面。人类开发者与编码代理（Codex、Claude Code、Antigravity、Cursor、Gemini CLI 等）在同一块任务板上领取任务，在各自的工作树中开发，在隔离环境中验证提交，并在目标分支仍指向预期版本时原子合入。
 
 在 v1.0.0 看板中，你可以切换 **4 列看板 / 列表 / 交互式依赖图（含底部停靠独立任务托盘）**，通过 **按类别进度卡片**（`OPS`/`UI`/`CORE` 等）查看模块进展并下钻任务明细，在 **4 层任务详情侧栏** 追踪跨工具/跨模型的协作留言与唤醒回执，通过侧边栏底部直达 **系统运行** 或在底栏一键复制 **项目感知的 Worker 执行指令**。每个 SQLite 数据库独享独立 CAS 冷存储，可单独备份和清理。[任务看板指南](../guides/taskboard.md) · [存储布局](../concepts/storage.md)
 
@@ -33,6 +33,8 @@ dcp demo
    dcp task add --title "Document how to run tests" --paths README.md --ac "README includes the test command"
    dcp task claim --id T-1 --harness human --worktree
    ```
+   进入工作树后先读 `dcp task context --id T-1`。`paths` 表示预计修改的路径。若 `dcp guide` 确认项目允许并行计划，两个任务可以在各自的工作树里修改同一文件，普通认领无需额外操作。实际占用以当前回执为准，受保护路径仍须授权。合入时遇到等待就跟踪原操作，遇到内容冲突由提交者整合双方改动，复测后重新提交。[路径协调说明](../guides/path-coordination.md)
+
    合入（`dcp land --wait`）成功后，按 `dcp init` 回执中的 `default_branch` 与 `project_id`，在主检出目录执行 `git pull --ff-only dcp-local <DEFAULT_BRANCH>` 同步代码，并用 `dcp worktree gc --project <PROJECT_ID> --apply` 清理符合条件的临时工作树（刚完成 squash 合入的工作树可能暂不满足回收条件而保留，待满足条件后再清理）。
 3. **让你的 AI Agent 自动按 DCP 契约工作**：直接复制 [编码代理接入模板（AGENTS.md / CLAUDE.md）](../getting-started/agent-setup.md) 到你的仓库，或在看板左侧底栏点击 **Worker 指令** 复制现成提示词。
 

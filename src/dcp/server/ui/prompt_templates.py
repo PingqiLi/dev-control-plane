@@ -44,15 +44,12 @@ def _format_anchor_preview(anchors: Sequence[str], *, limit: int = 3) -> str:
 
 
 def _path_instruction(capabilities):
+    from ...core.tasks.path_guidance import path_instruction
+
     caps = capabilities or {}
-    if caps.get("mode") == "strict":
-        return "修改和新增文件都要在声明的 `paths` 范围内。"
-    if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True:
-        if caps.get("parallel_paths") is True:
-            return ("`paths` 是可选计划，普通文件可并行修改。DCP 在交付时自动检查合并结果，"
-                    "仅需独占时在认领命令中加 `--exclusive-paths`。受保护路径仍须授权。")
-        return "按任务需要修改相关文件，`paths` 可为空。DCP 在交付时自动检查，受保护路径仍须授权。"
-    return "参考任务的 `paths`，按项目指南核对允许修改与新增文件的范围。"
+    # The deployed renderer may differ from Core. Prefer the live server's
+    # instruction, with the same resolver for older envelopes and local use.
+    return caps.get("instruction") or path_instruction(caps)
 
 
 def _recovery_instruction(pid):
@@ -66,11 +63,11 @@ def _recovery_instruction(pid):
     )
 
 
-def _read_only_prompt(pid, task_id=""):
+def _read_only_prompt(pid, capabilities, task_id=""):
     target = (f"dcp task context --project {pid} --id {task_id}" if task_id
               else f"dcp task next --project {pid} --limit 4")
-    return (f"当前项目只读。请执行 `dcp guide --project {pid}` 和 `{target}`，"
-            "核查任务目标与验收依据，报告发现和缺失的证据。请勿改动仓库或提交合入。")
+    return (_path_instruction(capabilities) +
+            f"请执行 `dcp guide --project {pid}` 和 `{target}`，核查目标和验收依据，报告发现及缺失的证据。")
 
 
 def build_worker_prompt(
@@ -91,7 +88,7 @@ def build_worker_prompt(
     tid = str(task_id or "").strip()
     target_id = tid or "<TASK_ID>"
     if (path_capabilities or {}).get("mode") == "read_only":
-        return _read_only_prompt(pid, tid)
+        return _read_only_prompt(pid, path_capabilities, tid)
 
     if tid:
         intro = f"你是 `{pid}` 项目的执行 Worker。按契约完成指定任务 `{tid}` 后汇报结果并退出："
@@ -101,7 +98,7 @@ def build_worker_prompt(
             f"     `dcp task claim --project {pid} --id {tid} --worktree --harness <HARNESS>`\n"
         )
     else:
-        intro = f"你是 `{pid}` 项目的并行执行 Worker。按契约完成最多 4 项无冲突任务后汇总结果并退出："
+        intro = f"你是 `{pid}` 项目的并行执行 Worker。按契约完成最多 4 项就绪任务后汇总结果并退出："
         step1_head = "1. 读契约与并行领单"
         queue_lines = (
             f"   - 获取待执行队列：`dcp task next --project {pid} --limit 4`（为空直接说明并退出）。\n"
@@ -138,7 +135,7 @@ def build_worker_prompt(
     return (
         f"{intro}\n\n"
         f"{step1_head}\n"
-        f"   - 先执行 `dcp guide --project {pid}` 确认验证、合入与治理规则。\n"
+        f"   - 先执行 `dcp guide --project {pid}`。复制的提示可能过时，路径规则以实时指南和当前回执为准。\n"
         f"{queue_lines}"
         f"   - 进入 `cd <worktree_path>` 后读取任务上下文（严禁在主检出目录改代码）：\n"
         f"     `dcp task context --project {pid} --id {target_id}`\n\n"
@@ -214,7 +211,7 @@ def build_goal_prompt(
     dmode = str(delivery_mode or "local_main").strip().lower()
     gname = str(goal_name or "").strip()
     if (path_capabilities or {}).get("mode") == "read_only":
-        return _read_only_prompt(pid, next(iter(anchor_task_ids), ""))
+        return _read_only_prompt(pid, path_capabilities, next(iter(anchor_task_ids), ""))
     mid = str(milestone_id or "").strip()
     gdesc = str(goal_description or "").strip()
     anchors = [str(a).strip() for a in (anchor_task_ids or ()) if str(a).strip()]
@@ -381,7 +378,7 @@ def build_goal_prompt(
         f"- 每次通过 `{land_cmd}` 合入后，跟踪验证和独立验收至 `done`。\n"
         f"- {_recovery_instruction(pid)}\n\n"
         f"## 4. Constraints（运行约束）\n"
-        f"- 严格遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`。{_path_instruction(path_capabilities)}严禁直接推送受保护分支 `{branch}`。"
+        f"- 遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`。路径规则以实时指南和当前回执为准。{_path_instruction(path_capabilities)}严禁直接推送受保护分支 `{branch}`。"
         f"{compound_line}{catalog_line}{preland_line}\n"
         f"- 先确认真实入口与失败复现，提交前核对 `dcp project explain --project {pid} --task <TASK_ID> --base <BASE_SHA> --commit HEAD`，补测发生变化的契约和恢复路径。\n"
         f"- 上报与阻塞（严格区分已领取任务与未领取协调升级，避免陈旧会话误伤其他 Worker 接管的任务）：\n"
@@ -618,7 +615,7 @@ def render_worker_prompt_modal(
       </div>
       <textarea class="hidden" id="worker-prompt-config" readonly>{_esc(config_json)}</textarea>
       <div class="prompt-mode-panel" id="prompt-panel-worker" role="tabpanel" aria-labelledby="prompt-tab-worker">
-        <p class="muted prompt-mode-desc">新开会话直接粘贴，自动领取最多 4 项无冲突任务并行执行，或指定单号按契约交付：</p>
+        <p class="muted prompt-mode-desc">新开会话直接粘贴，自动领取最多 4 项就绪任务并行执行，或指定单号按契约交付：</p>
         <label class="worker-prompt-toolbar">
           <span>指定任务 ID（可选）</span>
           <input type="text" id="worker-prompt-task-id" class="text-input" placeholder="留空自动领单（--limit 4），例如 CORE-12" autocomplete="off">

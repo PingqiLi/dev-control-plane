@@ -24,13 +24,17 @@ Read or settled mutation responses generally return 200, and creation may return
 
 ## Optional exclusive claim paths
 
-Check `GET /v1/projects/{p}/guide?compact=true` before requesting a lease.
-When `path_capabilities.parallel_paths` is true, the claim POST accepts an
-optional `exclusive_paths` array of literal repository-relative files or
-directories. For example, send
-`{"owner_thread":"worker-1","harness":"human","exclusive_paths":["src/generated"]}`.
-Omit this field for ordinary parallel development. Overlapping task plans
-neither acquire a lease nor block each other.
+Omit `exclusive_paths` for ordinary development. When
+`path_capabilities.parallel_paths` is true, overlapping task plans neither
+acquire a lease nor block each other.
+
+For an approved exception, check `GET /v1/projects/{p}/guide?compact=true`.
+Proceed only when both `path_capabilities.parallel_paths` and
+`path_capabilities.exclusive_requests` are true. The response advertises
+support without disclosing the permitted paths. The claim POST validates
+each literal repository-relative file or directory in `exclusive_paths`
+against [the current project policy](configuration.md#exceptions-for-exclusive-claims).
+One disallowed path prevents the entire acquisition.
 
 Before relying on exclusivity, confirm the normalized paths in
 `task.context.claim_exclusive_paths` and `task.reserved_paths` in the claim
@@ -51,7 +55,11 @@ editable path list is `context.paths`. It can be empty. Project rules still
 control changes outside that plan. Verification, acceptance, interface and
 experience-card checks retain their own references to relevant files.
 
-A blocked path adds `context.path_conflict` with the requested path, the
+An explicit reservation still held by this author appears in
+`context.exclusive_paths`. Ordinary parallel claims omit this field.
+Check the claim receipt for reservations retained under earlier policies.
+
+Where a planned path can block a claim, `context.path_conflict` gives the requested path, the
 holder task ID, the reason and a suggested release request. If a parent or
 child path is held, `held_path` identifies the reservation to request.
 The command is a suggestion. Receiving a release notification still
