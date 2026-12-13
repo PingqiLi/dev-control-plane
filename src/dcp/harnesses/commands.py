@@ -136,11 +136,14 @@ class ExternalWake(GenericHarnessAdapter):
 
 class ClaudeInvocation(CommandInvocation):
     def __init__(self):
-        super().__init__("claude-code", ["claude"], ("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"))
+        from .presets import PRESETS
+
+        preset = PRESETS["claude-code"]
+        super().__init__(preset.name, preset.readonly_cmd, preset.env_allowlist)
 
     def prepare_invocation(self, profile, *, prompt, schema, **kwargs):
         invocation = super().prepare_invocation(profile, prompt=prompt, schema=schema, **kwargs)
-        argv = [invocation.argv[0], "--print", "--tools", "Read,Grep,Glob", "--output-format", "json"]
+        argv = list(invocation.argv)
         if profile.model:
             argv.extend(["--model", profile.model])
         if schema:

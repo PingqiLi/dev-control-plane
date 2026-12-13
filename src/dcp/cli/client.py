@@ -184,7 +184,7 @@ _COMMAND_MODES = {
     **dict.fromkeys(_REMOTE_ELIGIBLE_COMMANDS, "remote_capable"),
     **dict.fromkeys(("runner",), "remote_only"),
     **dict.fromkeys(("serve", "up", "init", "worker", "backup"), "local_db_only"),
-    **dict.fromkeys(("worktree", "mirror", "hook", "restore"), "local_tool"),
+    **dict.fromkeys(("worktree", "mirror", "hook", "restore", "harness"), "local_tool"),
 }
 _ACTION_MODES = {
     ("project", "lint"): "local_tool",

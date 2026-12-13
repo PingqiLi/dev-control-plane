@@ -7,10 +7,44 @@ AgentHarness groups four capability objects. `identity` resolves the session tha
 | `codex` | `CODEX_THREAD_ID` (UUID, required) | Auto-detected in Codex sessions; `--owner` cannot override a missing UUID. |
 | `antigravity` | `ANTIGRAVITY_CONVERSATION_ID` (UUID, required) | Auto-detected in Antigravity sessions; `--owner` cannot override a missing UUID. |
 | `claude-code` (`claude`) | `CLAUDE_CODE_SESSION_ID` | Auto-read when set; otherwise pass `--owner <SESSION_ID>`. |
-| `generic` | `DCP_THREAD_ID` (or custom `session_env`) | Recommended for Cursor, Gemini CLI, Aider or any custom CLI (pass `--owner` or set `DCP_THREAD_ID`). |
+| `generic` | `DCP_THREAD_ID` (or custom `session_env`) | Use for a custom CLI (pass `--owner` or set `DCP_THREAD_ID`). |
 | `http_llm` | — | Stateless HTTP reviewer / opt-in read-only consumer backend. |
 
 Install session freshness guards and coordination hooks on supported hosts with `dcp hook install --hosts antigravity,codex` and `dcp coord install-hooks`, then verify with `dcp coord doctor`. For a copy-paste repository `AGENTS.md` template, see [Connect coding agents](../getting-started/agent-setup.md).
+
+## Detect installed CLI agents
+
+Run these commands on the machine that will run the reviewers.
+
+```sh
+dcp harness detect
+dcp harness detect --json
+dcp harness detect --print-toml
+```
+
+Discovery checks PATH and common user directories such as `~/.local/bin`, `~/.opencode/bin` and `~/.volta/bin`. It includes the native Codex, Claude Code and Antigravity CLIs and these command presets.
+
+| Preset | Executable | Default family | Read-only mode |
+| --- | --- | --- | --- |
+| `gemini-cli` (alias `gemini`) | `gemini` or `gemini-cli` | `gemini` | Plan approval mode |
+| `opencode` | `opencode` | `other` | Plan agent |
+| `copilot` | `copilot` | `other` | Read allowed, write and shell denied |
+| `cursor-agent` | `cursor-agent` | `other` | Ask mode |
+| `aider` | `aider` | `other` | Ask mode with auto-commits disabled |
+
+Use a preset by name in a reviewer profile. Declare it under `[harnesses.<name>]` to include it in the registry inventory and session detection. A local `binary` pins the executable. Local aliases, family, model and environment allowlist override preset defaults. Supplying a custom command replaces the third-party command set, so declare each required mode and allowed credential variable explicitly. Native hosts retain their specialized schema and output handling. Project manifests can supply metadata only.
+
+Copy the suggested tables from `--print-toml` into `~/.config/dcp/harnesses.toml` or the file named by `DCP_HARNESSES_FILE`. The command leaves existing tables alone. When multiple families are present, it suggests reviewer profiles and lists complementary reviewers for each author family. For multi-provider tools with family `other`, suggestions use the model family when DCP recognizes the selected model. Set `family` to match the model you actually use.
+
+Check the CLI version and supported flags before enabling reviews. Gemini CLI needs `--approval-mode plan` and Cursor Agent needs `--mode ask`. Older versions may lack these options. Upgrade or provide a local read-only wrapper in that case. Discovery checks installation and login only. It never tests a prompt or falls back to a less restrictive mode. A CLI mode alone cannot guarantee filesystem isolation.
+
+### Check authentication
+
+`Harness.diagnose()` and `dcp doctor` report the executable and a separate `auth` result with `status`, `detail` and `fix_hint`. The checks inspect credential presence or run a fixed login-status command such as `codex login status`. Each subprocess has a two-second timeout. No prompt is sent, no model tokens are used and status output is discarded.
+
+- `healthy` means the CLI reports a login or local credentials are present. Presence alone cannot verify expiration or provider access.
+- `missing` or `unauthenticated` means credentials are absent or the CLI reports a login failure. Follow the fix hint on the execution host and retry.
+- `unknown` means the probe was unavailable, timed out or the command has no built-in probe. Check the CLI manually.
 
 ## Declare a local reviewer
 

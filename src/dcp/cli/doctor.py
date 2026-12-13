@@ -11,6 +11,8 @@ from ..core.service_presence import has_standalone_worker, live_service
 from ..core.verify_policy import parse_commands, verify_executor
 from ..executors.acceptance_reviewer import acceptance_batch_policy, build_reviewer_command
 from ..executors.reviewer_profiles import resolve_reviewer_profiles
+from ..harnesses import HarnessRegistry
+from ..harnesses.protocol import Harness
 from ..server.proxy_access import is_loopback_host
 from .client import _find_git_toplevel, _LocalAppClient, _q, _read_project_from_local_config
 from .errors import BOUNDARY_ERRORS, emit_error
@@ -25,17 +27,63 @@ def _can_run(argv):
         return False
 
 
-def _reviewers(root, config, check):
-    profiles = resolve_reviewer_profiles(config)
-    policy = acceptance_batch_policy(config)
-    with TemporaryDirectory() as tmp:
-        for name in policy["default_reviewers"]:
-            if name in policy["disabled_reviewers"]:
-                continue
-            argv = build_reviewer_command(profiles[name], prompt="", schema_path=Path(tmp) / "schema.json",
+def _reviewers(root, config, check, *, registry=None, reports=None, defaults=True):
+    registry = registry or HarnessRegistry(config)
+    reports = {} if reports is None else reports
+    profiles = resolve_reviewer_profiles(config, registry=registry)
+    policy = acceptance_batch_policy(config, registry=registry)
+    post = review_post_land_cfg(config)
+    declared = {**registry.local_reviewers, **post.get("reviewers", {})}
+    selected = dict.fromkeys(policy["default_reviewers"] if defaults else ())
+    selected.update(dict.fromkeys(policy["fallback_reviewers"]))
+    for key, spec in declared.items():
+        selected[str(spec.get("id") or key).strip()] = None
+    for name in selected:
+        if name in policy["disabled_reviewers"]:
+            continue
+        profile = profiles.get(name)
+        if not profile:
+            check(f"reviewer:{name}", False, "Configure a registered reviewer CLI and model.")
+            continue
+        host = registry.resolve(profile.cli)
+        if isinstance(host, Harness) and _check_host(host, f"reviewer:{name}", check, reports):
+            continue
+        # Third-party capability implementations need not expose diagnostics.
+        with TemporaryDirectory() as tmp:
+            argv = build_reviewer_command(profile, prompt="", schema_path=Path(tmp) / "schema.json",
                                           output_file=Path(tmp) / "output.json", workdir=root)
             if argv:
                 check(f"reviewer:{name}", shutil.which(argv[0]), argv[0])
+
+
+def _check_host(host, label, check, reports):
+    if host.name not in reports:
+        reports[host.name] = host.diagnose()
+    report = reports[host.name]
+    if report["kind"] == "identity":
+        return False
+    if report["kind"] in ("cli", "custom"):
+        binary = report["binary"]
+        check(label, binary, binary or f"Install {host.name} or set harnesses.{host.name}.binary locally.")
+    auth = report["auth"]
+    check(f"{label}:auth", auth["status"] not in ("missing", "unauthenticated"), auth)
+    return True
+
+
+def _harness_checks(root, config, check):
+    registry = HarnessRegistry(config)
+    reports = {}
+    for name in sorted(registry.configured_names):
+        host = registry.resolve(name)
+        if isinstance(host, Harness):
+            _check_host(host, f"harness:{name}", check, reports)
+    post = review_post_land_cfg(config)
+    defaults = post.get("enabled", bool(post.get("default_reviewers")))
+    if registry.local_reviewers or defaults or post.get("reviewers") or post.get("fallback_reviewers"):
+        _reviewers(root, config, check, registry=registry, reports=reports, defaults=defaults)
+    pre = resolve_pre_land(config)
+    if pre.get("mode") in ("shadow", "gated") and pre.get("executor", "local") == "local":
+        _reviewers(root, candidate_reviewer_config(config), check, registry=registry, reports=reports)
 
 
 def _project_checks(root, anchor, project, args, client, check):
@@ -74,11 +122,8 @@ def _project_checks(root, anchor, project, args, client, check):
                               codex_toml_config=args.codex_toml_config, claude_config=args.claude_config)
         for host in hosts.keys() & hooks.keys():
             check(f"hook:{host}", hooks[host].get("installed"), host)
-    if on_host and review_post_land_cfg(config).get("enabled"):
-        _reviewers(root, config, check)
-    pre = resolve_pre_land(config)
-    if on_host and pre.get("mode") in ("shadow", "gated") and pre.get("executor", "local") == "local":
-        _reviewers(root, candidate_reviewer_config(config), check)
+    if on_host:
+        _harness_checks(root, config, check)
 
 
 def run(args, client, emit):

@@ -154,3 +154,9 @@ class Harness:
     headless_run: HeadlessRunCapability
     family: str = ""
     aliases: tuple[str, ...] = ()
+
+    def diagnose(self) -> dict:
+        """Check the headless CLI and local authentication without running a turn."""
+        from .health import diagnose
+
+        return diagnose(self)

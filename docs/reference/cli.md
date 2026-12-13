@@ -66,6 +66,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `hook` | Manage cross-host sessionstart workspace freshness guard hooks | `session-start`, `task-watch`, `coord-watch`, `install`, `uninstall`, `status`, `inspect` |
 | `worktree` | Standard short-lived worktree creation and garbage collection | `create`, `gc` |
 | `doctor` | Check whether this checkout can deliver | — |
+| `harness` | Discover installed CLI agents and suggest local configuration | `detect` |
 | `notify` | Operator notification outbox | `status`, `list`, `test`, `claim`, `settle`, `reconcile` |
 | `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
@@ -98,6 +99,12 @@ dcp worktree gc --project <PROJECT_ID> --apply
 Inspection is the default. It runs no hooks and changes no reservations. Check each entry in `projects[].linked_worktrees` for eligibility, `port_slot`, `env` and `hooks.teardown`. Older worktrees without a slot get one only if teardown needs it.
 
 With `--apply`, DCP runs teardown immediately before removing each eligible checkout. Failure leaves that checkout and slot intact, records `remove_error` and continues with the other candidates. Use `--force` to proceed after a teardown failure or `--no-hooks` to skip teardown. Both options leave the usual Git removal safeguards in place. If another lifecycle operation holds the checkout lock, DCP skips removal even with `--force`. Check for running services yourself when bypassing teardown.
+
+## Local harness discovery and preflight
+
+`dcp harness detect` lists installed CLI agents with executable path, version, model family and authentication status. It runs locally without a database or Core connection. Use `dcp harness detect --json` for the `harnesses` inventory and `recommendations` by author family. Use `dcp harness detect --print-toml` for pasteable machine-local harness tables and, when multiple families are detected, complementary reviewer suggestions. The two output flags are mutually exclusive. Discovery never edits configuration.
+
+On the execution host, `dcp doctor` checks configured harnesses and reviewers. The `:auth` checks include a status, detail and fix hint. Missing executables and missing or rejected credentials fail preflight. Unknown status calls for manual verification. The checks use no model tokens. See [CLI presets and authentication](../extending/harnesses.md#detect-installed-cli-agents).
 
 ## Verification, schedules and snapshots
 

@@ -714,6 +714,7 @@ def compose(name, spec):
     from .hooks import HostHooks
     from .http_llm import HTTPReviewer
     from .protocol import Harness
+    from .presets import PRESETS
     from ..core.harness_policy import ALIASES
 
     native = _NATIVE
@@ -739,13 +740,13 @@ def compose(name, spec):
     read = write = None
     if name == "codex":
         read = CodexReviewerHarness()
-        write = [resolve_codex_binary() or "codex", "exec", "--json", "--sandbox", "workspace-write", "-C", "{workdir}", "{prompt}"]
+        write = [resolve_codex_binary() or "codex", *PRESETS[name].write_cmd[1:]]
     elif name == "antigravity":
         read = AgyReviewerHarness()
-        write = ["agy", "--sandbox", "--print", "{prompt}"]
+        write = PRESETS[name].write_cmd
     elif name == "claude-code":
         read = ClaudeInvocation()
-        write = ["claude", "--print", "--output-format", "json", "{prompt}"]
+        write = PRESETS[name].write_cmd
     if name == "http_llm" or "wire_format" in spec or "api_base" in spec:
         read = HTTPReviewer(name, spec)
         write = None
@@ -762,4 +763,5 @@ def compose(name, spec):
     writer = CommandInvocation(name, write, writer_env) if write else None
     headless = HeadlessRunner(read, writer, model=spec.get("model", ""), schema=spec.get("json_schema"),
                               timeout_sec=spec.get("timeout_sec", 600), binary=spec.get("binary", ""))
-    return Harness(name, identity, hooks, wake, headless, spec.get("family", ""), aliases)
+    family = spec.get("family", PRESETS[name].family if name in native else "")
+    return Harness(name, identity, hooks, wake, headless, family, aliases)

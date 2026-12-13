@@ -13,8 +13,6 @@ class HTTPReviewer:
         self.name = name
         self.config = config
 
-    def prepare_invocation(self, profile, *, prompt, schema, workdir, **_):
-        config = self.config
         wire = config.get("wire_format", "openai")
         defaults = {
             "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
@@ -22,8 +20,13 @@ class HTTPReviewer:
             "gemini": ("https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
         }
         base, key_var = defaults[wire]
-        base = config.get("api_base", base).rstrip("/")
-        key_var = config.get("api_key_env", key_var)
+        self.api_key_env = config.get("api_key_env", key_var)
+        self.base = config.get("api_base", base).rstrip("/")
+
+    def prepare_invocation(self, profile, *, prompt, schema, workdir, **_):
+        config = self.config
+        wire = config.get("wire_format", "openai")
+        base, key_var = self.base, self.api_key_env
         model = profile.model or config.get("model")
         if not model:
             raise ValueError("HTTP generation requires a model")

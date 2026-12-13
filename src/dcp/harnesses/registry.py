@@ -7,6 +7,7 @@ from ..core.harness_policy import BUILTINS, NAME, validate_harnesses
 from .builtins import compose, infer_hook_host
 from .declarative import declarations
 from .headless import HeadlessRunner, ReviewerHarness
+from .presets import PRESETS, preset_settings
 from .protocol import AgentHarness, Harness
 
 
@@ -14,9 +15,13 @@ class HarnessRegistry:
     def __init__(self, config=None, *, load_builtins=True):
         self._names: dict[str, AgentHarness] = {}
         self._aliases: dict[str, str] = {}
+        self._presets = {}
+        self._resolved_presets = {}
         self.local_reviewers = {}
+        self.configured_names = set()
         if load_builtins:
             specs, self.local_reviewers = declarations(config)
+            self.configured_names = set(specs)
             for name in BUILTINS:
                 self.register(compose(name, specs.pop(name, {})))
             for entry in entry_points(group="dcp.harnesses"):
@@ -27,8 +32,20 @@ class HarnessRegistry:
                     metadata = specs.pop(installed.name)
                     validate_harnesses({installed.name: metadata})
                     self.register(_configure_installed(self.resolve(installed.name), metadata))
+            reserved = set(specs) | self._names.keys() | self._aliases.keys()
+            for spec in specs.values():
+                reserved.update(spec.get("aliases", ()))
             for name, spec in specs.items():
+                if name in PRESETS:
+                    spec = preset_settings(PRESETS[name], spec, reserved)
                 self.register(compose(name, spec), replace=False)
+            # Resolve dormant presets without advertising them as installed or
+            # including them in automatic session and hook discovery.
+            for name, preset in PRESETS.items():
+                if name not in reserved:
+                    for key in (name, *preset.aliases):
+                        if key not in reserved:
+                            self._presets[key] = preset
 
     def register(self, harness, *, replace=True):
         # Command frontends also register isolated read-only invocations.
@@ -50,13 +67,24 @@ class HarnessRegistry:
         self._aliases = {a: n for a, n in self._aliases.items() if n != name}
         self._aliases.update(dict.fromkeys(aliases, name))
         self._names[name] = harness
+        # Late plugin registrations also take precedence over dormant aliases.
+        if name in self._presets:
+            self._presets = {key: preset for key, preset in self._presets.items()
+                             if preset.name != name and key != name}
 
     def resolve(self, name: str) -> AgentHarness:
         key = str(name).strip().casefold()
-        try:
-            return self._names[self._aliases.get(key, key)]
-        except KeyError:
-            raise ValueError(f"unsupported reviewer cli or harness: {name}") from None
+        key = self._aliases.get(key, key)
+        if key in self._names:
+            return self._names[key]
+        if preset := self._presets.get(key):
+            if preset.name in self._resolved_presets:
+                return self._resolved_presets[preset.name]
+            spec = preset_settings(preset, {}, self._names.keys() | self._aliases.keys())
+            host = compose(preset.name, spec)
+            self._resolved_presets[preset.name] = host
+            return host
+        raise ValueError(f"unsupported reviewer cli or harness: {name}")
 
     def for_identity(self, name):
         # Existing claim records also allow arbitrary manually named owners.
@@ -70,7 +98,7 @@ class HarnessRegistry:
 
     def has(self, name):
         key = str(name).strip().casefold()
-        return key in self._aliases or key in self._names
+        return key in self._aliases or key in self._names or key in self._presets
 
     def family_for(self, name):
         return getattr(self.resolve(name), "family", "") if self.has(name) else ""
