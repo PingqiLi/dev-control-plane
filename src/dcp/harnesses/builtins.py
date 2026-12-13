@@ -742,10 +742,11 @@ def compose(name, spec):
         wake = ExternalWake(name, spec)
     elif "wake_mode" in spec:
         wake.capability = spec["wake_mode"]
-    if "acp_cmd" in spec:
-        return Harness(name, identity, hooks, wake, ACPHeadlessRunner(spec), family, aliases)
-    env = spec.get("env_allowlist", ())
     ceiling = spec.get("max_permission", DEFAULT_MAX_PERMISSION)
+    if "acp_cmd" in spec:
+        runner = ACPHeadlessRunner(spec, name=name, max_permission=ceiling)
+        return Harness(name, identity, hooks, wake, runner, family, aliases)
+    env = spec.get("env_allowlist", ())
     read = writer = full_writer = None
     if name == "http_llm" or "wire_format" in spec or "api_base" in spec:
         read = HTTPReviewer(name, spec)

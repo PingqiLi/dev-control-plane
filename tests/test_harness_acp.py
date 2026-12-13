@@ -107,7 +107,9 @@ elif behavior == "stall":
 else:
     if behavior == "permissions":
         opts = ["allow_always", "allow_once", "reject_once"]
-        outcomes = {kind: permission(kind, opts) for kind in
+        inputs = {"edit": {"path": "edit"}, "delete": {"path": "old"},
+                  "move": {"from": "old", "to": "new"}, "execute": {"command": "pytest -q"}}
+        outcomes = {kind: permission(kind, opts, rawInput=inputs.get(kind, {})) for kind in
                     ["read", "search", "edit", "execute", "delete", "move", "other", None]}
         outcomes["no_reject"] = permission("execute", ["allow_always"])
         outcomes["duplicate"] = permission("read", ["allow_once", "allow_once"])

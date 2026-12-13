@@ -79,9 +79,15 @@ For an agent that speaks Agent Client Protocol (ACP v1), add a table to `~/.conf
 [harnesses.orchard_acp]
 acp_cmd = ["orchard", "acp", "--model", "{model}"]
 model = "orchard-small"
+max_permission = "workspace_dev"
 env_allowlist = ["ORCHARD_API_KEY"]
 session_env = "ORCHARD_SESSION_ID"
 wake_driver = "acp"
+
+[harnesses.antigravity_acp]
+acp_cmd = ["agy", "acp"]
+family = "gemini"
+max_permission = "workspace_dev"
 
 [reviewers.orchard_review]
 cli = "orchard_acp"
@@ -89,9 +95,15 @@ model = "orchard-small"
 family = "other"
 ```
 
-DCP starts a fresh process and session in the requested work directory for each review or worker run. For structured reviews it includes the JSON schema in the prompt and extracts the verdict from the session's assistant text chunks. The registration also enables `workspace_write` for worker dispatch. Use the optional `{mode}` argument if your launcher needs to select a sandbox.
+DCP starts a fresh process and session in the requested work directory for each review or worker run. Before launching the subprocess, DCP resolves the requested permission (`readonly`, `workspace_dev`, legacy alias `workspace_write`, or `workspace_full`) against the harness's machine-local `max_permission` ceiling (default `workspace_dev`) and fails closed when a request exceeds the ceiling unless `clamp_permission=True`. For structured reviews it includes the JSON schema in the prompt and extracts the verdict from the session's assistant text chunks. Use the optional `{mode}` argument if your launcher needs to select a sandbox.
 
-In `readonly`, DCP selects `allow_once` only for ACP tool kinds `read` and `search`. It selects `reject_once` for edits, deletions, moves, shell execution and unknown kinds, or cancels the request when no safe option exists. In `workspace_write` it can also grant individual `edit`, `delete`, `move` and `execute` requests. DCP offers no client filesystem or terminal services. These checks depend on the agent reporting tool kinds accurately and requesting permission. Use an agent sandbox or OS isolation to constrain direct filesystem and process access.
+During a turn, DCP evaluates every ACP `session/request_permission` callback against the effective permission level, the resolved `workdir` and any optional `allowed_paths` globs:
+
+- **`readonly`**: selects `allow_once` only for `read` and `search` tool calls without mutating inputs or sensitive out-of-workspace credential targets; denies all edits, deletions, moves, shell executions and unknown kinds.
+- **`workspace_dev`**: allows in-workdir `read`/`search`, `edit`/`delete`/`move` strictly inside `workdir` (and within `allowed_paths` when provided), and ordinary local dev/test/read-only git `execute` commands; rejects `..` traversal, out-of-workdir absolute paths, symlink escapes outside `workdir`, `.git` metadata edits, unscoped mutating tools and destructive shell patterns (`rm`, `sudo`, `git push`, `git reset --hard`, `curl|sh`, sensitive host paths).
+- **`workspace_full`** (opt-in via machine-local `max_permission = "workspace_full"`): allows expanded local dev and loopback service test commands while still blocking catastrophic system destruction and path/secret escapes.
+
+Every ACP run receipt includes `requested_permission`, `effective_permission`, `ceiling`, `clamped` and a bounded, strictly sanitized `permission_decisions` audit list (`tool_kind`, `decision`, `reason_code` — never prompts, file contents, command arguments or secrets). DCP offers no client filesystem or terminal services; combine ACP evaluation with OS or container isolation when running untrusted code.
 
 Omit `wake_driver` to leave this custom harness hook-only. For ACP wakes the agent must advertise `loadSession` and have access to the recipient's persisted session from the relay's working directory. DCP loads that exact session, applies the read-only permission policy and sends only the fixed coordination notice. It never creates a replacement session. A completed prompt confirms `turn_started`. An explicit queue acknowledgement (`queued = true` in the prompt result) yields `wake_enqueued`. Launch or load failure yields `failed`. If the connection drops or times out after sending, inspect the session before retrying an `uncertain` wake.
 

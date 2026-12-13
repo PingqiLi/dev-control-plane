@@ -11,12 +11,15 @@ import shutil
 import signal
 import subprocess
 import time
+from collections import deque
 from contextlib import suppress
+from dataclasses import asdict
 
 from ..core.errors import ValidationError
 from ..core.harness_policy import SESSION_ADDRESS
 from .commands import BASE_ENV, command_parts
 from .headless import _build_sanitized_env, extract_structured_json_for_schema
+from .permissions import ACPDecision, ACPPermissionEvaluator, DEFAULT_MAX_PERMISSION, resolve_permission
 from .protocol import CAP_EXTERNAL_QUEUE, WakeAttemptResult, format_fixed_wake_prompt
 
 _MAX_BYTES = 8 * 1024 * 1024
@@ -31,48 +34,32 @@ class _Rejected(ValueError):
     """The agent rejected the request before running it."""
 
 
-def _read_only_tool(tool):
-    if tool.get("kind") not in ("read", "search"):
-        return False
-    # Reject conflicting evidence even when a tool labels itself as a read.
-    raw = tool.get("rawInput")
-    if isinstance(raw, dict) and raw.keys() & {"command", "cmd", "shell", "script", "patch", "edits", "newText"}:
-        return False
-    content = tool.get("content") or []
-    return isinstance(content, list) and all(
-        isinstance(item, dict) and item.get("type") == "content" for item in content
-    )
-
-
-def _permission(params, session, mode):
-    """Only grant a single use during a prompt for this exact session."""
+def _permission(params, session, evaluator):
+    """Grant only a single use for this prompt and audit the actual wire outcome."""
     cancelled = {"outcome": {"outcome": "cancelled"}}
+    invalid = ACPDecision("unknown", "deny", "invalid_permission_request")
     if not isinstance(params, dict) or not session or params.get("sessionId") != session:
-        return cancelled
-    options = params.get("options")
-    if not isinstance(options, list):
-        return cancelled
+        return cancelled, invalid
     tool = params.get("toolCall")
-    if not isinstance(tool, dict):
-        return cancelled
-    allow = _read_only_tool(tool) or (
-        mode == "workspace_write" and tool.get("kind") in ("edit", "delete", "move", "execute")
-    )
-    wanted = "allow_once" if allow else "reject_once"
+    options = params.get("options")
+    if not isinstance(tool, dict) or not isinstance(options, list):
+        return cancelled, invalid
+    decision = evaluator.evaluate(tool)
+    wanted = "allow_once" if decision.decision == "allow" else "reject_once"
     seen = set()
     selected = None
     for option in options:
-        if not isinstance(option, dict):
-            return cancelled
-        key = option.get("optionId")
+        key = option.get("optionId") if isinstance(option, dict) else None
         if not isinstance(key, str) or not key or key in seen:
-            return cancelled
+            return cancelled, ACPDecision(decision.tool_kind, "deny", "invalid_permission_options")
         seen.add(key)
         if option.get("kind") == wanted:
             selected = key
     if selected is None:
-        return cancelled
-    return {"outcome": {"outcome": "selected", "optionId": selected}}
+        if decision.decision == "allow":
+            decision = ACPDecision(decision.tool_kind, "deny", "no_single_use_option")
+        return cancelled, decision
+    return {"outcome": {"outcome": "selected", "optionId": selected}}, decision
 
 
 def _reap(proc):
@@ -101,12 +88,14 @@ def _reap(proc):
 
 
 class _Client:
-    def __init__(self, mode, timeout, cancel_event=None):
-        if not math.isfinite(timeout) or timeout <= 0:
+    def __init__(self, evaluator, timeout, cancel_event=None):
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout_sec must be positive and finite")
         self.deadline = time.monotonic() + timeout
         self.cancel_event = cancel_event
-        self.mode = mode
+        self.evaluator = evaluator
+        self.mode = evaluator.permission
+        self.decisions = deque(maxlen=128)
         self.pending = bytearray()
         self.received = 0
         self.request_id = 0
@@ -166,7 +155,9 @@ class _Client:
         if "id" in message:
             if method == "session/request_permission":
                 session = self.session if self.prompt_sent else None
-                self._send(id=message["id"], result=_permission(params, session, self.mode))
+                reply, decision = _permission(params, session, self.evaluator)
+                self.decisions.append(asdict(decision))
+                self._send(id=message["id"], result=reply)
             else:
                 self._send(id=message["id"], error={"code": -32601, "message": "Method not found"})
         elif method == "session/update" and self.prompt_sent and isinstance(params, dict):
@@ -264,25 +255,31 @@ class _Command:
 
 
 class ACPHeadlessRunner(_Command):
-    def __init__(self, spec):
+    def __init__(self, spec, *, name="acp", max_permission=DEFAULT_MAX_PERMISSION):
         super().__init__(spec)
+        self.name = name
+        self.max_permission = max_permission
         self.schema = spec.get("json_schema")
         self.timeout_sec = spec.get("timeout_sec", 600)
 
-    def run(self, *, mode, prompt, workdir, json_schema=None, timeout_sec=None, profile=None,
-            required_keys=(), cancel_event=None, model=None, **policy):
-        if mode not in ("readonly", "workspace_write"):
-            raise ValueError(f"unsupported headless mode: {mode}")
+    def run(self, *, mode="readonly", permission: str | None = None, clamp_permission: bool = False,
+            prompt, workdir, json_schema=None, timeout_sec=None, profile=None, required_keys=(),
+            cancel_event=None, model=None, allowed_paths=None, **policy):
+        grant = resolve_permission(mode if permission is None else permission, ceiling=self.max_permission,
+                                   clamp=clamp_permission, harness=self.name)
         started = time.monotonic()
         timeout = self.timeout_sec if timeout_sec is None else timeout_sec
-        client = _Client(mode, timeout, cancel_event)
+        evaluator = ACPPermissionEvaluator(grant.effective_permission, Path(workdir), allowed_paths or ())
+        client = _Client(evaluator, timeout, cancel_event)
+        if mode == "workspace_write" and grant.effective_permission == "workspace_dev":
+            client.mode = mode  # Preserve the legacy launcher placeholder, never a higher grant.
         schema = self.schema if json_schema is None else json_schema
         result = dict(ok=False, cancelled=False, stdout_text="", stderr_text="",
                       raw_output="", payload=None, error=None)
         try:
             if schema is not None:
                 prompt += "\n\nReturn only a JSON object matching this schema:\n" + json.dumps(schema)
-            reply = self._launch(client, Path(workdir).resolve(), prompt, timeout,
+            reply = self._launch(client, evaluator.workdir, prompt, timeout,
                                  model=getattr(profile, "model", "") or model,
                                  effort=getattr(profile, "effort", ""), **policy)
             if client.returncode:
@@ -308,8 +305,9 @@ class ACPHeadlessRunner(_Command):
             result["error"] = str(exc)[:300]
             if isinstance(exc, EOFError) and client.returncode:
                 result["error"] = f"ACP exit {client.returncode}"
-        if mode == "workspace_write" and client.prompt_sent and not result["ok"]:
+        if grant.effective_permission != "readonly" and client.prompt_sent and not result["ok"]:
             result["uncertain"] = True
+        result.update(asdict(grant), permission_decisions=list(client.decisions))
         result.update(returncode=client.returncode, elapsed_s=round(time.monotonic() - started, 2))
         return result
 
@@ -341,10 +339,11 @@ class ACPWakeAdapter(_Command):
         if (not isinstance(target_thread, str) or not SESSION_ADDRESS.fullmatch(target_thread)
                 or target_thread != ref.target_owner_thread):
             return result("failed", "Invalid ACP session address")
-        client = _Client("readonly", timeout_seconds)
+        evaluator = ACPPermissionEvaluator("readonly", Path.cwd())
+        client = _Client(evaluator, timeout_seconds)
         try:
             prompt = format_fixed_wake_prompt(ref)
-            reply = self._launch(client, Path.cwd(), prompt, timeout_seconds, target=target_thread)
+            reply = self._launch(client, evaluator.workdir, prompt, timeout_seconds, target=target_thread)
         except (_Rejected, ValidationError) as exc:
             return result("failed", str(exc))
         except (OSError, EOFError, ValueError) as exc:

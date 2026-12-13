@@ -6,6 +6,7 @@ import shutil
 
 from ..core.harness_policy import BUILTINS, validate_harnesses
 from ..core.reviewer_defaults import DEFAULT_REVIEWER_PROFILES
+from .permissions import DEFAULT_MAX_PERMISSION
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,13 @@ _CATALOG = (
     ),
 )
 PRESETS = {preset.name: preset for preset in _CATALOG}
+
+
+def antigravity_acp_settings() -> dict:
+    """Opt-in machine-local declaration, separate from automatic CLI discovery."""
+    preset = PRESETS["antigravity"]
+    return {"acp_cmd": [preset.binaries[0], "acp"], "family": preset.family,
+            "max_permission": DEFAULT_MAX_PERMISSION}
 
 
 def find_binary(binaries: tuple[str, ...]) -> str | None:
