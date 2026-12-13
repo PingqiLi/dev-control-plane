@@ -9,6 +9,8 @@ def declarations(config):
     merged = {}
     for name in dict.fromkeys((*local, *project)):
         settings = dict(local.get(name, {}))
+        if settings.pop("acp_wake_enabled", False):
+            settings["wake_driver"] = "acp"
         # Flatten local HTTP options before overlaying model/schema metadata.
         if "http_llm" in settings:
             settings.update(settings.pop("http_llm"))

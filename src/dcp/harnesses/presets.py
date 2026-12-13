@@ -129,7 +129,7 @@ def preset_settings(preset, settings, reserved):
     if "wire_format" in settings or "api_base" in settings:
         # A local HTTP replacement has no CLI capabilities.
         defaults = {"aliases": defaults["aliases"]}
-    elif "readonly_cmd" in settings or "write_cmd" in settings:
+    elif {"readonly_cmd", "write_cmd", "acp_cmd"} & settings.keys():
         # Never grant credentials or extra execution modes to an existing custom command.
         defaults = {k: defaults[k] for k in ("aliases", "family")}
     elif "binary" not in settings and (binary := find_binary(preset.binaries)):

@@ -57,6 +57,30 @@ readonly_cmd = ["/opt/orchard/bin/review", "--model", "{model}", "--workdir", "{
 
 Provide an executable that reads the prompt and produces the requested review format. Machine-local settings own executable commands, wake drivers, API endpoints and credential variable names. Within the review policy, give reviewer profiles a family. Automatic author-aware routing uses complementary families when available. To pin a reviewer, disable `auto_route_by_author` and set `default_reviewers` in the relevant review section.
 
+## Connect an ACP agent over stdio
+
+For an agent that speaks Agent Client Protocol (ACP v1), add a table to `~/.config/dcp/harnesses.toml`. Replace the example command and model with the ones your agent supports. The executable must accept newline-delimited JSON-RPC 2.0 on stdin and reserve stdout for protocol messages.
+
+```toml
+[harnesses.orchard_acp]
+acp_cmd = ["orchard", "acp", "--model", "{model}"]
+model = "orchard-small"
+env_allowlist = ["ORCHARD_API_KEY"]
+session_env = "ORCHARD_SESSION_ID"
+wake_driver = "acp"
+
+[reviewers.orchard_review]
+cli = "orchard_acp"
+model = "orchard-small"
+family = "other"
+```
+
+DCP starts a fresh process and session in the requested work directory for each review or worker run. For structured reviews it includes the JSON schema in the prompt and extracts the verdict from the session's assistant text chunks. The registration also enables `workspace_write` for worker dispatch. Use the optional `{mode}` argument if your launcher needs to select a sandbox.
+
+In `readonly`, DCP selects `allow_once` only for ACP tool kinds `read` and `search`. It selects `reject_once` for edits, deletions, moves, shell execution and unknown kinds, or cancels the request when no safe option exists. In `workspace_write` it can also grant individual `edit`, `delete`, `move` and `execute` requests. DCP offers no client filesystem or terminal services. These checks depend on the agent reporting tool kinds accurately and requesting permission. Use an agent sandbox or OS isolation to constrain direct filesystem and process access.
+
+Omit `wake_driver` to leave this custom harness hook-only. For ACP wakes the agent must advertise `loadSession` and have access to the recipient's persisted session from the relay's working directory. DCP loads that exact session, applies the read-only permission policy and sends only the fixed coordination notice. It never creates a replacement session. A completed prompt confirms `turn_started`. An explicit queue acknowledgement (`queued = true` in the prompt result) yields `wake_enqueued`. Launch or load failure yields `failed`. If the connection drops or times out after sending, inspect the session before retrying an `uncertain` wake.
+
 ## Package a new implementation
 
 Implement the four slots and give the harness a unique name. Publish an object or a zero-argument factory returning it through the extension's entry point:

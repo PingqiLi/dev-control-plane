@@ -17,6 +17,7 @@ NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 SESSION_ADDRESS = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}|%[0-9]{1,16})")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _RUN = {"prompt", "model", "workdir", "schema_path", "json_schema", "output_file", "effort", "timeout_sec"}
+_ACP = {"model", "workdir", "effort", "timeout_sec", "mode"}
 _WAKE = {"thread", "session_id", "prompt", "project_id", "message_id"}
 _HTTP = {"wire_format", "api_base", "api_key_env", "model", "timeout_sec", "json_schema"}
 
@@ -36,7 +37,7 @@ def canonical_name(value, declarations=None):
 _METADATA = {"family", "aliases", "session_env", "hook_format", "model", "timeout_sec", "json_schema"}
 _LOCAL_FIELDS = _HTTP | _METADATA | {
     "binary", "readonly_cmd", "write_cmd", "wake_cmd", "wake_driver", "wake_url",
-    "wake_mode", "env_allowlist", "http_llm", "session_check_cmd",
+    "wake_mode", "env_allowlist", "http_llm", "session_check_cmd", "acp_cmd", "acp_wake_enabled",
 }
 
 
@@ -77,7 +78,7 @@ def validate_harnesses(config, *, machine_local=False):
         for key, choices in (
             ("hook_format", (*BUILTINS[:4], "claude", "agy")),
             ("wake_mode", ("hook_only", "external_queue", "observed_wake")),
-            ("wake_driver", ("command", "tmux", "webhook")),
+            ("wake_driver", ("command", "tmux", "webhook", "acp")),
             ("wire_format", ("openai", "anthropic", "gemini")),
         ):
             require(key not in fields or fields[key] in choices, f"invalid {key}")
@@ -92,16 +93,18 @@ def validate_harnesses(config, *, machine_local=False):
                 require(url.scheme in ("http", "https") and url.hostname
                         and url.username is None and url.password is None and not url.query and not url.fragment,
                         f"invalid {key}")
-        for key in ("readonly_cmd", "write_cmd", "wake_cmd", "session_check_cmd"):
+        for key in ("readonly_cmd", "write_cmd", "wake_cmd", "session_check_cmd", "acp_cmd"):
             if key not in fields:
                 continue
             cmd = fields[key]
             try:
                 parts = shlex.split(cmd) if isinstance(cmd, str) else cmd
-                require(isinstance(parts, list) and parts and all(isinstance(p, str) and p for p in parts),
+                require(isinstance(parts, list) and parts and all(isinstance(p, str) and p and "\0" not in p for p in parts),
                         f"invalid {key} argv")
-                require("{" not in parts[0] and "}" not in parts[0], f"invalid {key} executable")
+                require(parts[0].strip() and "{" not in parts[0] and "}" not in parts[0], f"invalid {key} executable")
                 valid = _WAKE if key == "wake_cmd" else _RUN
+                if key == "acp_cmd":
+                    valid = _ACP
                 if key == "session_check_cmd":
                     valid = {"session_id", "thread"}
                 for part in parts:
@@ -110,11 +113,24 @@ def validate_harnesses(config, *, machine_local=False):
             except ValueError:
                 require(False, f"invalid {key} template")
         is_http = name == "http_llm" or "http_llm" in fields or "wire_format" in fields or "api_base" in fields
+        if "acp_cmd" in fields:
+            require(not is_http, "acp_cmd cannot be combined with HTTP configuration")
+            require(not ({"readonly_cmd", "write_cmd", "binary"} & set(fields)),
+                    "acp_cmd replaces readonly_cmd, write_cmd and binary")
         if is_http:
             require(not ({"readonly_cmd", "write_cmd"} & set(fields)), "HTTP harnesses only support HTTP readonly runs")
         else:
             require("api_key_env" not in fields, "HTTP options require an HTTP harness")
         driver = fields.get("wake_driver")
+        if "acp_wake_enabled" in fields:
+            enabled = fields["acp_wake_enabled"]
+            require(type(enabled) is bool and "acp_cmd" in fields, "acp_wake_enabled requires a boolean and acp_cmd")
+            require(driver is None or enabled == (driver == "acp"), "acp_wake_enabled conflicts with wake_driver")
+            if enabled:
+                driver = "acp"
+        if driver == "acp":
+            require("acp_cmd" in fields, "ACP wake requires acp_cmd")
+            require(fields.get("wake_mode") != "hook_only", "hook_only cannot configure ACP wake")
         require("wake_url" not in fields or driver == "webhook", "wake_url requires webhook driver")
         require("wake_cmd" not in fields or driver in (None, "command"), "wake_cmd requires command driver")
         require(fields.get("wake_mode") != "hook_only" or not ({"wake_cmd", "wake_driver"} & set(fields)),

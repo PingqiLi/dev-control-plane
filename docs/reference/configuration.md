@@ -156,6 +156,23 @@ Server options include `--host`, `--port`, `--workers`, `--auth-config`, `--trus
 2. **Operate and preview changes.** Operators can pause or resume a project and preview or enqueue a test notification. Prepare a TOML diff for editable fields such as task ID prefixes and Patrol settings. For repository-managed manifests, apply the diff through the repository workflow. Directly managed projects also accept an authorized update against the preview's version.
 3. **Inspect protected controls.** Execution commands, repository locations and credential configuration are read-only on this page. Integration summaries indicate whether credentials are configured. Manage the actual credentials on the host.
 
+## Machine-local ACP harnesses
+
+Configure an Agent Client Protocol (ACP) command in `~/.config/dcp/harnesses.toml` or the file selected by `DCP_HARNESSES_FILE`. Project manifests can supply harness metadata only.
+
+```toml
+[harnesses.local_agent]
+acp_cmd = ["my-agent", "acp"]
+timeout_sec = 180
+env_allowlist = ["MY_AGENT_API_KEY"]
+acp_wake_enabled = true
+```
+
+- `acp_cmd` supplies both headless modes. Use an argv list or a quoted command string such as `"my-agent acp"`. DCP splits the string with `shlex` and runs the resulting argv without a shell. The executable must be literal. Other arguments can use `{model}`, `{effort}`, `{workdir}`, `{mode}` and `{timeout_sec}`. Prompts travel over stdin.
+- Keep `binary`, `readonly_cmd`, `write_cmd` and HTTP settings (`http_llm`, `wire_format`, `api_base`, `api_key_env`) out of this table. ACP replaces preset commands and their credential allowlists. DCP passes basic runtime variables and explicitly allowed keys, stripping DCP and GitHub tokens even if listed.
+- `acp_wake_enabled = true` is shorthand for `wake_driver = "acp"`. Both require `acp_cmd`. ACP wake is opt-in and conflicts with `hook_only`, `wake_cmd` and other wake drivers. The agent must support `session/load`.
+- Reviews and wakes allow single-use read and search permissions only. Write workers may also edit files and execute commands. See [ACP setup and isolation](../extending/harnesses.md#connect-an-acp-agent-over-stdio) for the permission and delivery rules.
+
 ## Host routing and schedules
 
 Each `[harnesses.<name>]` declaration can supply a model, family, aliases, session environment variable and hook format. Register the live endpoint with its `host_id`, harness and session ID through the coordination API. An explicit target host takes precedence over that registration. Configure `DCP_HOST_ID` or pass the same `--host-id` to the relay or consumer on that machine. [Harness setup](../extending/harnesses.md)

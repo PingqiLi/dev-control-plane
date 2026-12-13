@@ -709,6 +709,7 @@ def coord_hook_host(name, payload):
 
 def compose(name, spec):
     """Compose native defaults and validated per-capability overrides."""
+    from .acp import ACPHeadlessRunner, ACPWakeAdapter
     from .commands import ClaudeInvocation, CommandInvocation, ExternalWake
     from .headless import AgyReviewerHarness, CodexReviewerHarness, HeadlessRunner, RUNTIME_ENV
     from .hooks import HostHooks
@@ -732,11 +733,16 @@ def compose(name, spec):
     formatter = native[style]() if style in native else base
     aliases = tuple(a for a, n in ALIASES.items() if n == name) + tuple(spec.get("aliases", ()))
     hooks = HostHooks(name, style, formatter, aliases)
+    family = spec.get("family", PRESETS[name].family if name in native else "")
     wake = base
-    if "wake_cmd" in spec or "wake_driver" in spec or spec.get("wake_mode") == "hook_only":
+    if spec.get("wake_driver") == "acp":
+        wake = ACPWakeAdapter(name, spec)
+    elif "wake_cmd" in spec or "wake_driver" in spec or spec.get("wake_mode") == "hook_only":
         wake = ExternalWake(name, spec)
     elif "wake_mode" in spec:
         wake.capability = spec["wake_mode"]
+    if "acp_cmd" in spec:
+        return Harness(name, identity, hooks, wake, ACPHeadlessRunner(spec), family, aliases)
     read = write = None
     if name == "codex":
         read = CodexReviewerHarness()
@@ -763,5 +769,4 @@ def compose(name, spec):
     writer = CommandInvocation(name, write, writer_env) if write else None
     headless = HeadlessRunner(read, writer, model=spec.get("model", ""), schema=spec.get("json_schema"),
                               timeout_sec=spec.get("timeout_sec", 600), binary=spec.get("binary", ""))
-    family = spec.get("family", PRESETS[name].family if name in native else "")
     return Harness(name, identity, hooks, wake, headless, family, aliases)
