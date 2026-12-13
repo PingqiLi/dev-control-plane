@@ -607,6 +607,7 @@ def render_task_details_html(
     pre_land_review_enabled: bool = False,
     bottlenecks: tuple | list = (),
     a2a_messages: list[dict[str, Any]] | None = None,
+    owner_runtime: dict[str, Any] | None = None,
     task_notifications: list[dict[str, Any]] | None = None,
     scored_catalog: bool = True,
 ) -> str:
@@ -628,7 +629,6 @@ def render_task_details_html(
         for lbl in (ctx.get("labels") or [])
         if isinstance(lbl, str) and not lbl.lower().startswith(("priority:", "priority/", "p0", "p1", "p2", "p3"))
     ]
-
     technical: list[str] = [f"内部编号：<code>{_esc(tid)}</code>"]
     meta_bits: list[str] = []
     short_id = _local_short_id(t)
@@ -913,7 +913,7 @@ def render_task_details_html(
     if "compound_mounts" in t:
         detail_blocks.append(_compound_mount_block(t["compound_mounts"], t))
     if a2a_messages is not None:
-        detail_blocks.append(render_timeline(a2a_messages, active_pid, tid, ts_now))
+        detail_blocks.append(render_timeline(a2a_messages, active_pid, tid, ts_now, owner_runtime))
     detail_blocks.extend(_render_history_accordions(ctx, task_notifications=task_notifications, technical=technical, ts_now=ts_now))
 
     if ctx.get("completion_summary"):

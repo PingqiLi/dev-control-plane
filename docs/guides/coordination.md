@@ -88,8 +88,42 @@ executable in the relay environment.
 Claude Code is optional. An installed CLI alone leaves
 `hooks.claude-code.status` at `inactive` and does not require coordination hooks.
 A Claude Code session, an explicitly selected Claude relay, or even one
-configured DCP coordination hook enables the checks for both events.
+configured DCP coordination hook enables the checks for both mailbox events.
 Use `DCP_HARNESS=claude-code dcp coord doctor` to check a new setup before use.
+
+## Observe a session from host hooks
+
+Run `dcp coord install-hooks --host claude-code` to install or update the
+coordination hooks. In the task detail panel, **Agent 协作与唤醒记录** shows the
+current owner's last reported activity, even before the first message arrives.
+**等待人工授权** means the host needs a permission decision. Check the original
+session to review the request. **子代理运行中** shows the active child count.
+Both badges can appear at once.
+
+Claude Code and compatible generic hooks use `SessionStart` and `Stop` to reset
+the counter to zero and report `idle`. `UserPromptSubmit` and `PreToolUse` report
+`working` unless children remain active. `SubagentStart` and `SubagentStop` update
+the count for the parent session. A `Notification` with
+`notification_type=permission_prompt` reports `waiting_permission`. Other
+notifications leave the observation unchanged. Only mailbox hooks can surface
+message references. DCP does not host a terminal or record prompt text, tool
+arguments, notification messages or child identities.
+
+Set `DCP_PROJECT` when the project cannot be inferred from the checkout. Use
+the same `DCP_HOST_ID` as the relay. With a configured client and project write
+or relay access, hooks publish the local observation through
+`POST /v1/coordination/endpoints/register`. Registration and renewal accept
+`runtime_state`, `active_subagents`, `state_updated_at` (Unix seconds) and an
+optional `waiting_reason` code. `GET /v1/coordination/endpoints` returns live
+registrations. Sessions without an observation start at `unknown` with zero
+children. A late event or a renewal without an observation cannot overwrite
+newer activity.
+
+The relay skips `--allow-headless-resume` for a live endpoint reporting
+`subagent_active` or a positive child count within the last 120 seconds.
+It uses the hook or queue instead. Observations expire without further events,
+even if another client renews the registration. A blocked resume, an unavailable
+hook or a failed wake leaves the message readable with `dcp msg inbox`.
 
 ## Codex delivery during an active turn
 

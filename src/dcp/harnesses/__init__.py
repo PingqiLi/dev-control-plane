@@ -2,4 +2,10 @@
 
 from .identity import AgentIdentity
 from .protocol import AgentHarness, HeadlessRunCapability, HookCapability, IdentityCapability, WakeCapability
-from .registry import HarnessRegistry, default_harness_registry
+
+
+def __getattr__(name):
+    if name in ("HarnessRegistry", "default_harness_registry"):
+        from .registry import HarnessRegistry, default_harness_registry
+        return {"HarnessRegistry": HarnessRegistry, "default_harness_registry": default_harness_registry}[name]
+    raise AttributeError(name)

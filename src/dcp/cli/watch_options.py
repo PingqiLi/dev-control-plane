@@ -21,8 +21,13 @@ def add_watch_options(parser, action):
 
 
 def parse_watch(action, argv):
-    from .errors import ArgumentParser
-    parser = ArgumentParser(prog=f"dcp hook {action}")
+    class WatchParser(argparse.ArgumentParser):
+        def error(self, message):
+            from .errors import emit_error
+            emit_error("usage_error", message)
+            self.exit(2)
+
+    parser = WatchParser(prog=f"dcp hook {action}")
     parser.set_defaults(config=None, core_url=None, token_env=None, db=None)
     add_watch_options(parser, action)
     args = parser.parse_args(argv)

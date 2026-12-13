@@ -12,7 +12,7 @@ _FIELDS = {
     "asset": "name",
     "board": _BOARD + " projects health portal_url portal_label user_login sync_status notify_health scorecard_group scorecard_category selected_task group_by selected_milestone compound_overview initial_view",
     "live": _BOARD,
-    "detail": "t active_pid task_state_map goal_catalog tasks_by_id node_code_by_id human_signoff_ids status_label now description_info issue_body_info lease_acquired_by_tid pre_land_review_enabled bottlenecks a2a_messages task_notifications scored_catalog",
+    "detail": "t active_pid task_state_map goal_catalog tasks_by_id node_code_by_id human_signoff_ids status_label now description_info issue_body_info lease_acquired_by_tid pre_land_review_enabled bottlenecks a2a_messages owner_runtime task_notifications scored_catalog",
     "compound": "overview active_pid ts_now",
     "settings": "data section permissions",
     "system": "data",

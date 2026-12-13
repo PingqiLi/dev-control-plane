@@ -104,7 +104,9 @@ class CoordinationRouterMixin:
         principal = self._authenticate_coord_relay(headers)
         if pid not in self._allowed_project_ids(principal):
             raise AuthorizationError("not authorized for endpoint project")
-        options = {k: body[k] for k in ("ttl_seconds", "model", "family", "capabilities") if k in body}
+        options = {k: body[k] for k in ("ttl_seconds", "model", "family", "capabilities",
+                                       "runtime_state", "active_subagents", "state_updated_at", "waiting_reason")
+                   if k in body}
         endpoint = self.coordination.register_endpoint(pid, host_id=body.get("host_id"), harness=body.get("harness"),
                                                       session_id=body.get("session_id"), **options)
         return HttpResponse(200, {"endpoint": endpoint})

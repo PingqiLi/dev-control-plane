@@ -15,10 +15,9 @@ from typing import Any
 
 from itertools import islice
 
-from ..core.harness_policy import SESSION_ADDRESS
 from .protocol import (
     CAP_EXTERNAL_QUEUE, CAP_HOOK_ONLY, CAP_OBSERVED_WAKE, MessageWakeRef, WakeAttemptResult,
-    format_fixed_wake_prompt,
+    format_fixed_wake_prompt, valid_session_address,
 )
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
@@ -601,12 +600,7 @@ class GenericHarnessAdapter:
 
     def resolve_session_from_hook(self, payload: Mapping[str, Any]) -> str | None:
         value = payload.get("session_id", payload.get("thread_id"))
-        if (
-            isinstance(value, str)
-            and SESSION_ADDRESS.fullmatch(value)
-        ):
-            return value
-        return None
+        return value if valid_session_address(value) else None
 
     def resolve_session_from_env(self, env: Mapping[str, str]) -> str | None:
         return self.resolve_session_from_hook({"thread_id": env.get(self.session_env)})
@@ -689,6 +683,30 @@ class ClaudeAdapter(GenericHarnessAdapter):
         return WakeAttemptResult(result.outcome, result.detail, capability=CAP_EXTERNAL_QUEUE)
 
 
+_NATIVE = {"codex": CodexAdapter, "antigravity": AntigravityAdapter, "claude-code": ClaudeAdapter}
+
+
+def infer_hook_host(payload):
+    if any(k in payload for k in ("conversationId", "workspacePaths", "hookEventName")):
+        return "antigravity"
+    return "claude-code" if "transcript_path" in payload and "permission_mode" in payload else "codex"
+
+
+def coord_hook_host(name, payload):
+    """Resolve stock hooks without loading Core, reviewers or plugin entry points."""
+    from types import SimpleNamespace
+    from .hooks import HostHooks
+
+    key = (name or infer_hook_host(payload)).strip().casefold()
+    key = {"claude": "claude-code", "agy": "antigravity"}.get(key, key)
+    if (key in (*_NATIVE, "generic") and not os.getenv("DCP_HARNESSES_FILE")
+            and not (Path.home() / ".config/dcp/harnesses.toml").exists()):
+        identity = _NATIVE.get(key, GenericHarnessAdapter)()
+        return SimpleNamespace(name=key, identity=identity, hooks=HostHooks(key, key, identity))
+    from .registry import hook_host
+    return hook_host(name, payload)
+
+
 def compose(name, spec):
     """Compose native defaults and validated per-capability overrides."""
     from .commands import ClaudeInvocation, CommandInvocation, ExternalWake
@@ -698,8 +716,7 @@ def compose(name, spec):
     from .protocol import Harness
     from ..core.harness_policy import ALIASES
 
-    native = {"codex": CodexAdapter, "antigravity": AntigravityAdapter,
-              "claude-code": ClaudeAdapter}
+    native = _NATIVE
     base = native[name]() if name in native else GenericHarnessAdapter(name)
     identity = base
     if "session_env" in spec:

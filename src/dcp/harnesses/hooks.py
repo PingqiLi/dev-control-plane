@@ -6,6 +6,10 @@ from typing import Any, Iterator
 
 from .hook_files import _inspect_json, _update_config
 
+RUNTIME_EVENTS = ("PreToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop",
+                  "Notification")
+
+
 def check_codex_hook_trust(
     codex_hooks_path: Path,
     codex_config_path: Path,
@@ -94,7 +98,9 @@ class HostHooks:
         self.managed = name not in ("generic", "http_llm") or style != "generic"
         self.flat = style == "antigravity"
         self.requires_trust = style == "codex"
-        self.coord_events = ("PreInvocation" if self.flat else "PreToolUse", "Stop")
+        self.mail_events = ("PreInvocation" if self.flat else "PreToolUse", "Stop")
+        self.runtime_events = RUNTIME_EVENTS if style in ("claude-code", "generic") else ()
+        self.coord_events = self.runtime_events or self.mail_events
 
     @property
     def path(self):

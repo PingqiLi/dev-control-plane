@@ -218,6 +218,30 @@ def _public(row: sqlite3.Row, ts: float) -> dict[str, Any]:
     return data
 
 
+_OMITTED = object()
+_RUNTIME_MAX_AGE = 120
+_CLOCK_SKEW = 30
+_RUNTIME_STATES = ("unknown", "idle", "working", "waiting_permission", "subagent_active")
+
+
+def runtime_is_fresh(endpoint, now):
+    if not endpoint or endpoint.get("expires_at", math.inf) <= now:
+        return False
+    observed = endpoint.get("state_updated_at")
+    if observed is None:
+        observed = endpoint.get("updated_at")
+    return type(observed) in (float, int) and -_CLOCK_SKEW <= now - observed < _RUNTIME_MAX_AGE
+
+
+def _endpoint_runtime(conn, project_id, harness, session_id, ts, host_id=None):
+    row = conn.execute(
+        "SELECT runtime_state, active_subagents, state_updated_at, waiting_reason, updated_at, expires_at "
+        "FROM coord_endpoints WHERE project_id=? AND harness=? AND session_id=? AND expires_at>? "
+        "AND (? IS NULL OR host_id=?)", (project_id, harness, session_id, ts, host_id, host_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 class CoordinationStore:
     def __init__(self, db: StateDB) -> None:
         self.db = db
@@ -692,30 +716,71 @@ class CoordinationStore:
                 break
         return False
 
-    def register_endpoint(self, project_id, *, host_id, harness, session_id, model="", family="",
-                          capabilities=(), ttl_seconds=120, now=None):
+    def register_endpoint(self, project_id, *, host_id, harness, session_id, model=_OMITTED, family=_OMITTED,
+                          capabilities=_OMITTED, ttl_seconds=120, now=None, runtime_state="unknown",
+                          active_subagents=0, state_updated_at=None, waiting_reason=None):
         ts = _clock(now)
         host_id = check_text(host_id, "host_id", max_len=128)
         harness = _validate_harness_name(harness)
         session_id = _normalize_target_thread(session_id, harness)
-        for key, value in (("model", model), ("family", family)):
-            check_text(value, key, min_len=0, max_len=128)
-        require(isinstance(capabilities, (list, tuple)) and len(capabilities) <= 32, "invalid capabilities")
-        caps = [check_text(value, "capability", max_len=64) for value in capabilities]
+        require(runtime_state in _RUNTIME_STATES, "invalid runtime_state")
+        require(type(active_subagents) is int and 0 <= active_subagents < 2**63, "invalid active_subagents")
+        require(waiting_reason is None or (runtime_state == "waiting_permission" and
+                waiting_reason in ("permission_prompt", "permission_request", "permission")), "invalid waiting_reason")
+        if state_updated_at is not None:
+            require(type(state_updated_at) in (float, int) and 0 <= state_updated_at <= ts + _CLOCK_SKEW,
+                    "state_updated_at out of range")
+            state_updated_at = float(state_updated_at)
+        elif runtime_state != "unknown" or active_subagents:
+            state_updated_at = ts
         ttl = check_finite_number(ttl_seconds, "ttl_seconds")
         require(0 < ttl <= MAX_TTL_SECONDS, "endpoint ttl_seconds out of range")
         with self.db.write() as conn:
             conn.execute("DELETE FROM coord_endpoints WHERE expires_at <= ?", (ts,))
-            changed = conn.execute(
-                "INSERT INTO coord_endpoints(project_id,host_id,harness,session_id,model,family,capabilities_json,"
-                "expires_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,harness,session_id) "
-                "DO UPDATE SET model=excluded.model, family=excluded.family, capabilities_json=excluded.capabilities_json, "
-                "expires_at=excluded.expires_at, updated_at=excluded.updated_at WHERE host_id=excluded.host_id",
-                (project_id, host_id, harness, session_id, model, family, canonical_text(caps), ts+ttl, ts))
-            if not changed.rowcount:
+            previous = conn.execute(
+                "SELECT * FROM coord_endpoints WHERE project_id=? AND harness=? AND session_id=?",
+                (project_id, harness, session_id),
+            ).fetchone()
+            if previous and previous["host_id"] != host_id:
                 raise ConflictError("session already registered on another host")
+            # A hook heartbeat only knows session activity. Keep independently declared capabilities.
+            if model is _OMITTED:
+                model = (previous["model"] or "") if previous else ""
+            if family is _OMITTED:
+                family = (previous["family"] or "") if previous else ""
+            if capabilities is _OMITTED:
+                capabilities = loads_strict_json(previous["capabilities_json"]) if previous else ()
+            for key, value in (("model", model), ("family", family)):
+                check_text(value, key, min_len=0, max_len=128)
+            require(isinstance(capabilities, (list, tuple)) and len(capabilities) <= 32, "invalid capabilities")
+            caps = [check_text(value, "capability", max_len=64) for value in capabilities]
+            # Concurrent hooks can arrive out of order. Legacy renewals carry no observation.
+            if previous and previous["state_updated_at"] is not None and (
+                state_updated_at is None or state_updated_at < previous["state_updated_at"]
+            ):
+                runtime_state, active_subagents, state_updated_at, waiting_reason = (
+                    previous[k] for k in ("runtime_state", "active_subagents", "state_updated_at", "waiting_reason")
+                )
+            conn.execute(
+                "INSERT INTO coord_endpoints(project_id,host_id,harness,session_id,model,family,capabilities_json,"
+                "expires_at,updated_at,runtime_state,active_subagents,state_updated_at,waiting_reason) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,harness,session_id) "
+                "DO UPDATE SET model=excluded.model, family=excluded.family, capabilities_json=excluded.capabilities_json, "
+                "expires_at=excluded.expires_at, updated_at=excluded.updated_at, runtime_state=excluded.runtime_state, "
+                "active_subagents=excluded.active_subagents, state_updated_at=excluded.state_updated_at, "
+                "waiting_reason=excluded.waiting_reason",
+                (project_id, host_id, harness, session_id, model, family, canonical_text(caps), ts+ttl, ts,
+                 runtime_state, active_subagents, state_updated_at, waiting_reason))
         return dict(project_id=project_id, host_id=host_id, harness=harness, session_id=session_id,
-                    model=model, family=family, capabilities=caps, expires_at=ts+ttl, updated_at=ts)
+                    model=model, family=family, capabilities=caps, expires_at=ts+ttl, updated_at=ts,
+                    runtime_state=runtime_state, active_subagents=active_subagents,
+                    state_updated_at=state_updated_at, waiting_reason=waiting_reason)
+
+    def owner_runtime(self, project_id, harness, session_id, *, now=None):
+        if not harness or not session_id:
+            return None
+        with self.db.read() as conn:
+            return _endpoint_runtime(conn, project_id, harness, session_id, _clock(now))
 
     def list_endpoints(self, project_ids, *, host_id=None, now=None):
         ts = _clock(now)
@@ -834,6 +899,10 @@ class CoordinationStore:
                     "updated_at = ? WHERE seq = ?", (token, relay_id, min(row["expires_at"], ts + lease), ts, row["seq"]),
                 )
                 delivery = dict(row, delivery_claim_token=token)
+                runtime = _endpoint_runtime(conn, row["project_id"], row["target_harness"],
+                                            row["target_owner_thread"], ts, host_id)
+                if runtime:
+                    delivery["endpoint"] = runtime
                 if delivery.pop("conflict_notice"):
                     delivery["conflict_notice"] = True
                 claimed.append(delivery)

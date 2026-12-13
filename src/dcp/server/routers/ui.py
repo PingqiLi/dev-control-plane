@@ -599,6 +599,7 @@ class UiRouterMixin:
             lease_acquired_by_tid=_build_lease_acquired_map(progress_data.get("active_leases")),
             pre_land_review_enabled=is_pre_land_review_enabled(proj.spec.config),
             a2a_messages=messages,
+            owner_runtime=self.coordination.owner_runtime(pid, target.context.get("last_owner_harness"), target.owner_thread),
             task_notifications=task_notifications,
             bottlenecks=index_patrol_findings_by_task(patrol_state).get(tid, ()),
             scored_catalog=is_scored_goal_catalog(proj.spec.config),

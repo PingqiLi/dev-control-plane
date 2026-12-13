@@ -59,17 +59,43 @@ _V2_COLUMNS = (
 )
 
 
-def coordination_v2_ready(conn):
+_ENDPOINT_COLUMNS = (
+    ("runtime_state", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("active_subagents", "INTEGER NOT NULL DEFAULT 0"),
+    ("state_updated_at", "REAL"),
+    ("waiting_reason", "TEXT"),
+)
+
+
+def _messages_ready(conn):
     if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='idx_coord_endpoint_expiry'").fetchone():
         return False
     columns = {row[1] for row in conn.execute("PRAGMA table_info(task_messages)")}
     return all(name in columns for name, _ in _V2_COLUMNS)
 
 
+def coordination_v2_ready(conn):
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(coord_endpoints)")}
+    return all(name in columns for name, _ in _ENDPOINT_COLUMNS) and _messages_ready(conn)
+
+
 def ensure_coordination_v2_schema(conn):
     """Upgrade under the caller's write transaction, preserving sequence watermarks and indexes."""
-    if coordination_v2_ready(conn):
-        return
+    if not _messages_ready(conn):
+        _upgrade_messages(conn)
+    conn.execute("""CREATE TABLE IF NOT EXISTS coord_endpoints (
+        project_id TEXT NOT NULL REFERENCES projects(project_id), host_id TEXT NOT NULL,
+        harness TEXT NOT NULL, session_id TEXT NOT NULL, model TEXT, family TEXT,
+        capabilities_json TEXT NOT NULL, expires_at REAL NOT NULL, updated_at REAL NOT NULL,
+        PRIMARY KEY(project_id, harness, session_id))""")
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(coord_endpoints)")}
+    for name, sql_type in _ENDPOINT_COLUMNS:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE coord_endpoints ADD COLUMN {name} {sql_type}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_coord_endpoint_expiry ON coord_endpoints(expires_at)")
+
+
+def _upgrade_messages(conn):
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'task_messages'").fetchone()[0]
     extended = ddl
     if "'review_request'" not in extended:
@@ -100,12 +126,6 @@ def ensure_coordination_v2_schema(conn):
     conn.execute("DROP INDEX IF EXISTS idx_message_terminal_updated")
     conn.execute("CREATE INDEX idx_message_terminal_updated ON task_messages(updated_at) "
                  "WHERE state IN ('acked','acknowledged','expired','suppressed')")
-    conn.execute("""CREATE TABLE IF NOT EXISTS coord_endpoints (
-        project_id TEXT NOT NULL REFERENCES projects(project_id), host_id TEXT NOT NULL,
-        harness TEXT NOT NULL, session_id TEXT NOT NULL, model TEXT, family TEXT,
-        capabilities_json TEXT NOT NULL, expires_at REAL NOT NULL, updated_at REAL NOT NULL,
-        PRIMARY KEY(project_id, harness, session_id))""")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_coord_endpoint_expiry ON coord_endpoints(expires_at)")
 
 
 def install_coordination_fences(conn):

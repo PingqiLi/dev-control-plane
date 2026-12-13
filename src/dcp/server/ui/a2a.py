@@ -1,4 +1,5 @@
 """Browser projection and presentation of task correspondence."""
+from ...core.coordination import runtime_is_fresh
 from .common import _esc, _fmt_age
 
 KINDS = {
@@ -85,7 +86,28 @@ def _entry(message, now):
     )
 
 
-def render_timeline(messages, project_id, task_id, now):
+def _owner_badges(endpoint, now):
+    if not endpoint:
+        return ""
+    fresh = runtime_is_fresh(endpoint, now)
+    state = endpoint.get("runtime_state") if fresh else "unknown"
+    count = endpoint.get("active_subagents", 0) if fresh else 0
+    labels = {"working": "处理中", "idle": "空闲", "waiting_permission": "等待人工授权",
+              "subagent_active": "子代理运行中", "unknown": "状态未知"}
+    if not isinstance(state, str) or state not in labels:
+        state = "unknown"
+    badges = []
+    if state == "waiting_permission":
+        badges.append(f'<span class="badge badge-warning" data-runtime-state="waiting_permission">{labels[state]}</span>')
+    if state == "subagent_active" or (type(count) is int and count > 0):
+        suffix = f" × {_esc(count)}" if type(count) is int and count > 0 else ""
+        badges.append(f'<span class="badge" data-runtime-state="subagent_active">子代理运行中{suffix}</span>')
+    if not badges:
+        badges.append(f'<span class="badge" data-runtime-state="{_esc(state)}">{labels[state]}</span>')
+    return " · 负责会话 " + " ".join(badges)
+
+
+def render_timeline(messages, project_id, task_id, now, owner_runtime=None):
     warnings = sum(m.get("delivery_state") in ("failed", "uncertain") for m in messages)
     badge = f' <span class="badge badge-warning">{warnings} 条投递异常</span>' if warnings else ""
     entries = ('<ol>' + "".join(_entry(m, now) for m in messages) + '</ol>' if messages
@@ -93,7 +115,7 @@ def render_timeline(messages, project_id, task_id, now):
     return (
         f'<details class="detail-a2a-card" data-project="{_esc(project_id)}" data-task="{_esc(task_id)}"'
         f'{" open" if warnings else ""}><summary>Agent 协作与唤醒记录 '
-        f'<span class="badge">最近 {len(messages)} 条</span>{badge}</summary>'
+        f'<span class="badge">最近 {len(messages)} 条</span>{badge}{_owner_badges(owner_runtime, now)}</summary>'
         '<p>这里记录本任务收发的协作消息、跨机唤醒进度及签收情况。'
         '唤醒失败时，目标会话仍可手动读取邮箱。</p>'
         f'{entries}</details>'

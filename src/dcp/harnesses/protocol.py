@@ -54,25 +54,41 @@ class WakeAttemptResult:
     capability: str = CAP_HOOK_ONLY
 
 
-def format_fixed_wake_prompt(ref: MessageWakeRef) -> str:
-    from ..core.errors import ValidationError
+def valid_session_address(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    # Ordinary IDs are a strict subset of the address policy. Load Core only for extended targets.
+    if _SAFE_ID.fullmatch(value):
+        return True
+    if ":" not in value and not value.startswith("%"):
+        return False
     from ..core.harness_policy import SESSION_ADDRESS
+    return bool(SESSION_ADDRESS.fullmatch(value))
 
+
+def format_fixed_wake_prompt(ref: MessageWakeRef) -> str:
+    notice = try_format_fixed_wake_prompt(ref)
+    if notice is None:
+        from ..core.errors import ValidationError
+        raise ValidationError("Invalid coordination reference identifier")
+    return notice
+
+
+def try_format_fixed_wake_prompt(ref: MessageWakeRef) -> str | None:
+    """Skip invalid mailbox references without loading the application error hierarchy."""
     for value, pattern in (
         (ref.project_id, _SAFE_ID),
         (ref.message_id, _MESSAGE_ID),
     ):
         if not isinstance(value, str) or not pattern.fullmatch(value):
-            raise ValidationError("Invalid coordination reference identifier")
+            return None
     if ref.target_task_id is not None:
         if not isinstance(ref.target_task_id, str) or not _SAFE_ID.fullmatch(ref.target_task_id):
-            raise ValidationError("Invalid coordination reference identifier")
+            return None
         target_label = ref.target_task_id
     else:
-        if not isinstance(ref.target_owner_thread, str) or not SESSION_ADDRESS.fullmatch(
-            ref.target_owner_thread
-        ):
-            raise ValidationError("Invalid coordination reference identifier")
+        if not valid_session_address(ref.target_owner_thread):
+            return None
         target_label = f"session {ref.target_owner_thread}"
     return (
         f"DCP coordination notice for {target_label}. Read the message with:\n"

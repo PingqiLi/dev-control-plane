@@ -18,8 +18,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
-from ..harnesses.protocol import AgentHarness, CAP_OBSERVED_WAKE, MessageWakeRef, WakeAttemptResult, format_fixed_wake_prompt
-from ..harnesses.registry import HarnessRegistry, default_harness_registry, hook_host
+from ..harnesses.protocol import (
+    AgentHarness, CAP_OBSERVED_WAKE, MessageWakeRef, WakeAttemptResult,
+    format_fixed_wake_prompt, try_format_fixed_wake_prompt,
+)
+from ..harnesses.builtins import coord_hook_host
+from ..harnesses.runtime import observe, runtime_event, runtime_session
 from ..harnesses.codex_coord import cache_name, hinted_projects
 from ..harnesses.hook_files import _locked_directory, _read_json, _write_json, _inspect_json
 from .coord_service import SIDECAR_NAME, setup_antigravity_sidecar
@@ -27,14 +31,31 @@ from .workspace_guard import (
     build_hook_command,
     find_workspace_root,
     read_client_origin_and_token,
+    read_local_claim_state,
+    read_local_dcp_file,
+    resolve_primary_repo_root,
 )
 
 if TYPE_CHECKING:
+    from ..harnesses.registry import HarnessRegistry
     from .client import CliClient
 
 _DELIVERIES = "/v1/coordination/deliveries"
 _CACHE_LIMIT = 64
 _REF_KEYS = tuple(f.name for f in fields(MessageWakeRef))
+
+
+def default_harness_registry():
+    from ..harnesses.registry import default_harness_registry as registry
+    return registry()
+
+
+def _subagents_active(endpoint, now):
+    from ..core.coordination import runtime_is_fresh
+
+    return runtime_is_fresh(endpoint, now) and (
+        endpoint.get("runtime_state") == "subagent_active" or endpoint.get("active_subagents", 0) > 0
+    )
 
 
 def _wake_ref(row: Mapping[str, Any]) -> MessageWakeRef:
@@ -88,14 +109,18 @@ class CoordRelayRunner:
             return WakeAttemptResult("failed", "Delivery outside claimed harness")
         adapter = registry.for_identity(ref.target_harness).wake
         after = time.time()
+        busy = _subagents_active(row.get("endpoint"), after)
         try:
             result = adapter.deliver_wake(
                 ref.target_owner_thread, ref,
-                allow_headless_resume=self.allow_headless_resume and not row.get("conflict_notice"),
+                allow_headless_resume=self.allow_headless_resume and not row.get("conflict_notice") and not busy,
             )
         except Exception as exc:
             # The adapter may already have handed the prompt to the host.
             return WakeAttemptResult("uncertain", type(exc).__name__, capability=adapter.capability)
+        if busy and result.outcome == "suppressed":
+            # Core reserves suppressed for a closed mailbox. Only the writer was deferred.
+            return WakeAttemptResult("hook_only", "Active subagents; message remains available")
         if result.outcome != "wake_enqueued" or adapter.capability != CAP_OBSERVED_WAKE:
             return result
         deadline = time.monotonic() + self.observe_wait_seconds
@@ -248,25 +273,61 @@ def _watch_client(args: argparse.Namespace) -> CliClient:
     )
     if not origin:
         raise ValueError("No client configuration")
-    from ..server.runner import CoreHttpClient
+    # Keep the server, pipeline and executor stack off the host hook path.
+    from urllib.request import Request, urlopen
 
-    return CoreHttpClient(origin, token=token, timeout=args.timeout)
+    class WatchClient:
+        def request(self, method, path, payload=None):
+            headers = {"Accept": "application/json"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            data = None
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(payload).encode()
+            request = Request(origin.rstrip("/") + path, data=data, headers=headers, method=method)
+            with urlopen(request, timeout=args.timeout) as response:
+                return json.load(response)
+
+    return WatchClient()
+
+
+def _watch_project(args, payload):
+    if project := args.project or os.getenv("DCP_PROJECT"):
+        return project
+    workspaces = payload.get("workspacePaths") or []
+    cwd = payload.get("cwd") or (workspaces[0] if workspaces else Path.cwd())
+    root = find_workspace_root(Path(cwd), set())
+    if root is None:
+        return None
+    for path in dict.fromkeys((root, resolve_primary_repo_root(root)[0])):
+        config = read_local_dcp_file(path)
+        project = config.get("project_id") or config.get("project")
+        if isinstance(project, dict):
+            project = project.get("id") or project.get("project_id")
+        if isinstance(project, str) and project.strip():
+            return project.strip()
+    # Linked worktrees may be bound to a task without a checked-in project file.
+    return (read_local_claim_state(root) or {}).get("project_id")
 
 
 def _fetch_inbox(args: argparse.Namespace, payload: Mapping[str, Any], host: str, thread: str):
-    project = args.project or os.getenv("DCP_PROJECT")
-    if not project:
-        workspaces = payload.get("workspacePaths") or []
-        cwd = payload.get("cwd") or (workspaces[0] if workspaces else Path.cwd())
-        root = find_workspace_root(Path(cwd), set())
-        if root is None:
-            return None
-        from .client import _read_project_from_local_config
+    project = _watch_project(args, payload)
+    if project:
+        return _project_inbox(args, project, host, thread)
 
-        project = _read_project_from_local_config(root, root)
-    if not project:
-        return None
-    return _project_inbox(args, project, host, thread)
+
+def _publish_runtime(args, payload, host, thread, state):
+    try:
+        project = _watch_project(args, payload)
+        if project:
+            _watch_client(args).request("POST", "/v1/coordination/endpoints/register", {
+                "project_id": project, "host_id": os.getenv("DCP_HOST_ID") or socket.gethostname(),
+                "harness": host, "session_id": thread, **state,
+            })
+    except Exception:
+        # Missing write scope or an offline endpoint must not prevent an inbox read.
+        pass
 
 
 def _project_inbox(args, project, host, thread):
@@ -293,8 +354,6 @@ def _next_notice(
     *,
     limit: int = 1,
 ) -> dict[str, Any]:
-    from ..core.errors import ValidationError
-
     name = cache_name(project, adapter.name, thread)
     path = Path.home() / ".local/state/dcp/coord-watch"
     phase = "stop" if event == "Stop" else "pre"
@@ -320,8 +379,10 @@ def _next_notice(
             if type(seq) is not int or seq <= through or phase in seen.get(mid, []):
                 continue
             try:
-                notice = format_fixed_wake_prompt(_wake_ref(row))
-            except (TypeError, ValidationError):
+                notice = try_format_fixed_wake_prompt(_wake_ref(row))
+            except TypeError:
+                continue
+            if not notice:
                 continue
             notices.append(notice)
             flags = seen.pop(mid, [])
@@ -350,16 +411,22 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
             else ("" if sys.stdin.isatty() else sys.stdin.read())
         )
         payload = json.loads(raw)
-        adapter = hook_host(args.host, payload)
+        adapter = coord_hook_host(args.host, payload)
         host = adapter.name
-        thread = adapter.identity.resolve_session_from_hook(payload)
-        event = payload.get("hook_event_name") or payload.get("hookEventName")
+        event = runtime_event(payload)
+        observing = event in getattr(adapter.hooks, "runtime_events", ())
+        thread = (runtime_session(adapter, event, payload) if observing
+                  else adapter.identity.resolve_session_from_hook(payload))
         output = {}
-        if (
-            thread
-            and event
-            and adapter.hooks.format_hook_output(event, "DCP coordination notice", payload=payload)
-        ):
+        state = None
+        if thread and observing:
+            try:
+                state = observe(host, thread, event, payload)
+            except (OSError, ValueError):
+                pass
+        mail = (thread and event in getattr(adapter.hooks, "mail_events", adapter.hooks.coord_events)
+                and adapter.hooks.format_hook_output(event, "DCP coordination notice", payload=payload))
+        if state or mail:
             # DNS, SQLite locks and stalled reads must not hold up a host hook.
             # Only the calling thread can modify the watermark or emit output.
             inbox = []
@@ -382,9 +449,15 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
                         # An inaccessible project must not hide another inbox.
                         continue
 
-            worker = threading.Thread(target=fetch, daemon=True)
-            worker.start()
-            worker.join(min(2.0, max(0.001, args.timeout)))
+            deadline = time.monotonic() + min(2.0, max(0.001, args.timeout))
+            workers = [threading.Thread(target=fetch, daemon=True)] if mail else []
+            if state:
+                workers.append(threading.Thread(target=_publish_runtime, daemon=True,
+                                                args=(args, payload, host, thread, state)))
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(max(0, deadline - time.monotonic()))
             # An extra hinted project must not starve a completed primary lookup.
             # A Stop hook may be the only opportunity to report a burst of mail.
             for project, messages in tuple(inbox):
@@ -493,7 +566,7 @@ def diagnose_local_coord(
             ):
                 report["status"] = "inactive"
             else:
-                for event in host.coord_events:
+                for event in getattr(host, "mail_events", host.coord_events):
                     if not report[event]["installed"]:
                         warnings.append(f"{name} {event} coordination hook missing or disabled")
                     elif report[event].get("requires_interactive_trust"):

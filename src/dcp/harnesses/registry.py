@@ -4,7 +4,7 @@ from importlib.metadata import entry_points
 
 from ..core.errors import ValidationError
 from ..core.harness_policy import BUILTINS, NAME, validate_harnesses
-from .builtins import compose
+from .builtins import compose, infer_hook_host
 from .declarative import declarations
 from .headless import HeadlessRunner, ReviewerHarness
 from .protocol import AgentHarness, Harness
@@ -166,12 +166,6 @@ def resolve_target_harness(target_thread, explicit_harness, registry=None):
     if len(matches) > 1:
         raise ValidationError("Target thread belongs to multiple harnesses. Specify --to-harness.")
     return matches[0] if matches else None
-
-
-def infer_hook_host(payload):
-    if any(k in payload for k in ("conversationId", "workspacePaths", "hookEventName")):
-        return "antigravity"
-    return "claude-code" if "transcript_path" in payload and "permission_mode" in payload else "codex"
 
 
 def hook_host(name, payload):

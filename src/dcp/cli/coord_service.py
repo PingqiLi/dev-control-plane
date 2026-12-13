@@ -2,14 +2,11 @@
 
 import math
 import os
-import plistlib
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-
-from ..harnesses.registry import default_harness_registry
 
 from ..harnesses.hook_files import _update_config
 from .workspace_guard import resolve_dcp_command
@@ -23,6 +20,7 @@ def relay_argv(*, harness=None, host_id=None, poll_seconds=3, allow_headless_res
     if not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("poll_seconds must be finite and positive")
     if harness is not None:
+        from ..harnesses.registry import default_harness_registry
         harness = harness.strip()
         if not harness:
             raise ValueError("harness must be nonempty")
@@ -138,6 +136,7 @@ def install_service(*, backend="auto", uninstall=False, dry_run=False, enable=Tr
 
     if backend == "launchd":
         path = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+        import plistlib
         data = plistlib.dumps(dict(Label=label, ProgramArguments=argv, RunAtLoad=True, KeepAlive=True))
     elif backend == "systemd":
         path = Path.home() / ".config/systemd/user/dcp-coord-relay.service"
