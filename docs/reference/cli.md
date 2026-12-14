@@ -67,7 +67,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `worktree` | Standard short-lived worktree creation and garbage collection | `create`, `gc` |
 | `doctor` | Check whether this checkout can deliver | — |
 | `harness` | Discover installed CLI agents, suggest configuration and run a local prompt | `detect`, `run` |
-| `agent` | Invoke subagents with caller permission passthrough and model routing | `call`, `list`, `whoami` |
+| `agent` | Invoke and orchestrate local subagents with caller permission passthrough | `call`, `wait`, `runs`, `cancel`, `gc`, `batch`, `list`, `whoami` |
 | `notify` | Operator notification outbox | `status`, `list`, `test`, `claim`, `settle`, `reconcile` |
 | `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
@@ -114,20 +114,28 @@ Choose a registered name or alias with `--harness` and supply exactly one of `--
 
 Success prints a JSON receipt with `harness`, `requested_permission`, `effective_permission`, `ceiling`, `clamped` and `payload`. Errors go to stderr. An uncertain timeout returns exit code 6. Check for side effects before retrying.
 
-## Invoke a subagent
+## Invoke and orchestrate subagents
 
 ```sh
 dcp agent whoami
 dcp agent list --no-probe
 dcp agent call --model gemini-4-neon-high --workdir . --prompt "Verify edge cases"
+dcp agent call --model gemini-4-neon-high --isolation scratch --bg --prompt "Run isolated experiment"
+dcp agent call --model gpt-6.2-astra --isolation worktree --bg --prompt "Implement module patch"
+dcp agent wait r-12345678 --any --timeout 120
+dcp agent call --resume r-12345678 --prompt "Address review findings in the same worktree"
+dcp agent runs --limit 10
+dcp agent cancel r-12345678
+dcp agent gc --dry-run
+dcp agent batch --spec tasks.json --max-concurrent 3 --fail-fast
 dcp agent call --harness codex --model gpt-6.2-astra --effort high --workdir . --prompt-file task.txt --dry-run
 ```
 
-`agent call` wraps local harness CLIs with unified permission inheritance, model-to-harness routing and normalized JSON receipts.
+`agent call` wraps local harness CLIs with unified permission inheritance, model-to-harness routing, durable `Run` records and normalized JSON receipts.
 
 - **Permission inheritance (`--permission inherit`, default)**: detects the active parent session's permission tier (Codex `turn_context`, Antigravity project/global/CLI config, Claude hook cache/settings, or `workspace_dev` fallback) and passes it through directly unless an explicit `max_permission` ceiling is configured in `~/.config/dcp/harnesses.toml`. A lower-privilege parent session cannot escalate a child agent, and nested calls enforce a bounded `DCP_CALL_DEPTH` (default 2) with attenuation-only `DCP_CALLER_PERMISSION`.
 - **Target resolution**: pass `--model` (auto-inferred via `harnesses.toml` `models` or built-in model patterns), `--harness` + `--model`, or `--target` (an `[agents.<name>]` alias, reviewer profile, or `<harness>:<model>[@<effort>]`). Explicit models never silently fall back unless `--allow-fallback` is passed.
-- **Options & receipts**: pass `--effort`, `--session` (resume), `--sandbox` (enforce OS sandbox even at `workspace_full`), `--json-schema`, `--timeout` and `--dry-run`. Output receipts normalize `response`, `structured_output`, `session_id`, `usage`, `permission` and `denied_actions`. Headless Antigravity tool denials that produce an empty response fail loudly with `tool_permission_denied`.
+- **Run lifecycle, isolation & context hygiene**: every non-dry-run invocation creates a durable local run under `$DCP_STATE_DIR/agent-runs/<run_id>/`. Use `--isolation none|scratch|worktree` for zero-collision parallel execution (`worktree` receipts include `changed_files`, `diff_stat` and `diff_file`). Pass `--bg` to detach in an independent process group and harvest with `agent wait [--any] [--timeout SEC]`, inspect live or reconciled state with `agent runs`, continue the exact session/workdir with `agent call --resume <run_id>`, terminate process groups cleanly with `agent cancel`, or clean up finished runs with `agent gc` (which protects dirty or unmerged worktrees unless `--force` is passed). Use `agent batch` for bounded-concurrency fan-out built on the same `Run` engine. Full output is written to `response_file` while stdout truncates above `--max-response-chars` (default 16000). Headless Antigravity tool denials that produce an empty response fail loudly with `tool_permission_denied`.
 
 ## Local harness discovery and preflight
 

@@ -32,4 +32,17 @@ def __getattr__(name):
             "resolve_agent_permission": resolve_agent_permission,
             "resolve_agent_target": resolve_agent_target,
         }[name]
+    if name in (
+        "cancel_run",
+        "gc_runs",
+        "list_runs",
+        "wait_for_runs",
+    ):
+        from .runs import cancel_run, gc_runs, list_runs, wait_for_runs
+        return {
+            "cancel_run": cancel_run,
+            "gc_runs": gc_runs,
+            "list_runs": list_runs,
+            "wait_for_runs": wait_for_runs,
+        }[name]
     raise AttributeError(name)
