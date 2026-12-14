@@ -26,6 +26,7 @@ from .cadence import (
     collect_compound_evidence, evaluate_compound_triggers,
 )
 from .cards import _DAY, _iso_timestamp, _repository, _repository_files, load_compound_cards, scan_compound_card_drift
+from .catalog import build_solution_catalog
 from .state import (
     COMPOUND_KV_KEY, COMPOUND_KV_NAMESPACE, RUN_RECEIPTS, _is_open_governance, compute_proposal_id, load_compound_state,
     open_governance_count,
@@ -686,7 +687,7 @@ def build_compound_status_view(
     ts = time.time() if now is None else now
     cfg = resolve_compound_config(spec.config)
     _, state = load_compound_state(db, spec.project_id)
-    index = {"cards": [], "invalid_cards": []}
+    index = {"cards": [], "invalid_cards": [], "catalog": []}
     if cfg["enabled"] or (include_cards and (state["last_collect_at"] is not None or state["recent_runs"])):
         loaded = load_compound_cards(spec, repo_dir=repo_dir, now=ts)
         days = cfg["card_review_days"]
@@ -700,6 +701,7 @@ def build_compound_status_view(
                            "expired": card.is_expired(ts, default_review_days=days)} for card in loaded["cards"]],
                 "invalid_cards": loaded["invalid_cards"],
                 "missing_human_summary_cards": loaded.get("missing_human_summary_cards", []),
+                "catalog": build_solution_catalog(spec, repo_dir=repo_dir, now=ts) if cfg["enabled"] else [],
             }
     tasks = TaskBoard(db).list_tasks(spec.project_id)
     task_map = {t.task_id: t for t in tasks}

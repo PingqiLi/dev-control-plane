@@ -540,3 +540,41 @@ class El extends EventTarget {
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SETTINGS_UX_JS_OK" in proc.stdout
 
+
+def test_patrol_settings_hides_legacy_distill_knobs_in_lean_mode_and_groups_checkboxes(app):
+    spec = app.projects.get("demo").spec
+    app.projects.update_config(replace(spec, config={
+        **spec.config,
+        "compound": {
+            "enabled": True, "collect": False, "distill": False,
+            "auto_create_governance_tasks": False, "holdout_pct": 0,
+            "inject_author": True, "inject_review": True,
+        },
+    }))
+    api = call(app, "GET", SETTINGS, "writer").body["sections"]["patrol"]["compound"]["value"]
+    assert set(api) == {
+        "enabled", "inject_author", "inject_review", "solutions_dir",
+        "card_review_days", "collect", "distill", "summary_language", "summary_language_override",
+    }
+    html = call(app, "GET", PROJECT, "writer", query={"view": "settings", "section": "patrol"}).raw_bytes.decode("utf-8")
+    assert "作者注入（目录与返工自沉淀）" in html
+    assert "复审注入（审查目录）" in html
+    assert "旧版后台采集与蒸馏开关" in html
+    assert "触发快速复盘所需的独立返工案例组数" not in html
+    assert "对照组占比" not in html
+    assert 'name="compound.inject_author" checked' in html
+    assert 'name="compound.inject_review" checked' in html
+    assert 'name="compound.collect"' in html and 'name="compound.distill"' in html
+    assert 'style="' not in html and "onclick=" not in html
+
+    # Enabling legacy collect/distill surfaces full cadence settings and opens the legacy disclosure.
+    app.projects.update_config(replace(spec, config={
+        **spec.config,
+        "compound": {"enabled": True, "collect": True, "distill": True, "inject_author": True},
+    }))
+    legacy_api = call(app, "GET", SETTINGS, "writer").body["sections"]["patrol"]["compound"]["value"]
+    assert "fast_min_independent_families" in legacy_api and "holdout_pct" in legacy_api
+    legacy_html = call(app, "GET", PROJECT, "writer", query={"view": "settings", "section": "patrol"}).raw_bytes.decode("utf-8")
+    assert '<details class="settings-advanced" open>' in legacy_html
+    assert "提案最少跨任务证据数" in legacy_html
+

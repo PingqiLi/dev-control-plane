@@ -47,6 +47,65 @@ def _auto_governance(project):
     return bool(project.get("enabled") and project.get("config", {}).get("auto_create_governance_tasks"))
 
 
+def _is_lean_mode(project):
+    eff = project.get("effective") or {}
+    return bool(
+        project.get("enabled")
+        and (eff.get("inject_author") or eff.get("inject_review"))
+        and not eff.get("collect")
+        and not eff.get("distill")
+        and not _auto_governance(project)
+        and _pending_count(project) == 0
+    )
+
+
+def _injection_scope_label(project):
+    eff = project.get("effective") or {}
+    author, review = bool(eff.get("inject_author")), bool(eff.get("inject_review"))
+    if author and review:
+        return "Author + Review"
+    if author:
+        return "仅 Author"
+    if review:
+        return "仅 Review"
+    return "未开启"
+
+
+def _catalog_entries(project):
+    if "catalog" in project and isinstance(project["catalog"], list):
+        return [str(line) for line in project["catalog"] if str(line).strip()]
+    _, broken_ids = _card_telemetry(project)
+    directory = _solutions_dir(project)
+    lines = []
+    for item in project.get("cards", []):
+        if item.get("status") != "active" or item.get("expired") or item.get("card_id") in broken_ids:
+            continue
+        area = str(item.get("domain") or "").strip()
+        if not area:
+            rel = PurePosixPath(item.get("rel_path") or "")
+            if rel.is_relative_to(directory) and len(rel.relative_to(directory).parts) >= 2:
+                area = rel.relative_to(directory).parts[0]
+        summary = " ".join(str(item.get("title") or item.get("plain_summary") or item.get("mechanism") or "").split())
+        if len(summary) > 140:
+            summary = summary[:137].rstrip() + "..."
+        prefix = f"[{area}] " if area else ""
+        lines.append(f"{prefix}{summary} -> {item.get('rel_path', '')}")
+    return lines
+
+
+def _catalog_preview(project):
+    lines = _catalog_entries(project)
+    if not lines:
+        return ""
+    items = "".join(f'<li><code>{_esc(line)}</code></li>' for line in lines)
+    return (
+        '<details class="compound-catalog-preview">'
+        f'<summary>预览实时 1 行目录（Author &amp; Reviewer 实际可见 · {len(lines)} 条）</summary>'
+        f'<ul class="compound-catalog-list">{items}</ul>'
+        '</details>'
+    )
+
+
 def _link(pid, task=None):
     query = {"view": "tasks", "task": task} if task is not None else {"view": "compound", "scope": "project"}
     url = f"/ui/projects/{quote(pid, safe='')}?{urlencode(query)}"
@@ -222,10 +281,10 @@ def _primary_domain(item):
     return "未归类"
 
 
-def _card(item, cross_project, metrics, broken_ids, directory):
+def _card(item, cross_project, metrics, broken_ids, directory, *, lean=False):
     pid, status = item["project_id"], item.get("status")
     cid = item.get("card_id")
-    metric = metrics.get(cid)
+    metric = None if lean else metrics.get(cid)
     expired = bool(item.get("expired"))
     broken = bool(cid in broken_ids)
     category_dir = ""
@@ -279,8 +338,8 @@ def _card(item, cross_project, metrics, broken_ids, directory):
         foot_stats.append(
             f'<span>30日命中 {metric.get("hit_tasks_30d", 0)} · 一次通过 {_pass_rate(metric.get("first_pass_rate"))}</span>'
         )
-    elif not foot_stats and item.get("verified_at"):
-        foot_stats.append(f'<span>{_esc(item.get("verified_at"))}</span>')
+    elif lean and item.get("verified_at"):
+        foot_stats.append(f'<span>校验于 {_esc(item.get("verified_at"))}</span>')
     stats_html = f'<div class="compound-card-stats muted">{"".join(foot_stats)}</div>'
 
     payload = {
@@ -625,7 +684,88 @@ def _project_pulse_strip(p, pending_count):
     )
 
 
+def _lean_guide(p):
+    directory = _solutions_dir(p)
+    steps = (
+        ("① 开工扫目录", "上下文自动附带精确命中卡与全库活跃 1 行目录（空路径也下发），Agent 按需读全文"),
+        ("② 审查核雷区", "预审与合入后审查携带 <solution_catalog>，按真实 diff 核验历史雷区并坚持实证"),
+        ("③ 返工同单沉淀", f"审查打回后同单补齐回归测试；跨模块契约坑或 ≥2 轮返工顺手更新 {directory}/ 随单合入"),
+    )
+    flow = "".join(f'<li><strong>{label}</strong><span>{_esc(detail)}</span></li>' for label, detail in steps)
+    settings_url = f"/ui/projects/{quote(p['project_id'], safe='')}?view=settings&section=patrol"
+    note = (
+        "极简双端注入模式（零后台蒸馏 · 零人工事前审批）：不再创建低优治理单，失锚或过期卡片自动移出实时目录。"
+        f'可在 <a href="{_esc(settings_url)}">项目设置 · 巡检与知识沉淀</a> 调整开关。'
+    )
+    return ('<section class="card compound-guide"><h2>极简知识沉淀闭环</h2>'
+            f'<ol class="compound-flow">{flow}</ol><p class="compound-role-note">{note}</p></section>')
+
+
+def _lean_project_panel(p, now):
+    pid = p["project_id"]
+    health = p.get("card_health", {})
+    broken = _broken_count(p)
+    catalog_lines = _catalog_entries(p)
+    pulse = (
+        '<div class="compound-pulse-grid" aria-label="知识沉淀关键指标">'
+        + _metric("活跃目录卡片", len(catalog_lines),
+                  f'总计 {health.get("total", len(p.get("cards", [])))} · 过期 {health.get("expired", 0)} · 无效 {health.get("invalid", 0)}')
+        + _metric("双端注入", _injection_scope_label(p), "空路径 / 未命中也下发目录")
+        + _metric("卡片锚点健康", f"失锚 {broken}" if broken else "全部有效",
+                  "失锚卡片自动移出目录", warn=broken > 0)
+        + _metric("沉淀方式", "返工同单自沉淀", "随复审合入 · 零后台治理单")
+        + "</div>"
+    )
+    drift_top = _drift_notice(p.get("card_drift", {}).get("broken_anchor_cards", []))
+    cards = p.get("cards", [])
+    telemetry = _card_telemetry(p)
+    directory = _solutions_dir(p)
+    card_html = (
+        _catalog_preview(p)
+        + f'<div class="compound-card-grid">{"".join(_card(item, False, *telemetry, directory, lean=True) for item in cards)}</div>'
+        if cards
+        else _empty("目前无法读取项目的方案卡片索引。" if health.get("error") else "当前项目尚无已索引的方案卡片。")
+    )
+    invalid = p.get("invalid_cards", [])
+    if invalid:
+        problems = "".join(f'<li><code>{_esc(c.get("path"))}</code> · {_esc("；".join(c.get("errors", [])))}</li>' for c in invalid)
+        card_html += f'<div class="compound-notice"><strong>卡片解析失败</strong><ul>{problems}</ul></div>'
+    flags = {**p.get("effective", {}), "enabled": p.get("enabled", False), "auto_create_governance_tasks": _auto_governance(p)}
+    switches = "".join(_badge(f'{label} · {"开" if flags.get(key) else "关"}', flags.get(key), title=tip)
+                       for key, label, tip in _SWITCHES)
+    status_section = _section(
+        "当前开关状态",
+        f'<div class="compound-meta">{switches}</div>',
+        subtitle="极简模式默认仅开启作者注入与复审注入，后台采集、蒸馏与治理单均保持关闭。",
+    )
+    _, history, _ = _proposal_queue(p.get("pending_proposals", []), False, {pid: False}, now)
+    runs = p.get("recent_runs", [])
+    legacy_runs = ""
+    if runs:
+        run_items = "".join(_run(item, False, now) for item in runs[:4])
+        legacy_runs = f'<details class="compound-older-runs"><summary>旧版蒸馏历史记录 · {len(runs)}</summary>{run_items}</details>'
+    return "".join((
+        pulse,
+        drift_top,
+        _section(
+            f"已沉淀方案卡片 · {directory}/",
+            card_html,
+            count=len(cards),
+            subtitle="已自动过滤过期与失锚卡，作为 1 行目录提供给执行 Agent（compound_mount.catalog）与审查器（<solution_catalog>）按需查阅；点击卡片查看详情。",
+            filters=_filters("project-cards", statuses=True, cards=cards) if cards else "",
+        ),
+        '<details class="compound-secondary"><summary class="collapsible-summary"><span class="collapsible-title">运作方式、开关与历史归档</span></summary><div class="collapsible-body">',
+        _lean_guide(p),
+        status_section,
+        history,
+        legacy_runs,
+        "</div></details>",
+    ))
+
+
 def _project_panel(p, now):
+    if _is_lean_mode(p):
+        return _lean_project_panel(p, now)
     pid = p["project_id"]
     velocity, health, triggers = p.get("velocity", {}), p.get("card_health", {}), p.get("triggers", {})
     flags = {**p.get("effective", {}), "enabled": p.get("enabled", False), "auto_create_governance_tasks": _auto_governance(p)}
@@ -727,11 +867,63 @@ def _project_table(projects, now):
             f'<table class="data-table"><thead><tr>{header}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
 
 
+def _lean_project_table(projects):
+    rows = []
+    headings = ("项目", "运行模式", "双端注入", "活跃 / 过期卡片", "失锚卡片")
+    for p in projects:
+        pid = p["project_id"]
+        health = p.get("card_health", {})
+        mode = "极简双端" if _is_lean_mode(p) else ("后台飞轮" if p.get("enabled") else "未启用")
+        columns = (mode, _injection_scope_label(p), f'{health.get("active", 0)} / {health.get("expired", 0)}', _broken_count(p))
+        cells = "".join(f'<td data-label="{_esc(label)}">{_esc(value)}</td>'
+                        for label, value in zip(headings[1:], columns, strict=True))
+        rows.append(f'<tr><th scope="row">{_link(pid)}</th>{cells}</tr>')
+    header = "".join(f'<th scope="col">{_esc(title)}</th>' for title in headings)
+    return (f'<div class="compound-table-wrap" tabindex="0" role="region" aria-label="各项目 Compound 总览">'
+            f'<table class="data-table"><thead><tr>{header}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
 def _global_panel(overview, now):
     s = overview.get("summary", {})
     projects = overview.get("projects", [])
     broken_count = s.get("total_broken_anchors", 0)
     due = s.get("projects_due", [])
+    auto_by_project = {p["project_id"]: _auto_governance(p) for p in projects}
+    proj_by_id = {p["project_id"]: p for p in projects}
+    telemetry = {p["project_id"]: (*_card_telemetry(p), _solutions_dir(p)) for p in projects}
+    pids = list(auto_by_project)
+    proposals, runs, cards = (overview.get(k, []) for k in ("global_proposals", "global_runs", "global_cards"))
+    proposal_html, history, pending_count = _proposal_queue(proposals, True, auto_by_project, now)
+    all_lean = (
+        bool(projects)
+        and any(_is_lean_mode(p) for p in projects)
+        and all(_is_lean_mode(p) or not p.get("enabled") for p in projects)
+        and pending_count == 0
+    )
+    if all_lean:
+        lean_cards = "".join(
+            _card(c, True, *telemetry[c["project_id"]], lean=_is_lean_mode(proj_by_id.get(c["project_id"], {})))
+            for c in cards
+        )
+        legacy_runs = (
+            f'<details class="compound-older-runs"><summary>旧版跨项目蒸馏历史 · {len(runs)}</summary>'
+            f'{"".join(_run(r, True, now) for r in runs[:4])}</details>'
+            if runs else ""
+        )
+        return "".join((
+            _section(
+                "全局方案卡片索引",
+                f'<div class="compound-card-grid">{lean_cards}</div>' if cards else _empty("暂无已索引的方案卡片。"),
+                subtitle="跨项目浏览活跃方案卡片，核对代码锚点与检查要点。",
+                count=len(cards),
+                filters=_filters("global-cards", projects=pids, cards=cards, statuses=True) if cards else "",
+            ),
+            '<details class="compound-secondary"><summary class="collapsible-summary"><span class="collapsible-title">各项目状态与历史归档</span></summary><div class="collapsible-body">',
+            _section("各项目 Compound 总览", _lean_project_table(projects), subtitle="查看各项目运行模式、双端注入状态与卡片健康。"),
+            history,
+            legacy_runs,
+            "</div></details>",
+        ))
     metrics = "".join((
         _metric("已启用 / 总项目", f'{s.get("enabled_projects", 0)} / {s.get("total_projects", 0)}'),
         _metric("自动建单项目数", sum(_auto_governance(p) for p in projects)),
@@ -745,11 +937,6 @@ def _global_panel(overview, now):
     kpis = f'<div class="compound-kpi-grid">{metrics}</div>'
     if due_links:
         kpis += f'<p class="compound-notice">待触发蒸馏 · {due_links}</p>'
-    auto_by_project = {p["project_id"]: _auto_governance(p) for p in projects}
-    telemetry = {p["project_id"]: (*_card_telemetry(p), _solutions_dir(p)) for p in projects}
-    pids = list(auto_by_project)
-    proposals, runs, cards = (overview.get(k, []) for k in ("global_proposals", "global_runs", "global_cards"))
-    proposal_html, history, pending_count = _proposal_queue(proposals, True, auto_by_project, now)
     return "".join((
         _section("跨项目蒸馏提案", proposal_html or _empty("暂无待落地提案。"),
                  subtitle="按项目和类型筛选复盘提案，查看摘要与派单进度。",
@@ -773,7 +960,17 @@ def render_compound_inner_html(overview: dict[str, Any] | None, *, active_pid: s
     curate_disabled = "" if _can_curate(project) else ' disabled title="当前项目暂无待整理事项"'
     total = (overview or {}).get("summary", {}).get("total_projects", 0)
     project_actions = ""
-    if project:
+    if project and _is_lean_mode(project):
+        settings_url = f"/ui/projects/{quote(active_pid, safe='')}?view=settings&section=patrol"
+        project_actions = (
+            '<div class="compound-project-bar">'
+            f'<span class="compound-project-bar-label">当前项目 · <strong>{_esc(active_pid)}</strong> '
+            f'{_badge("极简模式 · 双端目录 + 返工自沉淀", True)}</span>'
+            '<div class="compound-actions">'
+            f'<a class="btn btn-ghost btn-xs" href="{_esc(settings_url)}">调整设置</a>'
+            '</div></div>'
+        )
+    elif project:
         project_actions = (
             '<div class="compound-project-bar">'
             f'<span class="compound-project-bar-label">当前项目操作 · <strong>{_esc(active_pid)}</strong></span>'

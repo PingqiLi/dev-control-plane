@@ -311,7 +311,19 @@ def project_settings(app, project):
     policy("patrol", "patrol", {"enabled": False, "interval_seconds": 300, "stale_acceptance_seconds": 1800,
                                 "debounce_seconds": 180, **pick(cfg.get("patrol", {}), "enabled interval_seconds stale_acceptance_seconds debounce_seconds")})
     compound = resolve_compound_config(cfg)
-    compound_public = {k: v for k, v in compound.items() if type(v) in (bool, float, int)}
+    if compound["collect"] or compound["distill"] or compound["auto_create_governance_tasks"]:
+        compound_public = {k: v for k, v in compound.items() if type(v) in (bool, float, int)}
+        compound_public["solutions_dir"] = compound["solutions_dir"]
+    else:
+        compound_public = {
+            "enabled": compound["enabled"],
+            "inject_author": compound["inject_author"],
+            "inject_review": compound["inject_review"],
+            "solutions_dir": compound["solutions_dir"],
+            "card_review_days": compound["card_review_days"],
+            "collect": compound["collect"],
+            "distill": compound["distill"],
+        }
     compound_public["summary_language"] = resolve_compound_summary_language(cfg)
     compound_public["summary_language_override"] = compound.get("summary_language")
     policy("patrol", "compound", compound_public)

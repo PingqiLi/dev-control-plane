@@ -627,3 +627,71 @@ async function press(action, project) {
 })().catch(err => { console.error(err); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=dom + request_js + panel_js + checks, text=True, check=True)
+
+
+def test_lean_mode_compound_ui_hides_flywheel_clutter_and_renders_live_catalog(board):
+    spec = board.projects.get("proj-a").spec
+    repo = Path(spec.config["verify"]["repo_path"])
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src/parser.py").write_text("# parser\n", encoding="utf-8")
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "tests/test_parser.py").write_text("# guard test\n", encoding="utf-8")
+    board.projects.update_config(replace(spec, config={
+        **spec.config,
+        "compound": {
+            "enabled": True,
+            "collect": False,
+            "distill": False,
+            "auto_create_governance_tasks": False,
+            "holdout_pct": 0,
+            "inject_author": True,
+            "inject_review": True,
+        },
+    }))
+    # Dismiss any seeded legacy pending proposal so proj-a enters lean mode cleanly.
+    version, state = load_compound_state(board.db, "proj-a")
+    for p in state["pending_proposals"]:
+        p["status"] = "dismissed"
+    board.db.kv_cas_put("proj-a", "compound", "current", state, expected_version=version)
+
+    overview = board.dispatch("GET", "/ui/api/compound/overview", headers=headers("all"),
+                              query={"active_pid": "proj-a"}).body
+    proj_a = next(p for p in overview["projects"] if p["project_id"] == "proj-a")
+    assert proj_a["catalog"] and any("docs/solutions/" in line for line in proj_a["catalog"])
+
+    current, global_panel = render_scopes(
+        {
+            **proj_a,
+            "cards": proj_a["cards"],
+            "catalog": proj_a["catalog"],
+        },
+        global_cards=proj_a["cards"],
+        global_proposals=proj_a["pending_proposals"],
+        global_runs=proj_a["recent_runs"],
+        summary=overview["summary"],
+    )
+    # Lean header bar & pulse strip replace legacy flywheel buttons and A/B stats.
+    assert "极简模式 · 双端目录 + 返工自沉淀" in current
+    assert "调整设置" in current
+    assert "/ui/projects/proj-a?view=settings&amp;section=patrol" in current
+    assert "立即采集信号" not in current
+    assert "一键发起整理单" not in current
+    assert "待采纳提案" not in current
+    assert "半自动模式" not in current
+    assert "实证效果（30 天）" not in current
+    assert "活跃目录卡片" in current
+    assert "Author + Review" in current
+    assert "返工同单自沉淀" in current
+    assert "校验于 2026-12-06" in current
+    # Live 1-line catalog preview & 3-step lean flow appear; no inline style/onclick (strict CSP) or XSS.
+    assert "预览实时 1 行目录" in current
+    assert html.escape(proj_a["catalog"][0]) in current
+    assert XSS not in current
+    assert re.findall(r"<li><strong>(.*?)</strong>", current) == [
+        "① 开工扫目录", "② 审查核雷区", "③ 返工同单沉淀",
+    ]
+    assert 'style="' not in current and "onclick=" not in current
+    # Global view promotes card index first and omits empty cross-project proposal queue.
+    assert "跨项目蒸馏提案" not in global_panel
+    assert "全局方案卡片索引" in global_panel
+    assert "极简双端" in global_panel

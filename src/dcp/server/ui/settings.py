@@ -5,7 +5,6 @@ import json
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from ...core.projects import COMPOUND_SUBFEATURES
 from .chrome import DCP_MARK_SVG, render_head_assets, render_theme_toggle_button
 from .common import _esc, _fmt_bytes, _fmt_duration_compact
 from .goal_views import render_milestone_editor_modal
@@ -24,7 +23,7 @@ LEADS = {
     "review": "查看合入前由谁预审、合入后由谁独立验收，以及哪些改动需要换用其他模型家族复审或由人工签收。",
     "execution": "查看项目可用的执行工具、需要协调使用的共享资源，以及已启用的定时任务。",
     "integrations": "查看 GitHub 议题如何同步、Git 备份是否成功，以及需要人工决策时通知是否送达。",
-    "patrol": "巡检会在看板上标出阻塞任务，无需调用大模型。知识沉淀会从返工和复审记录中整理经验卡。",
+    "patrol": "巡检会在看板上标出阻塞任务，无需调用大模型。知识沉淀通过活跃经验卡目录服务执行者与复审者，并在返工时同单沉淀经验。",
     "service": "查看控制面已运行多久、有多少后台进程在处理任务，以及主机还可提供多少计算资源。",
     "storage": "查看主数据库和归档文件各占用多少空间，以及最近的清理和备份结果。",
     "security": "查看谁可以访问控制面、哪些请求可以经过代理，以及系统如何校验浏览器请求的来源。",
@@ -81,7 +80,9 @@ LABELS = {
     "cas_allocated_bytes": "冷存储正文与日志（实际占盘）", "cas_objects": "冷存储归档对象数", "last_prune": "最近裁剪",
     "core_snapshot": "控制面快照备份结果", "git_backups": "项目 Git 备份", "auth_enabled": "接口身份验证已启用",
     "trusted_proxy_enabled": "可信代理已启用", "loopback_required": "要求从本机连接", "origin_policy": "浏览器来源校验",
-    "collect": "收集信号", "distill": "提炼知识卡", "inject_author": "向执行者提供知识卡", "inject_review": "向复审者提供知识卡",
+    "collect": "后台信号采集（旧版）", "distill": "后台蒸馏提案（旧版）",
+    "inject_author": "作者注入（目录与返工自沉淀）", "inject_review": "复审注入（审查目录）",
+    "solutions_dir": "经验卡目录",
     "enabled": "启用", "status": "状态", "commands": "验证命令", "paths": "匹配路径", "timeout_seconds": "超时（秒）",
     "label": "分类标签", "prefix": "编号前缀", "name": "名称", "mode": "模式", "strategy": "策略",
     "allow_new_sibling_splits": "允许拆分出同目录模块", "allow_new_test_files": "允许新增独立测试文件",
@@ -135,6 +136,9 @@ LABELS = {
     "max_overflow_bytes": "额外引用大小上限", "slow_max_active_cards": "有效经验卡数量参考值",
     "slow_max_cards_per_dir": "每个目录的经验卡数量提示值", "slow_pending_proposals_threshold": "待采纳提案整理阈值",
     "slow_expired_cards_threshold": "过期经验卡整理阈值",
+    "min_evidence_tasks_for_proposal": "提案最少跨任务证据数",
+    "allow_guard_test_proposals": "允许自动生成补测提案",
+    "pause_distill_on_backlog": "治理积压时暂停蒸馏",
 }
 
 
@@ -256,12 +260,28 @@ def _tools(section, data, permissions):
                           '<textarea class="text-input" id="settings-prefixes" name="task_display_prefixes" '
                           f'aria-describedby="prefix-format" rows="5" spellcheck="false">{_esc(rows)}</textarea>')
         else:
-            for name in (("operator_notify",) if section == "integrations" else ("patrol", "compound")):
-                fields = ("enabled", *COMPOUND_SUBFEATURES) if name == "compound" else ("enabled",)
-                for field in fields:
-                    label = "启用" + LABELS[name] if field == "enabled" else LABELS[field]
-                    checked = " checked" if values[name]["value"][field] else ""
-                    inputs.append(f'<label><input type="checkbox" name="{name}.{field}"{checked}> {label}</label>')
+            if section == "integrations":
+                checked = " checked" if values["operator_notify"]["value"]["enabled"] else ""
+                inputs.append(f'<label><input type="checkbox" name="operator_notify.enabled"{checked}> 启用{LABELS["operator_notify"]}</label>')
+            else:
+                patrol_checked = " checked" if values["patrol"]["value"]["enabled"] else ""
+                inputs.append(f'<label><input type="checkbox" name="patrol.enabled"{patrol_checked}> 启用{LABELS["patrol"]}</label>')
+                comp_vals = values["compound"]["value"]
+                for field in ("enabled", "inject_author", "inject_review"):
+                    label = "启用" + LABELS["compound"] if field == "enabled" else LABELS[field]
+                    checked = " checked" if comp_vals.get(field) else ""
+                    inputs.append(f'<label><input type="checkbox" name="compound.{field}"{checked}> {label}</label>')
+                legacy_open = " open" if (comp_vals.get("collect") or comp_vals.get("distill")) else ""
+                legacy_boxes = []
+                for field in ("collect", "distill"):
+                    checked = " checked" if comp_vals.get(field) else ""
+                    legacy_boxes.append(f'<label><input type="checkbox" name="compound.{field}"{checked}> {LABELS[field]}</label>')
+                inputs.append(
+                    f'<details class="settings-advanced"{legacy_open}>'
+                    '<summary>旧版后台采集与蒸馏开关（极简模式保持关闭）</summary>'
+                    f'<div class="settings-advanced-body">{"".join(legacy_boxes)}</div>'
+                    '</details>'
+                )
             if section == "patrol":
                 proj_lang_val = data["sections"]["overview"].get("summary_language", {}).get("value") or "en"
                 comp_override = values["compound"]["value"].get("summary_language_override") or ""
