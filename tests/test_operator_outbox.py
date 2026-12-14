@@ -186,7 +186,8 @@ def test_outbox_enqueue_dedup_quota_quiet_hours_suppression_and_pruning(tmp_path
     assert app.notifications.get(nid_ext)["state"] == "uncertain"
 
     # 6. prune_terminal prunes aged suppressed/submitted rows while preserving uncertain/pending
-    prune_res = db.prune_terminal(older_than_seconds=60.0, now=t_0700 + 1_000_000)
+    suppressed_at = app.notifications.get(n1["notification_id"])["updated_at"]
+    prune_res = db.prune_terminal(older_than_seconds=60.0, now=max(t_0700, suppressed_at) + 1_000_000)
     assert prune_res["pruned_operator_notifications"] >= 1
     # Uncertain row MUST survive pruning
     assert app.notifications.get(nid_ext)["state"] == "uncertain"
