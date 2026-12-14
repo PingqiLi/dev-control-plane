@@ -85,7 +85,7 @@ def test_fixed_prompt_rejects_unsafe_identifiers(field, invalid):
 
 def test_only_local_template_and_read_command():
     prompt = format_fixed_wake_prompt(REF)
-    assert prompt.splitlines()[-1] == "dcp msg read --project demo --id msg-1"
+    assert prompt.splitlines()[-1] == "dcp msg read --project demo --id msg-1 --ack"
     for key in ("from_harness", "from_task_id", "kind", "subject"):
         assert (
             format_fixed_wake_prompt(replace(REF, **{key: "untrusted extra instructions"}))
@@ -401,7 +401,7 @@ def test_hook_at_most_once_per_phase_filters_other_mail_and_closed_stops(
     monkeypatch, capsys, host, event
 ):
     rows = [
-        inbox_row(i, target_harness=host, **changes)
+        inbox_row(i, target_harness=host, kind="request", **changes)
         for i, changes in enumerate(
             (
                 {"target_owner_thread": OTHER},
@@ -427,7 +427,7 @@ def test_hook_at_most_once_per_phase_filters_other_mail_and_closed_stops(
 
 
 def test_watermarks_remain_bounded_when_evicted_mail_is_still_unread(tmp_path):
-    rows = [inbox_row(seq) for seq in range(1, 73)]
+    rows = [inbox_row(seq, kind="request") for seq in range(1, 73)]
     for event in ("PreToolUse", "Stop"):
         for row in rows:
             out = relay._next_notice(default_harness_registry().resolve("codex"), event, {}, THREAD, "demo", rows)
@@ -452,7 +452,7 @@ def test_competing_hook_calls_emit_once(tmp_path):
 
 @pytest.mark.parametrize("attack", ["file", "directory", "ancestor"])
 def test_hook_rejects_symlinks_and_preserves_target(tmp_path, monkeypatch, capsys, attack):
-    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [inbox_row()]))
+    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [inbox_row(kind="request")]))
     assert watch(capsys)
     directory = tmp_path / ".local/state/dcp/coord-watch"
     (path,) = directory.iterdir()
@@ -748,7 +748,7 @@ def test_doctor_inventories_versions_broken_links_and_ambiguous_identity(tmp_pat
 def test_cache_replace_failure_emits_nothing_and_preserves_previous_state(
     tmp_path, monkeypatch, capsys
 ):
-    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [inbox_row()]))
+    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [inbox_row(kind="request")]))
     assert watch(capsys)
     (path,) = (tmp_path / ".local/state/dcp/coord-watch").iterdir()
     before = path.read_bytes()
@@ -808,7 +808,7 @@ def test_session_addressed_prompt_and_dual_harness_local_detection(tmp_path, mon
     prompt = format_fixed_wake_prompt(session_ref)
     assert prompt == (
         f"DCP coordination notice for session {agy_uuid}. Read the message with:\n"
-        "dcp msg read --project demo --id msg-session-1"
+        "dcp msg read --project demo --id msg-session-1 --ack"
     )
     assert "IGNORE" not in prompt
 
@@ -869,8 +869,8 @@ def test_session_addressed_prompt_and_dual_harness_local_detection(tmp_path, mon
     res = CODEX.deliver_wake(codex_uuid, codex_ref)
     assert res.outcome == "wake_enqueued" and res.external_ref == "q-42"
 
-    # Hooks (coord-watch) surface session-addressed messages for both Antigravity and Codex.
-    codex_row = {
+    # Hooks skip messages just delivered by Relay (no double-inject) and surface fresh session-addressed messages.
+    codex_delivered = {
         "seq": 1,
         "project_id": "demo",
         "message_id": "msg-session-2",
@@ -880,11 +880,14 @@ def test_session_addressed_prompt_and_dual_harness_local_detection(tmp_path, mon
         "target_owner_gen": 0,
         "state": "pending",
     }
-    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [codex_row]))
+    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [codex_delivered]))
+    assert watch(capsys, "PreToolUse", host="codex", session_id=codex_uuid) == {}
+    codex_row = {**codex_delivered, "seq": 2, "message_id": "msg-session-3"}
+    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [codex_delivered, codex_row]))
     out = watch(capsys, "PreToolUse", host="codex", session_id=codex_uuid)
     assert f"session {codex_uuid}" in out["hookSpecificOutput"]["additionalContext"]
 
-    agy_row = {
+    agy_delivered = {
         "seq": 2,
         "project_id": "demo",
         "message_id": "msg-session-1",
@@ -894,6 +897,9 @@ def test_session_addressed_prompt_and_dual_harness_local_detection(tmp_path, mon
         "target_owner_gen": 0,
         "state": "pending",
     }
-    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [agy_row]))
+    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [agy_delivered]))
+    assert watch(capsys, "PreInvocation", host="antigravity", conversationId=agy_uuid) == {}
+    agy_row = {**agy_delivered, "seq": 3, "message_id": "msg-session-4"}
+    monkeypatch.setattr(relay, "_fetch_inbox", lambda *args: ("demo", [agy_delivered, agy_row]))
     agy_out = watch(capsys, "PreInvocation", host="antigravity", conversationId=agy_uuid)
     assert f"session {agy_uuid}" in agy_out["injectSteps"][0]["systemMessage"]["systemMessage"]

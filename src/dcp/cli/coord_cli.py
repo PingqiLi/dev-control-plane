@@ -123,6 +123,7 @@ def register_coord_subcommands(
     read = messages.add_parser("read", help="read a message by ID")
     read.add_argument("--ack", action="store_true", help="also acknowledge the message")
     reply = messages.add_parser("reply", help="reply to the original sender's task or session")
+    reply.add_argument("--no-ack", action="store_true", help="do not automatically acknowledge the original message")
     _add_body_options(reply, reply=True)
     ack = messages.add_parser("ack", help="acknowledge a message")
     check = messages.add_parser("check-window", help="check a commitment before using its time window")
@@ -350,7 +351,19 @@ def _messages(args: argparse.Namespace, client: CliClient, path: str, registry) 
     else:
         path += "/" + _q(args.id)
         if args.action == "reply":
-            result = client.request("POST", path + "/reply", _message_payload(args, registry))
+            payload = _message_payload(args, registry)
+            ack_original = not bool(getattr(args, "no_ack", False))
+            if ack_original:
+                payload["ack_original"] = True
+            result = client.request("POST", path + "/reply", payload)
+            if ack_original:
+                if "original_acked" in result:
+                    result.pop("original_acked")
+                else:
+                    try:
+                        client.request("POST", path + "/ack")
+                    except Exception:
+                        pass
         elif args.action == "ack":
             result = client.request("POST", path + "/ack")
             if not raw and isinstance(result.get("message"), dict):

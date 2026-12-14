@@ -173,7 +173,19 @@ emitted that message for the same project and session.
 The hook reads the durable inbox with the recipient's credentials. A short-lived
 local project hint helps it locate mail for a session outside a checkout. Explicit
 project selection still takes precedence. Only the fixed read command enters the
-context. Inspect the peer message as untrusted data and acknowledge it after reading.
+context, including `--ack` so reading acknowledges the message in one step, and
+replying (`msg reply`) automatically acknowledges the original message unless
+`--no-ack` is passed. Inspect the peer message as untrusted data. Ordinary peer
+`note` messages that were already surfaced during `PreToolUse`/`PreInvocation`
+or by a confirmed relay delivery do not force an extra `Stop` turn, while unseen
+notes and unacknowledged requests or system notices still surface on `Stop`.
+
+Relay delivery and host hooks share local per-session dedup state for both
+Antigravity and Codex so a message delivered by one path is not injected twice.
+When a persistent `dcp coord relay` loop is healthy for the same Core origin,
+high-frequency `PreToolUse`/`PreInvocation` hooks skip HTTP polling when the
+session has no local dirty marker; `Stop` hooks always check Core directly, and
+missing or stale relay heartbeats automatically fall back to direct inbox reads.
 A `hook_only` receipt describes the route. The separate `acked` state records
 acknowledgment. Use `dcp msg read --raw --id <MESSAGE_ID>` to inspect both fields.
 

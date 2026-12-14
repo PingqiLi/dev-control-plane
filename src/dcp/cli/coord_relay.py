@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +25,16 @@ from ..harnesses.protocol import (
 from ..harnesses.builtins import coord_hook_host
 from ..harnesses.runtime import observe, observe_permission, runtime_event, runtime_session
 from ..harnesses.codex_coord import cache_name, hinted_projects
+from ..harnesses.coord_state import (
+    canonical_origin,
+    clear_relay_delivery,
+    clear_session_dirty,
+    inspect_hook_shortcut,
+    mark_session_dirty,
+    read_session_dirty,
+    touch_relay_heartbeat,
+    watch_state_dir,
+)
 from ..harnesses.hook_files import _locked_directory, _read_json, _write_json, _inspect_json
 from .coord_service import SIDECAR_NAME, setup_antigravity_sidecar
 from .workspace_guard import (
@@ -91,6 +101,9 @@ class CoordRelayRunner:
             raise ValueError("observe_wait_seconds must be finite and nonnegative")
         self.observe_wait_seconds = observe_wait_seconds
 
+    def _origin(self) -> str | None:
+        return canonical_origin(getattr(self.client, "base_url", None))
+
     def _deliver(self, row: Mapping[str, Any]) -> WakeAttemptResult:
         from ..core.errors import ValidationError
 
@@ -131,11 +144,13 @@ class CoordRelayRunner:
                 ):
                     return replace(result, outcome="turn_started", detail="Observed new turn")
             except Exception:
+                clear_relay_delivery(ref.project_id, ref.target_harness, ref.target_owner_thread, ref.message_id)
                 return replace(
                     result, outcome="start_unconfirmed", detail="Observation unavailable"
                 )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                clear_relay_delivery(ref.project_id, ref.target_harness, ref.target_owner_thread, ref.message_id)
                 return replace(
                     result,
                     outcome="start_unconfirmed",
@@ -196,6 +211,11 @@ class CoordRelayRunner:
             result = self._deliver(row)
         except Exception as exc:
             result = WakeAttemptResult("uncertain", type(exc).__name__)
+        origin = self._origin()
+        marked_dirty = False
+        if origin and result.outcome == "hook_only" and row.get("target_harness") and row.get("target_owner_thread"):
+            mark_session_dirty(origin, row["target_harness"], row["target_owner_thread"], row.get("project_id"))
+            marked_dirty = True
         payload.update(
             outcome=result.outcome, detail=result.detail[:512], external_ref=result.external_ref
         )
@@ -210,6 +230,14 @@ class CoordRelayRunner:
             # The server fences this lease and expires lost settlements to uncertain.
             # Do not replay either the command or the settlement request.
             outcome, detail = "uncertain", f"settle: {type(exc).__name__}"
+        if (
+            origin
+            and not marked_dirty
+            and outcome not in ("turn_started", "suppressed")
+            and row.get("target_harness")
+            and row.get("target_owner_thread")
+        ):
+            mark_session_dirty(origin, row["target_harness"], row["target_owner_thread"], row.get("project_id"))
         return {
             "project_id": row["project_id"],
             "message_id": row["message_id"],
@@ -247,6 +275,14 @@ class CoordRelayRunner:
                 iteration = summary["iterations"]
                 batch = self._claim(self.max_workers - len(pending))
                 record(batch, iteration)
+                if "outcome" not in batch and (origin := self._origin()):
+                    touch_relay_heartbeat(
+                        origin,
+                        relay_id=self.relay_id,
+                        poll_seconds=poll_seconds,
+                        harness_filter=self.harness_filter,
+                        project_ids=self.project_ids,
+                    )
                 for row in batch.get("deliveries", ()):
                     pending[pool.submit(self._settle_one, row)] = iteration
                     summary["claimed"] += 1
@@ -344,6 +380,89 @@ def _project_inbox(args, project, host, thread):
     return project, response["messages"]
 
 
+def _is_stop_suppressible_note(row: Mapping[str, Any]) -> bool:
+    """Ordinary peer notes should not force an extra Stop turn if already surfaced earlier."""
+    if row.get("kind") != "note":
+        return False
+    sender = row.get("from_principal")
+    return not (isinstance(sender, str) and sender.startswith("dcp:"))
+
+
+def _row_eligible_for_phase(
+    row: Mapping[str, Any],
+    *,
+    project: str,
+    host: str,
+    thread: str,
+    phase: str,
+    state: Mapping[str, Any],
+) -> tuple[bool, int | None, str | None, str | None]:
+    if (
+        row.get("project_id"),
+        row.get("target_harness"),
+        row.get("target_owner_thread"),
+    ) != (project, host, thread) or row.get("state", "pending") not in (
+        "pending",
+        "delivered",
+    ):
+        return False, None, None, None
+    seq = row.get("seq", 0)
+    mid = row.get("message_id")
+    seen = state.get("seen") if isinstance(state.get("seen"), dict) else {}
+    through = state.get(phase, 0)
+    if type(through) is not int:
+        through = 0
+    raw_flags = seen.get(mid, [])
+    flags = raw_flags if isinstance(raw_flags, list) else []
+    if type(seq) is not int or seq <= through or phase in flags:
+        return False, None, None, None
+    if phase == "pre" and "relay" in flags:
+        return False, None, None, None
+    if phase == "stop" and _is_stop_suppressible_note(row):
+        pre_through = state.get("pre", 0)
+        if (type(pre_through) is int and seq <= pre_through) or "pre" in flags or "relay" in flags:
+            return False, None, None, None
+    try:
+        notice = try_format_fixed_wake_prompt(_wake_ref(row))
+    except TypeError:
+        return False, None, None, None
+    if not notice:
+        return False, None, None, None
+    return True, seq, mid, notice
+
+
+def _has_remaining_pre_notices(
+    adapter: AgentHarness,
+    thread: str,
+    inbox: Sequence[tuple[str, list[dict[str, Any]]]],
+) -> bool:
+    path = watch_state_dir()
+    has_dir = path.is_dir()
+    for project, messages in inbox:
+        if not messages:
+            continue
+        state: dict[str, Any] = {}
+        if has_dir:
+            name = cache_name(project, adapter.name, thread)
+            try:
+                with _locked_directory(path, cache=True) as directory:
+                    state = _read_json(directory, name, cache=True)
+            except (OSError, ValueError):
+                return True
+        for row in messages:
+            ok, _, _, _ = _row_eligible_for_phase(
+                row,
+                project=project,
+                host=adapter.name,
+                thread=thread,
+                phase="pre",
+                state=state,
+            )
+            if ok:
+                return True
+    return False
+
+
 def _next_notice(
     adapter: AgentHarness,
     event: str,
@@ -355,37 +474,34 @@ def _next_notice(
     limit: int = 1,
 ) -> dict[str, Any]:
     name = cache_name(project, adapter.name, thread)
-    path = Path.home() / ".local/state/dcp/coord-watch"
+    path = watch_state_dir()
     phase = "stop" if event == "Stop" else "pre"
     # seq is the Core's immutable insertion order. Separate high-water marks
     # preserve at-most-once delivery even after an unread ID ages out of the LRU.
     with _locked_directory(path, cache=True) as directory:
         state = _read_json(directory, name, cache=True)
         seen = state.get("seen", {})
+        if not isinstance(seen, dict):
+            seen = {}
         through = state.get(phase, 0)
+        if type(through) is not int:
+            through = 0
         notices = []
         for row in sorted(messages, key=lambda m: m.get("seq", 0)):
-            if (
-                row.get("project_id"),
-                row.get("target_harness"),
-                row.get("target_owner_thread"),
-            ) != (project, adapter.name, thread) or row.get("state", "pending") not in (
-                "pending",
-                "delivered",
-            ):
-                continue
-            seq = row.get("seq", 0)
-            mid = row.get("message_id")
-            if type(seq) is not int or seq <= through or phase in seen.get(mid, []):
-                continue
-            try:
-                notice = try_format_fixed_wake_prompt(_wake_ref(row))
-            except TypeError:
-                continue
-            if not notice:
+            ok, seq, mid, notice = _row_eligible_for_phase(
+                row,
+                project=project,
+                host=adapter.name,
+                thread=thread,
+                phase=phase,
+                state={**state, "seen": seen, phase: through},
+            )
+            if not ok or seq is None or mid is None or notice is None:
                 continue
             notices.append(notice)
             flags = seen.pop(mid, [])
+            if not isinstance(flags, list):
+                flags = []
             seen[mid] = [*flags, phase]
             through = seq
             if len(notices) >= limit:
@@ -431,31 +547,69 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
                 pass
         mail = (thread and event in getattr(adapter.hooks, "mail_events", adapter.hooks.coord_events)
                 and adapter.hooks.format_hook_output(event, "DCP coordination notice", payload=payload))
+        watch_origin = None
+        dirty_version = 0
+        dirty_projects: tuple[str, ...] = ()
+        if mail and not args.db:
+            try:
+                origin, _ = read_client_origin_and_token(
+                    config_path=args.config,
+                    core_url=args.core_url,
+                    token_env=args.token_env,
+                )
+                watch_origin = canonical_origin(origin)
+            except Exception:
+                watch_origin = None
+        if mail and watch_origin:
+            if event == "Stop":
+                # Stop never shortcuts so messages arriving between relay ticks are caught immediately.
+                _, dirty_projects = read_session_dirty(watch_origin, host, thread)
+            else:
+                try:
+                    primary_project = _watch_project(args, payload)
+                except Exception:
+                    primary_project = None
+                shortcut, dirty_version, dirty_projects = inspect_hook_shortcut(
+                    watch_origin, host, thread, primary_project
+                )
+                if shortcut:
+                    mail = False
         if state or mail:
             # DNS, SQLite locks and stalled reads must not hold up a host hook.
             # Only the calling thread can modify the watermark or emit output.
-            inbox = []
+            inbox: list[tuple[str, list[dict[str, Any]]]] = []
+            fetch_failed = False
 
             def fetch() -> None:
+                nonlocal fetch_failed
+                result = None
                 try:
                     result = _fetch_inbox(args, payload, host, thread)
                     if result:
                         inbox.append(result)
                 except Exception:
+                    fetch_failed = True
                     result = None
-                if host != "codex" or args.project or os.getenv("DCP_PROJECT"):
+                if args.project or os.getenv("DCP_PROJECT"):
                     return
-                for project in hinted_projects(thread):
+                extra: list[str] = list(dirty_projects)
+                if host == "codex":
+                    for proj in hinted_projects(thread):
+                        if proj not in extra:
+                            extra.append(proj)
+                for project in extra:
                     if result and project == result[0]:
                         continue
                     try:
                         inbox.append(_project_inbox(args, project, host, thread))
                     except Exception:
+                        fetch_failed = True
                         # An inaccessible project must not hide another inbox.
                         continue
 
             deadline = time.monotonic() + min(2.0, max(0.001, args.timeout))
-            workers = [threading.Thread(target=fetch, daemon=True)] if mail else []
+            mail_worker = threading.Thread(target=fetch, daemon=True) if mail else None
+            workers = [mail_worker] if mail_worker is not None else []
             if state:
                 workers.append(threading.Thread(target=_publish_runtime, daemon=True,
                                                 args=(args, payload, host, thread, state)))
@@ -465,12 +619,23 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
                 worker.join(max(0, deadline - time.monotonic()))
             # An extra hinted project must not starve a completed primary lookup.
             # A Stop hook may be the only opportunity to report a burst of mail.
-            for project, messages in tuple(inbox):
+            snapshot = tuple(inbox)
+            for project, messages in snapshot:
                 if messages:
                     limit = 8 if host == "codex" and event == "Stop" else 1
                     output = _next_notice(adapter, event, payload, thread, project, messages, limit=limit)
                     if output:
                         break
+            if (
+                event != "Stop"
+                and watch_origin
+                and dirty_version > 0
+                and mail_worker is not None
+                and not mail_worker.is_alive()
+                and not fetch_failed
+                and not _has_remaining_pre_notices(adapter, thread, snapshot)
+            ):
+                clear_session_dirty(watch_origin, host, thread, dirty_version)
     except SystemExit as exc:
         if exc.code == 0:
             return 0

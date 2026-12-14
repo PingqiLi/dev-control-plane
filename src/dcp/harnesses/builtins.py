@@ -307,8 +307,19 @@ class AntigravityAdapter:
         timeout_seconds: float = 15.0,
         allow_headless_resume: bool = False,
     ) -> WakeAttemptResult:
+        from .coord_state import hook_already_emitted, record_relay_delivery
+
+        thread = _uuid(target_thread)
+        if not thread or thread != ref.target_owner_thread:
+            return WakeAttemptResult(
+                "failed", "Missing agentapi or invalid target UUID", capability=self.capability
+            )
+        if hook_already_emitted(ref.project_id, self.name, thread, ref.message_id):
+            return WakeAttemptResult(
+                "hook_only", "Antigravity coordination hook already emitted this notice"
+            )
         binary = resolve_agentapi_binary()
-        if not binary or not _uuid(target_thread):
+        if not binary:
             return WakeAttemptResult(
                 "failed", "Missing agentapi or invalid target UUID", capability=self.capability
             )
@@ -317,10 +328,12 @@ class AntigravityAdapter:
             "send-message",
             "--title",
             "DCP Coordination Notice",
-            target_thread,
+            thread,
             format_fixed_wake_prompt(ref),
         ]
         result, _ = _invoke(argv, timeout_seconds)
+        if result.outcome == "wake_enqueued":
+            record_relay_delivery(ref.project_id, self.name, thread, ref.message_id)
         return result
 
     def observe_turn_started(self, target_thread: str, *, after_ts: float, msg_id: str) -> bool:
@@ -468,6 +481,7 @@ class CodexAdapter:
         allow_headless_resume: bool = False,
     ) -> WakeAttemptResult:
         from .codex_coord import active_turn, hook_route, hooks_ready
+        from .coord_state import record_relay_delivery
 
         thread = _uuid(target_thread)
         if not thread or thread != ref.target_owner_thread:
@@ -495,6 +509,7 @@ class CodexAdapter:
                 except ValueError:
                     continue
                 if isinstance(event, dict) and event.get("type") == "turn.started":
+                    record_relay_delivery(ref.project_id, self.name, thread, ref.message_id)
                     return WakeAttemptResult(
                         "turn_started", "Observed turn.started", capability=self.capability
                     )
@@ -513,13 +528,14 @@ class CodexAdapter:
             return WakeAttemptResult(
                 "uncertain", "Missing queue receipt for target thread", capability=self.capability
             )
+        record_relay_delivery(ref.project_id, self.name, thread, ref.message_id)
         return WakeAttemptResult(result.outcome, result.detail, receipt[1], self.capability)
 
     def observe_turn_started(self, target_thread: str, *, after_ts: float, msg_id: str) -> bool:
         if not msg_id:
             return False
         marker = re.compile(r"DCP coordination notice for [^\r\n]+\. Read the message with:\n"
-                            r"dcp msg read --project [A-Za-z0-9_.-]+ --id ([A-Za-z0-9_.-]+)")
+                            r"dcp msg read --project [A-Za-z0-9_.-]+ --id ([A-Za-z0-9_.-]+)(?: --ack)?")
 
         def notice_id(payload):
             if not isinstance(payload, dict):

@@ -269,11 +269,18 @@ class CoordinationRouterMixin:
         pid = params["pid"]
         principal = self._authenticate(headers, "tasks:write", pid)
         body = self._parse_json(raw_body)
+        ack_requested = "ack_original" in body
+        ack_original = body.get("ack_original", False)
+        ack_out: list[bool] = []
         msg = self.coordination.reply_message(
             pid, params["mid"], from_principal=principal.name, body=body["body"],
-            consumer_token=body.get("consumer_token"), **_message_options(body),
+            consumer_token=body.get("consumer_token"), ack_original=ack_original,
+            _ack_out=ack_out, **_message_options(body),
         )
-        return HttpResponse(200 if msg.get("idempotent_replay") else 201, {"message": msg})
+        response: dict[str, Any] = {"message": msg}
+        if ack_requested:
+            response["original_acked"] = bool(ack_out and ack_out[0])
+        return HttpResponse(200 if msg.get("idempotent_replay") else 201, response)
 
     def _handle_ack_message(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]

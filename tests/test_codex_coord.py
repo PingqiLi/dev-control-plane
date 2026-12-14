@@ -96,7 +96,7 @@ def test_active_task_and_unbound_workspace_reach_context_without_queue(desktop, 
         notice = out["reason"]
     else:
         notice = out["hookSpecificOutput"]["additionalContext"]
-    assert notice == "DCP coordination notice for T-1. Read the message with:\ndcp msg read --project demo --id m"
+    assert notice == "DCP coordination notice for T-1. Read the message with:\ndcp msg read --project demo --id m --ack"
     assert not (home.parent / "calls").exists()
     assert hook(app, capsys, event) == {}
     row = app.coordination.read_message("demo", "m")

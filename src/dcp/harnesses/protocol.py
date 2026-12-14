@@ -92,7 +92,7 @@ def try_format_fixed_wake_prompt(ref: MessageWakeRef) -> str | None:
         target_label = f"session {ref.target_owner_thread}"
     return (
         f"DCP coordination notice for {target_label}. Read the message with:\n"
-        f"dcp msg read --project {ref.project_id} --id {ref.message_id}"
+        f"dcp msg read --project {ref.project_id} --id {ref.message_id} --ack"
     )
 
 

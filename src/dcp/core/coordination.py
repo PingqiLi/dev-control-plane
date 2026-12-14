@@ -369,6 +369,28 @@ class CoordinationStore:
         conn.execute("UPDATE task_messages SET target_owner_thread=?, target_harness=? WHERE seq=?",
                      (thread, harness, msg["seq"]))
 
+    @staticmethod
+    def _reply_matches_recipient(
+        original: sqlite3.Row,
+        *,
+        from_task_id: str | None,
+        from_harness: str | None,
+        from_thread: str | None,
+    ) -> bool:
+        """Auto-ack only when the reply sender does not conflict with the original recipient."""
+        norm_harness = canonical_name(from_harness) if isinstance(from_harness, str) and from_harness.strip() else None
+        if original["target_task_id"] is not None:
+            if from_task_id is not None and from_task_id != original["target_task_id"]:
+                return False
+        if norm_harness is not None and original["target_harness"] is not None:
+            if norm_harness != original["target_harness"]:
+                return False
+        if from_thread is not None and original["target_owner_thread"] is not None:
+            cmp_thread = from_thread.lower() if _UUID_RE.fullmatch(from_thread) else from_thread
+            if cmp_thread != original["target_owner_thread"]:
+                return False
+        return True
+
     def reply_message(
         self, project_id: str, orig_message_id: str, *, body: str, kind: str = "reply",
         from_principal: str = "operator", from_task_id: str | None = None, from_harness: str | None = None,
@@ -376,12 +398,15 @@ class CoordinationStore:
         commitment: dict[str, Any] | None = None, message_id: str | None = None, now: float | None = None,
         from_model: str | None = None, target_model: str | None = None, target_host_id: str | None = None,
         claim_token: str | None = None, strict_sender: bool = False, consumer_token: str | None = None,
+        ack_original: bool = False, _ack_out: list[bool] | None = None,
     ) -> dict[str, Any]:
+        require(type(ack_original) is bool, "ack_original must be a boolean")
         with self.db.write() as conn:
             original = _get(conn, project_id, orig_message_id)
             if not _can_reply(dict(original)):
                 raise ValidationError("original message has no return address (missing sender task or session)")
             ts = _clock(now)
+            original_acked = False
             if consumer_token is not None:
                 message_id = uuid.uuid5(uuid.NAMESPACE_URL, "dcp:consumer:" + orig_message_id).hex
                 if not consumer_token or consumer_token != original["consumer_token"]:
@@ -399,8 +424,9 @@ class CoordinationStore:
                     if not live:
                         raise StaleClaimError("consumer target changed")
                     self._ack_in_tx(conn, project_id, orig_message_id, from_principal, ts)
+                    original_acked = True
             task = original["from_task_id"]
-            return self._send_in_tx(
+            reply = self._send_in_tx(
                 conn, project_id, target_task_id=task, target_thread=None if task else original["from_thread"],
                 target_harness=None if task else original["from_harness"], body=body, kind=kind,
                 from_principal=from_principal, from_task_id=from_task_id, from_harness=from_harness,
@@ -409,6 +435,21 @@ class CoordinationStore:
                 strict_sender=strict_sender, from_model=from_model, target_model=target_model or original["from_model"],
                 target_host_id=target_host_id,
             )
+            if (
+                consumer_token is None
+                and ack_original
+                and self._reply_matches_recipient(
+                    original, from_task_id=from_task_id, from_harness=from_harness, from_thread=from_thread,
+                )
+            ):
+                if original["state"] in ("pending", "delivered") and original["expires_at"] > ts:
+                    self._ack_in_tx(conn, project_id, orig_message_id, from_principal, ts)
+                    original_acked = True
+                elif original["state"] in ("acked", "acknowledged"):
+                    original_acked = True
+            if _ack_out is not None:
+                _ack_out.append(original_acked)
+            return reply
 
     @staticmethod
     def _send_in_tx(

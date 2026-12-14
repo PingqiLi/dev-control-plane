@@ -109,7 +109,8 @@ def hook_route(ref: MessageWakeRef, active: bool) -> str | None:
         try:
             with _locked_directory(path, cache=True) as directory:
                 state = _read_json(directory, name, cache=True)
-                if state.get("seen", {}).get(ref.message_id):
+                flags = state.get("seen", {}).get(ref.message_id)
+                if isinstance(flags, list) and any(phase in ("pre", "stop") for phase in flags):
                     return "Codex coordination hook already emitted this notice"
                 if not active:
                     return None
