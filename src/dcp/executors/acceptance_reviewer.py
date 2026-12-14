@@ -1841,9 +1841,15 @@ def _aggregate_profile_runs(
                 "retryable": all(e["retryable"] for e in task_error_map.values()),
                 "summary_zh": "；".join(unique_summaries),
             }
+        effective_profile = prof.to_dict()
+        for _, run in task_runs:
+            run_prof = run.get("profile")
+            if (not run.get("circuit_broken") and isinstance(run_prof, dict)
+                    and type(run_prof.get("timeout_sec")) is int and run_prof["timeout_sec"] > 0):
+                effective_profile["timeout_sec"] = run_prof["timeout_sec"]
         entry: dict[str, Any] = {
             "ok": ok_any,
-            "profile": prof.to_dict(),
+            "profile": effective_profile,
             "prompt_sha256": ",".join(prompt_shas[:4]),
             "elapsed_s": round(total_elapsed, 2),
             "error": "；".join(unique_summaries) if (not ok_any and unique_summaries) else None,

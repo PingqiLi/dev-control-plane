@@ -30,7 +30,11 @@ class HTTPReviewer:
         model = profile.model or config.get("model")
         if not model:
             raise ValueError("HTTP generation requires a model")
-        timeout = min(profile.timeout_sec, config.get("timeout_sec", profile.timeout_sec))
+        timeout = (
+            profile.timeout_sec
+            if getattr(profile, "timeout_override", False)
+            else min(profile.timeout_sec, config.get("timeout_sec", profile.timeout_sec))
+        )
         schema = schema or config.get("json_schema")
 
         def generate(env):

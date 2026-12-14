@@ -81,11 +81,15 @@ def merge_first_pass_findings(result):
 
 def attempt_profile(profile, timeout_cap, deadline):
     timeout = profile.timeout_sec
+    overridden = getattr(profile, "timeout_override", False)
     if timeout_cap is not None and math.isfinite(timeout_cap) and timeout_cap > 0:
         timeout = max(1, math.ceil(timeout_cap))
+        overridden = True
     if deadline is not None and math.isfinite(deadline):
         timeout = min(timeout, max(1, math.ceil(deadline - time.monotonic())))
-    return profile if timeout == profile.timeout_sec else replace(profile, timeout_sec=timeout)
+    if timeout == profile.timeout_sec and overridden == getattr(profile, "timeout_override", False):
+        return profile
+    return replace(profile, timeout_sec=timeout, timeout_override=overridden)
 
 
 class DeadlineCancelEvent(threading.Event):
