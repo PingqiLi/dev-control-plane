@@ -1,6 +1,7 @@
 """Host hook formats, managed handler installation and read-only trust inspection."""
 from pathlib import Path
 import os
+import re
 import tomllib
 from typing import Any, Iterator
 
@@ -8,6 +9,29 @@ from .hook_files import _inspect_json, _update_config
 
 RUNTIME_EVENTS = ("PreToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop",
                   "Notification")
+LEGACY_SESSION_START_MATCHER = "startup|resume|clear"
+SESSION_START_MATCHER = "startup|resume|clear|compact|fork"
+CODEX_EVENT_KEYS: dict[str, str] = {
+    "SessionStart": "session_start",
+    "SubagentStart": "subagent_start",
+    "PostCompact": "post_compact",
+    "UserPromptSubmit": "user_prompt_submit",
+    "PreToolUse": "pre_tool_use",
+    "Stop": "stop",
+}
+
+
+def matcher_covers_compact(matcher: Any) -> bool:
+    """Return True when a SessionStart matcher matches `compact` (empty/None matches all)."""
+    if matcher is None:
+        return True
+    raw = str(matcher).strip()
+    if not raw or raw == "*":
+        return True
+    try:
+        return bool(re.search(raw, "compact"))
+    except re.error:
+        return "compact" in raw.split("|")
 
 
 def check_codex_hook_trust(
@@ -122,10 +146,26 @@ class HostHooks:
             return self.format_hook_output("PreInvocation", message)
         return {"suppressOutput": True, "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": message}}
 
+    @property
+    def supports_lifecycle_guard(self) -> bool:
+        return self.style in ("codex", "claude-code")
+
+    @property
+    def guard_actions(self) -> tuple[str, ...]:
+        if self.supports_lifecycle_guard:
+            return ("session-start", "post-compact", "guard-watch", "task-watch")
+        return ("session-start", "task-watch")
+
     def _events(self, action):
         if action == "coord-watch":
             return self.coord_events
-        return ("SessionStart",) if action == "session-start" else self.coord_events[:1]
+        if action == "session-start":
+            return ("SessionStart", "SubagentStart") if self.supports_lifecycle_guard else ("SessionStart",)
+        if action == "post-compact":
+            return ("PostCompact",) if self.supports_lifecycle_guard else ()
+        if action == "guard-watch":
+            return ("UserPromptSubmit",) if self.supports_lifecycle_guard else ()
+        return self.coord_events[:1]
 
     def _group(self, action):
         if not self.flat:
@@ -135,6 +175,19 @@ class HostHooks:
     def _locations(self, entries, action):
         for name in self.names:
             yield from hook_locations(entries, action, name, flat=self.flat)
+
+    def _inspect_slot(self, result: dict[str, Any], action: str, event: str) -> dict[str, Any]:
+        if action == "session-start" and event == "SessionStart":
+            return result
+        if action == "session-start" and event == "SubagentStart":
+            return result.setdefault("subagent_start", {})
+        if action == "post-compact":
+            return result.setdefault("post_compact", {})
+        if action == "guard-watch":
+            return result.setdefault("guard_watch", {})
+        if action == "coord-watch":
+            return result.setdefault(event, {})
+        return result.setdefault("task_watch", {})
 
     def configure(self, path, commands, *, remove=False, codex_config=None):
         result = {"host": self.name, "path": str(path)}
@@ -162,15 +215,19 @@ class HostHooks:
                         if not entries:
                             hooks.pop(event, None)
                     elif matches:
-                        handler = matches[0][2]
-                        if action == "task-watch" and handler["command"] != command:
+                        entry_idx, _, handler = matches[0]
+                        if action == "session-start" and event == "SessionStart":
+                            if not self.flat and entries[entry_idx].get("matcher") == LEGACY_SESSION_START_MATCHER:
+                                entries[entry_idx]["matcher"] = SESSION_START_MATCHER
+                                changed = True
+                        elif handler.get("command") != command:
                             handler["command"] = command
                             changed = True
                     else:
                         handler = {"type": "command", "command": command, "timeout": 5}
                         entry = {"hooks": [handler]}
-                        if action == "session-start":
-                            entry["matcher"] = "startup|resume|clear"
+                        if action == "session-start" and event == "SessionStart":
+                            entry["matcher"] = SESSION_START_MATCHER
                             result["status"] = "installed"
                         entries.append(handler if self.flat else entry)
                         hooks[event] = entries
@@ -195,13 +252,17 @@ class HostHooks:
                 entries = hooks.get(event, [])
                 match = next(self._locations(entries, action), None)
                 i, j, handler = match or (None, 0, {})
-                info = result if action == "session-start" else result.setdefault(
-                    event if action == "coord-watch" else "task_watch", {})
+                info = self._inspect_slot(result, action, event)
                 info.update(installed=bool(match and hooks.get("enabled", True)), event=event,
                             index=i, command=handler.get("command"))
-                if self.requires_trust:
-                    key = {"SessionStart": "session_start", "PreToolUse": "pre_tool_use", "Stop": "stop"}[event]
-                    trust = check_codex_hook_trust(path, codex_config or path.with_name("config.toml"), i, key, j)
+                if action == "session-start" and event == "SessionStart" and not self.flat:
+                    matcher = entries[i].get("matcher") if match is not None and isinstance(entries[i], dict) else None
+                    info["matcher"] = matcher
+                    info["covers_compact"] = matcher_covers_compact(matcher) if match is not None else False
+                if self.requires_trust and event in CODEX_EVENT_KEYS:
+                    trust = check_codex_hook_trust(
+                        path, codex_config or path.with_name("config.toml"), i, CODEX_EVENT_KEYS[event], j
+                    )
                     info["trust" if action == "coord-watch" else "codex_trust"] = trust
                     if match and not trust["trusted"]:
                         info.update(requires_interactive_trust=True,

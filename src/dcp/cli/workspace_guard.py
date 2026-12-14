@@ -31,6 +31,16 @@ from typing import Any
 from .remote_matching import _normalize_repo_url, match_urls
 from .hints import ack_command, task_command
 from .contract_snapshot import snapshot as interface_snapshot
+from .guard_session import (
+    build_session_start_message as _build_session_start_message,
+    collect_doctor_guard_warnings,
+    evaluate_guard_watch_message,
+    evaluate_mirror_dirty_stall,
+    guard_content_fingerprint,
+    record_mirror_sync_status,
+    record_session_guard_injection,
+    resolve_guard_event_name,
+)
 
 
 DEFAULT_CANONICAL_REMOTE = "canonical-local"
@@ -501,6 +511,7 @@ def sync_mirror_entry(entry: dict[str, Any], *, force_enabled: bool = False) -> 
             err = (fetch.stderr or fetch.stdout).strip().splitlines()[:1]
             err_msg = err[0] if err else ""
             _append_guard_log(f"WARN [{pid}]: git fetch failed rc={fetch.returncode}: {err_msg}")
+            record_mirror_sync_status(pid, "fetch_failed")
             base_res["status"] = "fetch_failed"
             base_res["detail"] = err_msg
             return base_res
@@ -518,6 +529,7 @@ def sync_mirror_entry(entry: dict[str, Any], *, force_enabled: bool = False) -> 
             _append_guard_log(
                 f"SKIP [{pid}]: HEAD not on {main_branch} (branch={cur_branch or 'detached'})"
             )
+            record_mirror_sync_status(pid, "skipped_branch")
             base_res["status"] = "skipped_branch"
             base_res["branch"] = cur_branch or "detached"
             return base_res
@@ -534,6 +546,7 @@ def sync_mirror_entry(entry: dict[str, Any], *, force_enabled: bool = False) -> 
         base_res["before_sha"] = head_sha
         base_res["target_sha"] = target_sha
         if head_sha == target_sha:
+            record_mirror_sync_status(pid, "up_to_date", head_sha=head_sha, target_sha=target_sha)
             base_res["status"] = "up_to_date"
             return base_res
 
@@ -545,6 +558,7 @@ def sync_mirror_entry(entry: dict[str, Any], *, force_enabled: bool = False) -> 
             _append_guard_log(
                 f"SKIP [{pid}]: working tree dirty; keeping {head_sha[:9]} (remote {target_sha[:9]})"
             )
+            record_mirror_sync_status(pid, "skipped_dirty", head_sha=head_sha, target_sha=target_sha)
             base_res["status"] = "skipped_dirty"
             return base_res
 
@@ -554,6 +568,7 @@ def sync_mirror_entry(entry: dict[str, Any], *, force_enabled: bool = False) -> 
             _append_guard_log(
                 f"SKIP [{pid}]: HEAD {head_sha[:9]} diverged from {target_sha[:9]}"
             )
+            record_mirror_sync_status(pid, "skipped_diverged", head_sha=head_sha, target_sha=target_sha)
             base_res["status"] = "skipped_diverged"
             return base_res
 
@@ -568,6 +583,7 @@ def sync_mirror_entry(entry: dict[str, Any], *, force_enabled: bool = False) -> 
             return base_res
 
         _append_guard_log(f"UPDATED [{pid}]: {main_branch} {head_sha[:9]} -> {target_sha[:9]}")
+        record_mirror_sync_status(pid, "updated", head_sha=target_sha, target_sha=target_sha)
         base_res["status"] = "updated"
         base_res["after_sha"] = target_sha
         return base_res
@@ -1235,102 +1251,19 @@ def _inspect_workspace_against_canonical(
     }
 
 
-def _build_session_start_message(
-    findings: list[dict[str, Any]],
-    snapshots: dict[str, tuple[str, dict[str, tuple[bytes, str]]]],
-) -> str | None:
-    sections: list[str] = []
-    by_project: dict[str, list[dict[str, Any]]] = {}
-    for item in findings:
-        by_project.setdefault(item["project_id"], []).append(item)
-
-    for pid, items in by_project.items():
-        canon_sha, canon_files = snapshots[pid]
-        short_canon = canon_sha[:9]
-        canonical_ref = items[0]["canonical_ref"]
-        mirror_repo_path = items[0]["mirror_repo_path"]
-
-        issues: list[str] = []
-        files_to_embed: list[str] = []
-        for item in items:
-            reasons: list[str] = []
-            for rel in item["missing_files"]:
-                reasons.append(f"缺少 {rel}")
-                if rel not in files_to_embed:
-                    files_to_embed.append(rel)
-            for rel in item["stale_files"]:
-                reasons.append(f"{rel} 与最新 {canonical_ref} 不一致（已过期）")
-                if rel not in files_to_embed:
-                    files_to_embed.append(rel)
-            if item["broken_git"]:
-                reasons.append(".git 工作区指针已损坏或不是有效仓库")
-            elif (
-                item["behind_count"] is not None
-                and item["behind_count"] >= item["behind_warn_commits"]
-            ):
-                reasons.append(
-                    f"当前 HEAD ({item['ws_head'][:9]}) 落后 {canonical_ref} ({short_canon}) "
-                    f"{item['behind_count']} 个提交"
-                )
-            if reasons:
-                issues.append(f"- `{item['root']}`：{'；'.join(reasons)}")
-
-        if not issues:
-            continue
-
-        lines = [
-            f"[DCP 工作区新鲜度校验告警 · {pid} · {canonical_ref} @ {short_canon}]",
-            "检测到当前会话工作区存在过时或异常状态：",
-            *issues,
-            "",
-            "请遵守以下防护要求：",
-            f"1. 查阅最新源码或确认项目进度时，以 `{canonical_ref}`（及本地主镜像 `{mirror_repo_path}`）为准，切勿信赖当前过时工作区中的历史代码或旧版规约。",
-            f"2. 发起新的代码修改任务前，先从最新 `{canonical_ref}` 创建干净的短命 worktree（如 `dcp worktree create <task-id>`），合入后即清理。",
-        ]
-        for rel in files_to_embed:
-            if rel in canon_files:
-                latest_text = canon_files[rel][0].decode("utf-8", errors="replace").strip()
-                lines.extend(
-                    [
-                        "",
-                        f"### 最新权威 {rel}（{canonical_ref} @ {short_canon}，优先覆盖工作区旧版）",
-                        "```markdown",
-                        latest_text,
-                        "```",
-                    ]
-                )
-        sections.append("\n".join(lines))
-
-    if not sections:
-        return None
-    return "\n\n".join(sections)
-
-
-def evaluate_session_start(
+def inspect_workspace_freshness(
     payload: dict[str, Any],
     *,
-    host: str | None = None,
     mirrors_path: Path | None = None,
     cwd_fallback: Path | None = None,
-) -> dict[str, Any]:
-
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, dict[str, tuple[bytes, str]]]]] | None:
     projects = load_mirrors_registry(mirrors_path)
     if not projects:
-        return {}
-
-    all_guard_files: set[str] = set()
-    for entry in projects.values():
-        all_guard_files.update(_normalize_guard_files(entry.get("guard_files")))
-
-    candidates: list[Path] = []
-    ws_paths = payload.get("workspacePaths")
-    if isinstance(ws_paths, list):
-        for p in ws_paths:
-            if isinstance(p, str) and p.strip():
-                candidates.append(Path(p))
-    raw_cwd = payload.get("cwd")
-    if isinstance(raw_cwd, str) and raw_cwd.strip():
-        candidates.append(Path(raw_cwd))
+        return None
+    all_guard_files = {gf for e in projects.values() for gf in _normalize_guard_files(e.get("guard_files"))}
+    candidates = [Path(p) for p in (payload.get("workspacePaths") or ()) if isinstance(p, str) and p.strip()]
+    if isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
+        candidates.append(Path(payload["cwd"]))
     if not candidates:
         candidates.append(cwd_fallback or Path.cwd())
 
@@ -1347,9 +1280,8 @@ def evaluate_session_start(
         if hit is not None:
             seen_roots.add(root)
             matched.append((root, hit[1]))
-
     if not matched:
-        return {}
+        return None
 
     snapshots: dict[str, tuple[str, dict[str, tuple[bytes, str]]]] = {}
     findings: list[dict[str, Any]] = []
@@ -1361,18 +1293,34 @@ def evaluate_session_start(
                 continue
             snapshots[pid] = snap
         canon_sha, canon_files = snapshots[pid]
-        findings.append(
-            _inspect_workspace_against_canonical(root, entry, canon_sha, canon_files)
-        )
+        findings.append(_inspect_workspace_against_canonical(root, entry, canon_sha, canon_files))
+    return (findings, snapshots) if findings else None
 
-    if not findings:
+
+def evaluate_session_start(
+    payload: dict[str, Any],
+    *,
+    host: str | None = None,
+    mirrors_path: Path | None = None,
+    cwd_fallback: Path | None = None,
+) -> dict[str, Any]:
+    inspected = inspect_workspace_freshness(payload, mirrors_path=mirrors_path, cwd_fallback=cwd_fallback)
+    if inspected is None:
         return {}
-
+    findings, snapshots = inspected
+    event_name = resolve_guard_event_name(payload, default="SessionStart")
     message = _build_session_start_message(findings, snapshots)
+    record_session_guard_injection(
+        payload,
+        guard_content_fingerprint(findings, snapshots) if message else "",
+        host=host,
+        event_name=event_name,
+    )
     if not message:
         return {}
     from ..harnesses.registry import hook_host
-    return hook_host(host, payload).hooks.format_guard("SessionStart", message)
+
+    return hook_host(host, payload).hooks.format_guard(event_name, message)
 
 
 def run_session_start_cli(argv: list[str]) -> int:
@@ -1769,12 +1717,13 @@ def evaluate_task_watch(
     config_path: Path | None = None,
     core_url: str | None = None,
     token_env: str | None = None,
+    mirrors_path: Path | None = None,
     cache_seconds: float = DEFAULT_TASK_WATCH_CACHE_SECONDS,
     timeout_seconds: float = DEFAULT_TASK_WATCH_TIMEOUT_SECONDS,
     remind_cooldown_seconds: float | None = None,
     cwd_fallback: Path | None = None,
 ) -> dict[str, Any]:
-    """Check for spec updates or newly returned work within the hook deadline."""
+    """Check for workspace guard drift/compaction and task spec updates within the hook deadline."""
     import time
 
     timeout = max(0.001, min(timeout_seconds, DEFAULT_TASK_WATCH_TIMEOUT_SECONDS))
@@ -1795,20 +1744,28 @@ def evaluate_task_watch(
     if not session and not any(k in payload for k in ("session_id", "conversationId", "thread_id", "agent_id")):
         session = adapter.identity.resolve_session_from_env(os.environ)
     event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "PreToolUse")
+    guard_msg = evaluate_guard_watch_message(
+        payload, host=eff_host, mirrors_path=mirrors_path, cwd_fallback=work_dir, cache_seconds=cache_seconds
+    )
+
+    def _emit_combined(task_msg: str | None = None) -> dict[str, Any]:
+        parts = [p for p in (guard_msg, task_msg) if p]
+        return format_task_watch_output(eff_host, "\n\n".join(parts), event_name=event_name) if parts else {}
+
     try:
         claim_path = _resolve_git_meta_path("dcp-claim.json", cwd=work_dir, timeout=timeout)
         claim = load_json_dict(claim_path) if claim_path else {}
         if not claim.get("claim_token") or not claim_path:
-            return {}
+            return _emit_combined()
         pid, tid = claim["project_id"], claim["task_id"]
         local_ack = max(1, int(claim.get("acked_spec_rev") or 1))
         cache_path = claim_path.with_name("dcp-task-watch-cache.json")
         cache = _read_watch_cache(cache_path, claim)
         now = time.time()
         if cache.get("session") == session and 0 <= now - cache.get("fetched_at", 0) < cache_seconds:
-            return {}
+            return _emit_combined()
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
-        return {}
+        return _emit_combined()
 
     # Socket timeouts alone cannot bound DNS resolution or a trickling body.
     # The worker never writes state and cannot keep the hook process alive.
@@ -1862,15 +1819,15 @@ def evaluate_task_watch(
     notice = spec_data.get("rework_notice")
     if notice and not error and notice["fingerprint"] != claim.get("last_notified_review_fingerprint"):
         if not _mark_rework_notified(claim_path, claim, notice["fingerprint"]):
-            return {}
+            return _emit_combined()
         cache_out["checked_ready_update"] = spec_data.get("checked_ready_update")
         _persist_cache()
-        return format_task_watch_output(eff_host, notice["message"], event_name=event_name)
+        return _emit_combined(notice["message"])
     if spec_data.get("checked_ready_update") is not None:
         cache_out["checked_ready_update"] = spec_data["checked_ready_update"]
     if error or spec_data.get("stale"):
         _persist_cache()
-        return {}
+        return _emit_combined()
 
     remote_rev = int(spec_data.get("spec_rev") or 1)
     remote_ack = int(spec_data.get("acked_spec_rev") or remote_rev)
@@ -1879,18 +1836,18 @@ def evaluate_task_watch(
         cache_out.pop("last_notified_rev", None)
         cache_out.pop("last_notified_at", None)
         _persist_cache()
-        return {}
+        return _emit_combined()
 
     if eff_remind_cooldown > 0 and cache.get("last_notified_rev") == remote_rev:
         last_notified_at = cache.get("last_notified_at")
         if isinstance(last_notified_at, (int, float)) and 0 <= now - float(last_notified_at) < eff_remind_cooldown:
             _persist_cache()
-            return {}
+            return _emit_combined()
 
     cache_out["last_notified_rev"] = remote_rev
     cache_out["last_notified_at"] = now
     if not _persist_cache():
-        return {}
+        return _emit_combined()
 
     change = spec_data.get("last_spec_change") if isinstance(spec_data.get("last_spec_change"), dict) else {}
     summary = str(change.get("summary") or "任务内容或巡检指导已更新").strip()
@@ -1912,7 +1869,7 @@ def evaluate_task_watch(
         f"请先查看最新要求并确认版本再继续/合入：`{task_command(target, pid, tid, 'context')}` && "
         f"`{ack_command(target, pid, tid, remote_rev, claim['claim_token'])}`"
     )
-    return format_task_watch_output(eff_host, "\n".join(lines), event_name=event_name)
+    return _emit_combined("\n".join(lines))
 
 
 def run_task_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> int:
@@ -2000,7 +1957,7 @@ def _configure_hosts(hosts, dcp_bin, agy_path, codex_path, claude_path, **option
         host = registry.resolve(name)
         path = overrides.get(host.name) or host.hooks.path
         commands = {a: build_hook_command(host.name, dcp_bin=dcp_bin, action=a)
-                    for a in ("session-start", "task-watch")}
+                    for a in host.hooks.guard_actions}
         results.append(host.hooks.configure(path, commands, **options))
     return {"results": results}
 
@@ -2041,7 +1998,7 @@ def inspect_hooks(
         name, hooks = host.name, host.hooks
         path = configs.get(name) or hooks.path
         try:
-            out[name] = hooks.inspect(path, ("session-start", "task-watch"), codex_config=codex_toml_config)
+            out[name] = hooks.inspect(path, hooks.guard_actions, codex_config=codex_toml_config)
         except (ValueError, OSError, AttributeError, TypeError) as exc:
             out[name] = {"path": str(path), "error": str(exc), "installed": False,
                          "task_watch": {"installed": False}}
@@ -2375,10 +2332,13 @@ def inspect_mirrors_health(*, registry_path: Path | None = None) -> list[dict[st
             info["behind_count"] = ws["behind_count"]
             info["missing_guard_files"] = ws["missing_files"]
             info["stale_guard_files"] = ws["stale_files"]
+            stall = evaluate_mirror_dirty_stall(info)
+            info.update(stall)
             info["healthy"] = (
                 not ws["broken_git"]
                 and not ws["missing_files"]
                 and not ws["stale_files"]
+                and not stall["dirty_stall"]
                 and (ws["behind_count"] or 0) < entry["behind_warn_commits"]
             )
 
@@ -2422,39 +2382,11 @@ def run_doctor(
         claude_config=claude_config,
     )
 
-    warnings: list[str] = []
-    if not mirrors:
-        warnings.append("No local mirrors registered yet. Run `dcp project init` or `dcp mirror register`.")
-    for m in mirrors:
-        if not m.get("healthy"):
-            warnings.append(
-                f"Mirror '{m['project_id']}' needs attention (behind={m.get('behind_count')}, "
-                f"clean={m.get('clean')}, stale={m.get('stale_guard_files')}, issue={m.get('issue')})."
-            )
+    warnings = collect_doctor_guard_warnings(mirrors, hooks, SUPPORTED_HOOK_HOSTS)
     if not daemon.get("installed"):
         warnings.append("Background mirror-sync daemon is not installed. Run `dcp mirror install-daemon`.")
     elif daemon.get("loaded") is False:
         warnings.append("Background mirror-sync daemon is installed but not currently loaded.")
-
-    if not hooks["antigravity"].get("installed"):
-        warnings.append("Antigravity SessionStart hook is not installed. Run `dcp hook install`.")
-
-    if not hooks["codex"].get("installed"):
-        warnings.append("Codex CLI SessionStart hook is not installed. Run `dcp hook install`.")
-    else:
-        trust = hooks["codex"].get("codex_trust") or {}
-        if not trust.get("trusted"):
-            warnings.append(
-                f"Codex CLI SessionStart hook ({trust.get('state_key')}) is not trusted yet. "
-                "Start interactive `codex` once to approve it."
-            )
-
-    for host in SUPPORTED_HOOK_HOSTS:
-        if hooks[host]["installed"] and not hooks[host]["task_watch"]["installed"]:
-            warnings.append(f"{host} task-watch hook is missing. Run `dcp hook install --hosts {host}`.")
-    codex_watch = hooks["codex"]["task_watch"]
-    if codex_watch["installed"] and not codex_watch["codex_trust"]["trusted"]:
-        warnings.append("Codex CLI task-watch is not trusted yet. Approve the PreToolUse hook in interactive Codex.")
     health = hooks["task_watch"]
     if health["bound"] and (not health["config_resolved"] or health["consecutive_failures"] or health["stale"]):
         warnings.append("Current worktree task-watch binding needs attention. See task_watch diagnostics.")

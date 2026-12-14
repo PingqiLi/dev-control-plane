@@ -16,7 +16,7 @@ from ..harnesses.protocol import Harness
 from ..server.proxy_access import is_loopback_host
 from .client import _find_git_toplevel, _LocalAppClient, _q, _read_project_from_local_config
 from .errors import BOUNDARY_ERRORS, emit_error
-from .workspace_guard import (resolve_canonical_remote, get_daemon_status, inspect_hooks,
+from .workspace_guard import (resolve_canonical_remote, get_daemon_status, inspect_hooks, inspect_mirrors_health,
                               read_local_dcp_file, resolve_primary_repo_root, _git_text, _task_watch_health)
 
 
@@ -115,13 +115,17 @@ def _project_checks(root, anchor, project, args, client, check):
     if anchor.get("workspace_guard", {}).get("auto_ff_mirror") is True:
         daemon = get_daemon_status()
         check("mirror_daemon", daemon.get("installed") and daemon.get("loaded") is not False, daemon)
+        mirror = next((m for m in inspect_mirrors_health() if m.get("project_id") == project["project_id"]), None)
+        if mirror is not None and mirror.get("dirty_stall"):
+            check("mirror_freshness", False, mirror)
     hosts = config.get("harnesses", {})
     if hosts:
         hooks = inspect_hooks(config_path=args.config, core_url=args.core_url, token_env=args.token_env,
                               antigravity_config=args.antigravity_config, codex_hooks_config=args.codex_hooks_config,
                               codex_toml_config=args.codex_toml_config, claude_config=args.claude_config)
         for host in hosts.keys() & hooks.keys():
-            check(f"hook:{host}", hooks[host].get("installed"), host)
+            ok = bool(hooks[host].get("installed")) and hooks[host].get("covers_compact", True)
+            check(f"hook:{host}", ok, hooks[host] if not ok else host)
     if on_host:
         _harness_checks(root, config, check)
 

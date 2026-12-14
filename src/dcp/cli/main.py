@@ -969,9 +969,17 @@ def build_parser() -> argparse.ArgumentParser:
     # 12. hook
     p_hook = sub.add_parser("hook", help="manage cross-host SessionStart workspace freshness guard hooks")
     p_hook_sub = p_hook.add_subparsers(dest="action", required=True)
-    h_ss = p_hook_sub.add_parser("session-start", help="read-only SessionStart guard (reads host JSON from stdin)")
+    h_ss = p_hook_sub.add_parser("session-start", help="read-only SessionStart/SubagentStart guard (reads host JSON from stdin)")
     h_ss.add_argument("--host", default=None, help="host contract (auto-detected if omitted)")
     h_ss.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
+
+    h_pc = p_hook_sub.add_parser("post-compact", help="record compaction watermark for runtime guard re-injection")
+    h_pc.add_argument("--host", default=None, help="host contract (auto-detected if omitted)")
+
+    h_gw = p_hook_sub.add_parser("guard-watch", help="zero-network UserPromptSubmit/PreToolUse guard re-injection")
+    h_gw.add_argument("--host", default=None, help="host contract (auto-detected if omitted)")
+    h_gw.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
+    h_gw.add_argument("--cache-seconds", type=float, default=None, help="optional local check cache seconds")
 
     for action in ("task-watch", "coord-watch"):
         add_watch_options(p_hook_sub.add_parser(action, help=f"run the {action} hook"), action)
@@ -2286,6 +2294,14 @@ def _handle_hook(args: argparse.Namespace) -> int:
         if getattr(args, "mirrors_file", None):
             ss_argv.extend(["--mirrors-file", str(args.mirrors_file)])
         return run_session_start_cli(ss_argv)
+    if act == "post-compact":
+        from .guard_session import run_post_compact_cli
+        return run_post_compact_cli(["--host", str(args.host)] if getattr(args, "host", None) else [])
+    if act == "guard-watch":
+        from .guard_session import run_guard_watch_cli
+        gw_argv = [w for flag, attr in (("--host", "host"), ("--mirrors-file", "mirrors_file"), ("--cache-seconds", "cache_seconds"))
+                   if getattr(args, attr, None) is not None for w in (flag, str(getattr(args, attr)))]
+        return run_guard_watch_cli(gw_argv)
     if act == "task-watch":
         return run_task_watch_cli(watch_argv(args))
     if act == "coord-watch":

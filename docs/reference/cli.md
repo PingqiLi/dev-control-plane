@@ -63,7 +63,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `runner` | Run cross-host pull runner against a remote core | — |
 | `acceptance` | Independent multi-model batch acceptance review | `reconcile`, `status`, `pre-land-status`, `pre-land-purge`, `pre-land-worker`, `review-batch`, `award` |
 | `mirror` | Manage local clean main mirrors and background fast-forward sync | `sync`, `list`, `register`, `unregister`, `install-daemon`, `uninstall-daemon` |
-| `hook` | Manage cross-host sessionstart workspace freshness guard hooks | `session-start`, `task-watch`, `coord-watch`, `install`, `uninstall`, `status`, `inspect` |
+| `hook` | Manage cross-host sessionstart workspace freshness guard hooks | `session-start`, `post-compact`, `guard-watch`, `task-watch`, `coord-watch`, `install`, `uninstall`, `status`, `inspect` |
 | `worktree` | Standard short-lived worktree creation and garbage collection | `create`, `gc` |
 | `doctor` | Check whether this checkout can deliver | — |
 | `harness` | Discover installed CLI agents, suggest configuration and run a local prompt | `detect`, `run` |

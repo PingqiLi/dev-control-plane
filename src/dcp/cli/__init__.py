@@ -19,6 +19,14 @@ def main(argv: list[str] | None = None) -> int:
         from .workspace_guard import run_session_start_cli
 
         return run_session_start_cli(raw_argv[2:])
+    if len(raw_argv) >= 2 and raw_argv[0] == "hook" and raw_argv[1] == "post-compact":
+        from .guard_session import run_post_compact_cli
+
+        return run_post_compact_cli(raw_argv[2:])
+    if len(raw_argv) >= 2 and raw_argv[0] == "hook" and raw_argv[1] == "guard-watch":
+        from .guard_session import run_guard_watch_cli
+
+        return run_guard_watch_cli(raw_argv[2:])
     if len(raw_argv) >= 2 and raw_argv[0] == "hook" and raw_argv[1] == "task-watch":
         from .workspace_guard import run_task_watch_cli
 

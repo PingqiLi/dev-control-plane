@@ -570,7 +570,11 @@ def test_hook_install_preserves_codex_indices_never_touches_config_toml_and_doct
     cdx_data = json.loads(codex_hooks.read_text(encoding="utf-8"))
     assert cdx_data["hooks"]["SessionStart"][0] == existing_codex_0
     assert cdx_data["hooks"]["SessionStart"][1] == existing_codex_1
+    assert cdx_data["hooks"]["SessionStart"][2]["matcher"] == "startup|resume|clear|compact|fork"
     assert "/usr/local/bin/dcp hook session-start --host codex" in cdx_data["hooks"]["SessionStart"][2]["hooks"][0]["command"]
+    assert "/usr/local/bin/dcp hook session-start --host codex" in cdx_data["hooks"]["SubagentStart"][0]["hooks"][0]["command"]
+    assert "/usr/local/bin/dcp hook post-compact --host codex" in cdx_data["hooks"]["PostCompact"][0]["hooks"][0]["command"]
+    assert "/usr/local/bin/dcp hook guard-watch --host codex" in cdx_data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
     assert hashlib.sha256(codex_toml.read_bytes()).hexdigest() == toml_hash_before
 
     # Existing Antigravity group preserved
@@ -618,11 +622,17 @@ def test_hook_install_preserves_codex_indices_never_touches_config_toml_and_doct
     assert doc_before["hooks"]["codex"]["codex_trust"]["trusted"] is False
     assert any("not trusted yet" in w for w in doc_before["warnings"])
 
-    # Simulate user authorizing hook in interactive Codex (adds trusted_hash for index 2)
+    # Simulate user authorizing installed hooks in interactive Codex
     codex_toml.write_text(
         codex_toml_content
         + f'\n[hooks.state."{codex_hooks}:session_start:2:0"]\n'
         + 'trusted_hash = "sha256:bbbb"\n'
+        + f'\n[hooks.state."{codex_hooks}:subagent_start:0:0"]\n'
+        + 'trusted_hash = "sha256:bbbc"\n'
+        + f'\n[hooks.state."{codex_hooks}:post_compact:0:0"]\n'
+        + 'trusted_hash = "sha256:bbbd"\n'
+        + f'\n[hooks.state."{codex_hooks}:user_prompt_submit:0:0"]\n'
+        + 'trusted_hash = "sha256:bbbe"\n'
         + f'\n[hooks.state."{codex_hooks}:pre_tool_use:0:0"]\n'
         + 'trusted_hash = "sha256:cccc"\n',
         encoding="utf-8",
