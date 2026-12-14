@@ -38,7 +38,14 @@ class CommandInvocation:
         values = dict(prompt=prompt, model=profile.model or self.model, effort=profile.effort,
                       workdir=str(workdir), json_schema=json.dumps(schema), schema_path=str(schema_path),
                       output_file=str(output_file), timeout_sec=profile.timeout_sec)
-        argv = self._argv(values, temp_dir=temp_dir, schema=schema)
+        argv = self._argv(
+            values,
+            temp_dir=temp_dir,
+            schema=schema,
+            session_id=str(getattr(profile, "session_id", "") or "").strip(),
+            force_sandbox=bool(getattr(profile, "force_sandbox", False)),
+            workdir=workdir,
+        )
         if profile.binary:
             argv[0] = profile.binary
         if not argv[0]:
@@ -55,23 +62,66 @@ class CommandInvocation:
 
 
 class WorkspaceInvocation(CommandInvocation):
-    """Native worker templates need optional model/schema flags and per-run settings."""
+    """Native worker templates need optional model/schema/effort/resume flags and per-run settings."""
 
     def __init__(self, preset, *, full=False, env_allowlist=()):
         from .builtins import resolve_codex_binary
+        from .presets import find_binary
 
+        self.full = full
         template = preset.full_cmd if full else preset.write_cmd
         if preset.name == "codex":
             template = (resolve_codex_binary() or "codex", *template[1:])
+        elif preset.name == "antigravity":
+            template = (find_binary(preset.binaries) or template[0], *template[1:])
         super().__init__(preset.name, template, (*RUNTIME_ENV, *env_allowlist))
 
-    def _argv(self, values, *, temp_dir, schema):
+    def _argv(self, values, *, temp_dir, schema, session_id="", force_sandbox=False, workdir=None, **_):
+        if self.name == "codex" and session_id:
+            in_git_repo = bool(workdir is not None and any((p / ".git").exists() for p in (workdir, *workdir.parents)))
+            argv = [self.template[0], "exec", "resume", "--json"]
+            if self.full and not force_sandbox:
+                argv.append("--dangerously-bypass-approvals-and-sandbox")
+            else:
+                argv.extend(["-c", 'sandbox_mode="workspace-write"'])
+            if not in_git_repo:
+                argv.append("--skip-git-repo-check")
+            if values["model"]:
+                argv.extend(["--model", values["model"]])
+            if values["effort"]:
+                argv.extend(["-c", f'model_reasoning_effort="{values["effort"]}"'])
+            if schema is not None:
+                argv.extend(["--output-schema", values["schema_path"], "-o", values["output_file"]])
+            if values["prompt"].startswith("-") or session_id.startswith("-"):
+                argv.append("--")
+            argv.extend([session_id, values["prompt"]])
+            return argv
+
         if "{settings_path}" in self.template:
             settings = temp_dir / "agy_workspace_dev_settings.json"
             settings.write_text(json.dumps(AGY_WORKSPACE_DEV_SETTINGS, indent=2), encoding="utf-8")
             values["settings_path"] = str(settings)
         argv = super()._argv(values)
+        if force_sandbox:
+            if self.name == "antigravity" and "--sandbox" not in argv:
+                insert_at = argv.index("--disable-slash-commands") if "--disable-slash-commands" in argv else 1
+                argv.insert(insert_at, "--sandbox")
+            elif self.name == "codex" and "danger-full-access" in argv:
+                argv[argv.index("danger-full-access")] = "workspace-write"
         options = ["--model", values["model"]] if values["model"] else []
+        if values["effort"]:
+            if self.name == "codex":
+                options.extend(["-c", f'model_reasoning_effort="{values["effort"]}"'])
+            elif self.name == "antigravity":
+                if not values["model"].lower().endswith(f"-{values['effort'].lower()}"):
+                    options.extend(["--effort", values["effort"]])
+            elif self.name == "claude-code":
+                options.extend(["--effort", values["effort"]])
+        if session_id:
+            if self.name == "antigravity":
+                options.extend(["--conversation", session_id])
+            elif self.name == "claude-code":
+                options.extend(["--resume", session_id])
         if schema is not None:
             if self.name == "codex":
                 options.extend(["--output-schema", values["schema_path"], "-o", values["output_file"]])
@@ -81,7 +131,7 @@ class WorkspaceInvocation(CommandInvocation):
                 options.extend(["--json-schema", values["schema_path"]])
         if self.name != "antigravity" and values["prompt"].startswith("-"):
             options.append("--")
-        position = self.template.index("--print-timeout") if self.name == "antigravity" else -1
+        position = argv.index("--print-timeout") if self.name == "antigravity" else -1
         argv[position:position] = options
         return argv
 
@@ -182,6 +232,11 @@ class ClaudeInvocation(CommandInvocation):
         argv = list(invocation.argv)
         if profile.model:
             argv.extend(["--model", profile.model])
+        if profile.effort:
+            argv.extend(["--effort", profile.effort])
+        session_id = str(getattr(profile, "session_id", "") or "").strip()
+        if session_id:
+            argv.extend(["--resume", session_id])
         if schema:
             argv.extend(["--json-schema", json.dumps(schema)])
         return replace(invocation, argv=tuple(argv))

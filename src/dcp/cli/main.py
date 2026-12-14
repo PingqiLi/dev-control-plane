@@ -67,7 +67,7 @@ from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
 from .pre_land_worker import candidate_checkout, drain_pre_land_slots
 from .preview import local_preview_client
-from . import doctor, harness_cli, local_delivery, onboarding, path_observation, project_policy, quickstart
+from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, path_observation, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
 from .hints import ack_command, task_command
 from .land_receipt import describe_operation, finish_land
@@ -1034,6 +1034,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--claude-config", type=Path, default=None)
 
     harness_cli.register(sub)
+    agent_cli.register(sub)
 
     # 15. notify
     register_notify_commands(sub, _add_project_arg)
@@ -2458,6 +2459,8 @@ def main(argv: list[str] | None = None) -> int:
         mode = validate_connection_target(args)
         if args.command == "harness":
             return harness_cli.run(args, _emit)
+        if args.command == "agent":
+            return agent_cli.run(args, _emit)
         if args.command in ("backup", "restore"):
             from . import backup
             _emit(backup.run(args, args.db or _default_db_path()))

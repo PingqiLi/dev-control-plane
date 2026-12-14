@@ -116,7 +116,7 @@ def test_native_commands(machine, name, tier):
                 return
             assert path.name == "agy_workspace_dev_settings.json"
             assert data["settings"] == AGY_WORKSPACE_DEV_SETTINGS
-            prefix = ["--mode", "accept-edits", "--disable-slash-commands", "--settings", str(path)]
+            prefix = ["--mode", "auto", "--sandbox", "--disable-slash-commands", "--settings", str(path)]
         assert args == [*prefix, "--output-format", "json", *model, "--print-timeout", "23s", "--print", "test"]
     elif name == "claude-code":
         if tier == "readonly":

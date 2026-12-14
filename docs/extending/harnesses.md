@@ -52,11 +52,13 @@ Use `dcp harness run --harness agy --permission workspace_dev --prompt "Run pyte
 
 | Harness | `readonly` | `workspace_dev` | `workspace_full` |
 | --- | --- | --- | --- |
-| Antigravity (`agy`) | Sandbox and read-only settings | `accept-edits` with per-run settings for file edits, build tools, tests and Git queries | `auto` with permission checks skipped |
+| Antigravity (`agy`) | Sandbox and read-only settings | `auto` mode with OS sandbox and per-run guardrail settings (`deny` destructive/delegation tools plus `allow` fallback) | `auto` with permission checks skipped |
 | Claude Code (`claude`) | Read, Grep and Glob | `acceptEdits` with Read, Edit, Write, Grep, Glob and Bash preapproved | `bypassPermissions` |
 | Codex | Ephemeral read-only sandbox | `workspace-write` sandbox | `danger-full-access` sandbox |
 
-Antigravity disables slash commands and removes the temporary settings file after the run. Its development settings deny commands such as `git push`, `git reset --hard` and `sudo`, plus delegation, scheduling and browser tools. Development mode can execute arbitrary code through interpreters, builds or Bash. Use a separate sandbox for untrusted projects. Full access can affect files outside the working directory.
+Antigravity disables slash commands and removes the temporary settings file after the run. Its development settings deny commands such as `git push`, `git reset --hard` and `sudo`, plus delegation, scheduling and browser tools. If headless Antigravity auto-denies a tool and produces no output, DCP fails the run with `tool_permission_denied` and reports `denied_actions`. Development mode can execute arbitrary code through interpreters, builds or Bash. Use a separate sandbox for untrusted projects. Full access can affect files outside the working directory.
+
+For caller-permission inheritance and model routing across multiple harnesses, use `agent call` (for example `dcp agent call --model gemini-4-neon-high --workdir . --prompt "Run pytest"`). Inspect detected caller context with `dcp agent whoami` and available targets with `dcp agent list`.
 
 Python callers can use `host.headless_run.run(permission="workspace_dev", prompt=prompt, workdir=path)`. An explicit `permission` takes precedence over `mode`. The legacy `workspace_write` request maps to `workspace_dev`. Set `clamp_permission=True` to accept a lower grant. A missing command for the effective permission fails the run.
 

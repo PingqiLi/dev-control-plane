@@ -106,7 +106,7 @@ _CATALOG = (
         "antigravity", "gemini", ("agy",), "ANTIGRAVITY_CONVERSATION_ID",
         DEFAULT_REVIEWER_PROFILES["gemini_neon_high"]["model"],
         ("agy", "--sandbox", "--disable-slash-commands", "--mode", "plan", "--print", "{prompt}"),
-        ("agy", "--mode", "accept-edits", "--disable-slash-commands", "--settings", "{settings_path}",
+        ("agy", "--mode", "auto", "--sandbox", "--disable-slash-commands", "--settings", "{settings_path}",
          "--output-format", "json", "--print-timeout", "{timeout_sec}s", "--print", "{prompt}"),
         _GOOGLE, AuthProbe("Run agy login.", _GOOGLE, (".gemini/antigravity-cli/antigravity-oauth-token",)),
         aliases=("agy",),

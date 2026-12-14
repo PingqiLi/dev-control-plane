@@ -241,13 +241,18 @@ class _Command:
         self.env_allowlist = (*BASE_ENV, *spec.get("env_allowlist", ()))
 
     def _launch(self, client, cwd, prompt, timeout, *, target=None, model=None, effort="",
-                env_allowlist=None, disable_dcp_config=False, **policy):
+                env_allowlist=None, disable_dcp_config=False, extra_env=None, **policy):
         allowed = self.env_allowlist
         if env_allowlist is not None:
             allowed = set(allowed).intersection(env_allowlist)
         env = _build_sanitized_env(None, env_allowlist=allowed, **policy)
         if disable_dcp_config:
             env["DCP_CONFIG"] = os.devnull
+        if extra_env:
+            blocked = {"DCP_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", os.getenv("DCP_TOKEN_ENV", "")}
+            for k, v in extra_env.items():
+                if k and k not in blocked and isinstance(v, str):
+                    env[k] = v
         values = dict(model=model or self.model, effort=effort, workdir=str(cwd),
                       mode=client.mode, timeout_sec=timeout)
         argv = [part.format_map(values) for part in self.template]
@@ -264,30 +269,42 @@ class ACPHeadlessRunner(_Command):
 
     def run(self, *, mode="readonly", permission: str | None = None, clamp_permission: bool = False,
             prompt, workdir, json_schema=None, timeout_sec=None, profile=None, required_keys=(),
-            cancel_event=None, model=None, allowed_paths=None, **policy):
-        grant = resolve_permission(mode if permission is None else permission, ceiling=self.max_permission,
+            cancel_event=None, model=None, effort="", session_id="", allowed_paths=None,
+            force_sandbox=False, ceiling_override=None, dry_run=False, **policy):
+        ceiling = self.max_permission if ceiling_override is None else ceiling_override
+        grant = resolve_permission(mode if permission is None else permission, ceiling=ceiling,
                                    clamp=clamp_permission, harness=self.name)
         started = time.monotonic()
         timeout = self.timeout_sec if timeout_sec is None else timeout_sec
         evaluator = ACPPermissionEvaluator(grant.effective_permission, Path(workdir), allowed_paths or ())
+        if dry_run:
+            values = dict(model=getattr(profile, "model", "") or model or self.model,
+                          effort=getattr(profile, "effort", "") or effort,
+                          workdir=str(evaluator.workdir), mode=grant.effective_permission, timeout_sec=timeout)
+            argv = [part.format_map(values) for part in self.template]
+            return dict(ok=True, dry_run=True, argv=argv, cwd=str(evaluator.workdir),
+                        env_keys=sorted(self.env_allowlist), stdin_present=True, elapsed_s=0.0,
+                        error=None, **asdict(grant))
         client = _Client(evaluator, timeout, cancel_event)
         if mode == "workspace_write" and grant.effective_permission == "workspace_dev":
             client.mode = mode  # Preserve the legacy launcher placeholder, never a higher grant.
         schema = self.schema if json_schema is None else json_schema
         result = dict(ok=False, cancelled=False, stdout_text="", stderr_text="",
-                      raw_output="", payload=None, error=None)
+                      raw_output="", payload=None, response="", structured_output=None,
+                      denied_actions=[], usage=None, error=None)
         try:
             if schema is not None:
                 prompt += "\n\nReturn only a JSON object matching this schema:\n" + json.dumps(schema)
             reply = self._launch(client, evaluator.workdir, prompt, timeout,
+                                 target=session_id or None,
                                  model=getattr(profile, "model", "") or model,
-                                 effort=getattr(profile, "effort", ""), **policy)
+                                 effort=getattr(profile, "effort", "") or effort, **policy)
             if client.returncode:
                 raise ValueError(f"ACP exit {client.returncode}")
             if reply.get("stopReason") != "end_turn":
                 raise ValueError("ACP turn did not complete")
             raw = "".join(client.chunks)
-            result.update(stdout_text=raw, raw_output=raw)
+            result.update(stdout_text=raw, raw_output=raw, response=raw)
             payload = raw
             if schema is not None:
                 try:
@@ -296,6 +313,7 @@ class ACPHeadlessRunner(_Command):
                 except (ValueError, RecursionError) as exc:
                     result["parse_error"] = str(exc)
                     raise ValueError(f"invalid JSON output: {exc}") from exc
+                result["structured_output"] = payload
             result.update(ok=True, payload=payload, session_id=client.session)
         except _Cancelled:
             result.update(cancelled=True, error="cancelled")

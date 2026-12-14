@@ -754,7 +754,7 @@ def compose(name, spec):
         readers = {"codex": CodexReviewerHarness, "antigravity": AgyReviewerHarness, "claude-code": ClaudeInvocation}
         read = readers[name]()
         writer = WorkspaceInvocation(PRESETS[name], env_allowlist=env)
-        if ceiling == "workspace_full":
+        if PRESETS[name].full_cmd:
             full_writer = WorkspaceInvocation(PRESETS[name], full=True, env_allowlist=env)
     elif name == "generic":
         # Generic print CLIs read the prompt on stdin. A profile or machine
@@ -765,7 +765,7 @@ def compose(name, spec):
         read = CommandInvocation(name, spec["readonly_cmd"], env, model=spec.get("model", ""))
     if dev := spec.get("dev_cmd", spec.get("write_cmd")):
         writer = CommandInvocation(name, dev, env)
-    if "full_cmd" in spec and ceiling == "workspace_full":
+    if "full_cmd" in spec:
         full_writer = CommandInvocation(name, spec["full_cmd"], env)
     headless = HeadlessRunner(read, writer, name=name, full_writer=full_writer, max_permission=ceiling,
                               model=spec.get("model", ""), schema=spec.get("json_schema"),

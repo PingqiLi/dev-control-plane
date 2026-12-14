@@ -5,7 +5,7 @@ from importlib.metadata import entry_points
 from ..core.errors import ValidationError
 from ..core.harness_policy import BUILTINS, NAME, validate_harnesses
 from .builtins import compose, infer_hook_host
-from .declarative import declarations
+from .declarative import declarations_with_agents
 from .headless import HeadlessRunner, ReviewerHarness
 from .permissions import DEFAULT_MAX_PERMISSION, resolve_permission
 from .presets import PRESETS, preset_settings
@@ -19,10 +19,21 @@ class HarnessRegistry:
         self._presets = {}
         self._resolved_presets = {}
         self.local_reviewers = {}
+        self.local_agents = {}
         self.configured_names = set()
+        self.explicit_ceilings: dict[str, str] = {}
+        self.harness_models: dict[str, tuple[str, ...]] = {}
+        self.harness_priorities: dict[str, int] = {}
         if load_builtins:
-            specs, self.local_reviewers = declarations(config)
+            specs, self.local_reviewers, self.local_agents = declarations_with_agents(config)
             self.configured_names = set(specs)
+            for name, spec in specs.items():
+                if "max_permission" in spec:
+                    self.explicit_ceilings[name] = spec["max_permission"]
+                if "models" in spec:
+                    self.harness_models[name] = tuple(spec["models"])
+                if "priority" in spec:
+                    self.harness_priorities[name] = spec["priority"]
             for name in BUILTINS:
                 self.register(compose(name, specs.pop(name, {})))
             for entry in entry_points(group="dcp.harnesses"):

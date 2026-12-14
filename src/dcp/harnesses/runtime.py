@@ -7,6 +7,8 @@ from .codex_coord import cache_name
 from .hook_files import _locked_directory, _read_json, _write_json
 from .hooks import RUNTIME_EVENTS
 
+_PERMISSION_MODES = frozenset({"plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"})
+
 
 def runtime_event(payload):
     value = payload.get("hook_event_name") or payload.get("hookEventName") or payload.get("event")
@@ -69,3 +71,45 @@ def observe(host, session, event, payload):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.001)
+
+
+def observe_permission(host, session, payload):
+    """Record only allowlisted host permission mode codes in a separate local cache."""
+    if not host or not session or not isinstance(payload, dict):
+        return None
+    mode = payload.get("permission_mode") or payload.get("permissionMode")
+    if not isinstance(mode, str) or mode not in _PERMISSION_MODES:
+        return None
+    path = Path.home() / ".local/state/dcp/coord-permission"
+    name = cache_name("", host, session)
+    record = {"permission_mode": mode, "updated_at": time.time()}
+    deadline = time.monotonic() + 0.025
+    while True:
+        try:
+            with _locked_directory(path, cache=True) as directory:
+                _write_json(directory, name, record)
+                return record
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.001)
+
+
+def read_observed_permission(host, session, *, home=None):
+    """Read the last cached allowlisted host permission mode for a session."""
+    if not host or not session:
+        return None
+    base = Path(home).expanduser() if home is not None else Path.home()
+    path = base / ".local/state/dcp/coord-permission"
+    if not path.is_dir():
+        return None
+    name = cache_name("", host, session)
+    try:
+        with _locked_directory(path, cache=True) as directory:
+            data = _read_json(directory, name, cache=True)
+    except OSError:
+        return None
+    mode = data.get("permission_mode") if isinstance(data, dict) else None
+    if not isinstance(mode, str) or mode not in _PERMISSION_MODES:
+        return None
+    return data

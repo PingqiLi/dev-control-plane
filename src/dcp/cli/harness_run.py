@@ -1,18 +1,24 @@
 """Run one headless turn through the machine-local harness registry."""
 import json
+import os
 from pathlib import Path
 
 from ..core.errors import ValidationError
-from ..core.harness_policy import PERMISSIONS
+from ..core.harness_policy import EFFORTS, PERMISSIONS
+from ..harnesses.caller import detect_caller_context, resolve_agent_permission
 from .errors import emit_error
 
 
 def register(actions):
     parser = actions.add_parser("run", help="run one prompt through a local harness")
     parser.add_argument("--harness", required=True, help="registered name or alias")
-    parser.add_argument("--permission", choices=PERMISSIONS, default="readonly", help="default: readonly")
+    parser.add_argument("--permission", choices=(*PERMISSIONS, "inherit"), default="readonly", help="default: readonly")
     parser.add_argument("--clamp-permission", action="store_true", help="allow downgrade to the local ceiling")
     parser.add_argument("--model")
+    parser.add_argument("--effort", choices=EFFORTS, default="")
+    parser.add_argument("--session", default="", help="existing session or conversation ID to resume")
+    parser.add_argument("--sandbox", action="store_true", help="enforce OS terminal sandbox even at workspace_full")
+    parser.add_argument("--dry-run", action="store_true", help="resolve permission and argv without launching")
     parser.add_argument("--workdir", type=Path, default=Path("."), help="working directory (default: current)")
     parser.add_argument("--timeout", type=int, metavar="SEC")
     source = parser.add_mutually_exclusive_group(required=True)
@@ -34,11 +40,40 @@ def run(args, registry, emit):
         schema = json.loads(args.json_schema.expanduser().read_text(encoding="utf-8"))
         if not isinstance(schema, dict):
             raise ValidationError("--json-schema must contain a JSON object")
-    result = host.headless_run.run(permission=args.permission, clamp_permission=args.clamp_permission,
-                                   prompt=prompt, workdir=workdir, model=args.model,
-                                   timeout_sec=args.timeout, json_schema=schema)
+    run_kwargs = dict(
+        prompt=prompt,
+        workdir=workdir,
+        model=args.model,
+        effort=args.effort,
+        session_id=args.session,
+        force_sandbox=args.sandbox,
+        timeout_sec=args.timeout,
+        json_schema=schema,
+        dry_run=args.dry_run,
+    )
+    if args.permission == "inherit":
+        caller = detect_caller_context(os.environ, registry=registry)
+        grant = resolve_agent_permission(
+            "inherit",
+            caller=caller,
+            explicit_ceiling=registry.explicit_ceilings.get(host.name),
+            clamp=args.clamp_permission,
+            harness=host.name,
+        )
+        run_kwargs.update(
+            permission=grant.effective_permission,
+            clamp_permission=args.clamp_permission,
+            ceiling_override=grant.ceiling,
+            extra_env={
+                "DCP_CALL_DEPTH": str(caller.depth + 1),
+                "DCP_CALLER_PERMISSION": grant.effective_permission,
+            },
+        )
+    else:
+        run_kwargs.update(permission=args.permission, clamp_permission=args.clamp_permission)
+    result = host.headless_run.run(**run_kwargs)
     receipt = {"harness": host.name, **result}
     if not result["ok"]:
-        return emit_error("uncertain" if result.get("uncertain") else "harness_run_failed",
-                          result["error"], details=receipt)
+        code = "uncertain" if result.get("uncertain") else (result.get("error_code") or "harness_run_failed")
+        return emit_error(code, result["error"], details=receipt)
     return emit(receipt)

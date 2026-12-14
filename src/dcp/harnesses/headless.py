@@ -153,7 +153,9 @@ class AgyReviewerHarness:
                     encoding="utf-8",
                 )
         effective_prompt = (
-            prompt if "<communication_style>" in prompt else f"{prompt.rstrip()}\n\n{AGY_REVIEW_STYLE_PROMPT}\n"
+            prompt
+            if schema is None or "<communication_style>" in prompt
+            else f"{prompt.rstrip()}\n\n{AGY_REVIEW_STYLE_PROMPT}\n"
         )
         cmd: list[str] = [binary, "--sandbox", "--disable-slash-commands"]
         if eff_settings is not None:
@@ -162,6 +164,9 @@ class AgyReviewerHarness:
             cmd.extend(["--model", profile.model])
         if profile.effort and not profile.model.lower().endswith(f"-{profile.effort.lower()}"):
             cmd.extend(["--effort", profile.effort])
+        session_id = str(getattr(profile, "session_id", "") or "").strip()
+        if session_id:
+            cmd.extend(["--conversation", session_id])
         cmd.extend(["--output-format", "json"])
         if schema is not None:
             cmd.extend(["--json-schema", str(schema_path)])
@@ -199,26 +204,49 @@ class CodexReviewerHarness:
         from .builtins import resolve_codex_binary
         binary = profile.binary or resolve_codex_binary() or "codex"
         in_git_repo = any((p / ".git").exists() for p in (workdir, *workdir.parents))
-        cmd_parts: list[str] = [
-            binary,
-            "exec",
-            "--sandbox",
-            "read-only",
-            "--ephemeral",
-        ]
-        if not in_git_repo:
-            cmd_parts.append("--skip-git-repo-check")
-        cmd_parts.extend(["-C", str(workdir)])
-        if profile.model:
-            cmd_parts.extend(["--model", profile.model])
-        if profile.effort:
-            cmd_parts.extend(["-c", f'model_reasoning_effort="{profile.effort}"'])
-        if schema is not None:
-            cmd_parts.extend(["--output-schema", str(schema_path)])
-        cmd_parts.extend(["-o", str(output_file)])
-        if prompt.startswith("-"):
-            cmd_parts.append("--")
-        cmd_parts.append(prompt)
+        session_id = str(getattr(profile, "session_id", "") or "").strip()
+        if session_id:
+            cmd_parts = [
+                binary,
+                "exec",
+                "resume",
+                "-c",
+                'sandbox_mode="read-only"',
+                "--ephemeral",
+            ]
+            if not in_git_repo:
+                cmd_parts.append("--skip-git-repo-check")
+            if profile.model:
+                cmd_parts.extend(["--model", profile.model])
+            if profile.effort:
+                cmd_parts.extend(["-c", f'model_reasoning_effort="{profile.effort}"'])
+            if schema is not None:
+                cmd_parts.extend(["--output-schema", str(schema_path)])
+            cmd_parts.extend(["-o", str(output_file)])
+            if prompt.startswith("-") or session_id.startswith("-"):
+                cmd_parts.append("--")
+            cmd_parts.extend([session_id, prompt])
+        else:
+            cmd_parts = [
+                binary,
+                "exec",
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+            ]
+            if not in_git_repo:
+                cmd_parts.append("--skip-git-repo-check")
+            cmd_parts.extend(["-C", str(workdir)])
+            if profile.model:
+                cmd_parts.extend(["--model", profile.model])
+            if profile.effort:
+                cmd_parts.extend(["-c", f'model_reasoning_effort="{profile.effort}"'])
+            if schema is not None:
+                cmd_parts.extend(["--output-schema", str(schema_path)])
+            cmd_parts.extend(["-o", str(output_file)])
+            if prompt.startswith("-"):
+                cmd_parts.append("--")
+            cmd_parts.append(prompt)
         # Codex has no --print-timeout. The supervisor sends TERM at the
         # effective reviewer timeout and reserves its outer grace for cleanup.
         return PreparedReviewerInvocation(
@@ -341,6 +369,110 @@ def _failure(error):
                 stderr_text="", raw_output="", payload=None, error=f"cli_unavailable: {error}")
 
 
+def _parse_json_object(text: str) -> dict[str, Any] | None:
+    stripped = text.strip()
+    if not stripped or not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def normalize_harness_output(
+    harness_name: str,
+    *,
+    raw: str,
+    stdout_text: str,
+    stderr_text: str,
+    payload: Any = None,
+) -> dict[str, Any]:
+    """Normalize per-harness JSON/JSONL envelopes and surface headless tool permission denials."""
+    out: dict[str, Any] = {
+        "response": raw if isinstance(raw, str) else "",
+        "structured_output": payload if isinstance(payload, dict) else None,
+        "denied_actions": [],
+        "usage": None,
+    }
+    session_id: str | None = None
+    failure: tuple[str, str] | None = None
+
+    if harness_name == "antigravity":
+        envelope = _parse_json_object(stdout_text)
+        if envelope and (
+            "conversation_id" in envelope
+            or "denied_actions" in envelope
+            or ("status" in envelope and "response" in envelope)
+        ):
+            cid = envelope.get("conversation_id") or envelope.get("session_id")
+            if isinstance(cid, str) and cid:
+                session_id = cid
+            resp = envelope.get("response")
+            out["response"] = resp if isinstance(resp, str) else ""
+            if isinstance(envelope.get("structured_output"), dict):
+                out["structured_output"] = envelope["structured_output"]
+            if isinstance(envelope.get("usage"), dict):
+                out["usage"] = envelope["usage"]
+            denied = envelope.get("denied_actions")
+            if isinstance(denied, list):
+                out["denied_actions"] = denied
+            status = envelope.get("status")
+            if isinstance(status, str) and status and status != "SUCCESS":
+                err_msg = str(envelope.get("error") or f"antigravity returned status {status}").strip()
+                failure = ("harness_status_error", err_msg[:500])
+            elif out["denied_actions"] and not out["response"].strip() and out["structured_output"] is None:
+                labels = [
+                    str(item.get("display_name") or item.get("action") or "tool")
+                    if isinstance(item, dict)
+                    else str(item)
+                    for item in out["denied_actions"]
+                ]
+                hint = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else ""
+                detail = f"antigravity auto-denied tool permission ({', '.join(labels)}) with empty response"
+                if hint:
+                    detail = f"{detail}: {hint}"
+                failure = ("tool_permission_denied", detail[:500])
+    elif harness_name == "codex":
+        messages: list[str] = []
+        for line in stdout_text.splitlines():
+            event = _parse_json_object(line)
+            if not event:
+                continue
+            etype = event.get("type")
+            if etype == "thread.started" and isinstance(event.get("thread_id"), str):
+                session_id = event["thread_id"]
+            elif etype == "item.completed":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    messages.append(item["text"])
+            elif etype == "turn.completed" and isinstance(event.get("usage"), dict):
+                out["usage"] = event["usage"]
+        if messages and (not raw or raw == stdout_text):
+            out["response"] = "\n".join(messages)
+    elif harness_name == "claude-code":
+        envelope = _parse_json_object(stdout_text)
+        if envelope and ("result" in envelope or "session_id" in envelope):
+            sid = envelope.get("session_id")
+            if isinstance(sid, str) and sid:
+                session_id = sid
+            if isinstance(envelope.get("result"), str):
+                out["response"] = envelope["result"]
+            if isinstance(envelope.get("structured_output"), dict):
+                out["structured_output"] = envelope["structured_output"]
+            if isinstance(envelope.get("usage"), dict):
+                out["usage"] = envelope["usage"]
+            if envelope.get("is_error") is True:
+                err_msg = str(envelope.get("result") or "claude-code returned is_error=true").strip()
+                failure = ("harness_status_error", err_msg[:500])
+
+    if session_id:
+        out["session_id"] = session_id
+    if failure is not None:
+        out["_failure"] = failure
+    return out
+
+
 class HeadlessRunner:
     def __init__(self, reviewer, writer=None, *, name=None, full_writer=None, max_permission=DEFAULT_MAX_PERMISSION,
                  model="", schema=None, timeout_sec=600, binary=""):
@@ -356,8 +488,11 @@ class HeadlessRunner:
 
     def run(self, *, mode="readonly", permission: str | None = None, clamp_permission: bool = False,
             prompt, workdir, json_schema=None, timeout_sec=None, profile=None, required_keys=(),
-            cancel_event=None, model=None, **env_policy):
-        grant = resolve_permission(mode if permission is None else permission, ceiling=self.max_permission,
+            cancel_event=None, model=None, effort: str = "", session_id: str = "",
+            force_sandbox: bool = False, ceiling_override: str | None = None,
+            extra_env: dict[str, str] | None = None, dry_run: bool = False, **env_policy):
+        ceiling = self.max_permission if ceiling_override is None else ceiling_override
+        grant = resolve_permission(mode if permission is None else permission, ceiling=ceiling,
                                    clamp=clamp_permission, harness=self.name)
         harness = {"readonly": self.reviewer, "workspace_dev": self.writer,
                    "workspace_full": self.full_writer}[grant.effective_permission]
@@ -368,10 +503,37 @@ class HeadlessRunner:
         timeout_sec = self.timeout_sec if timeout_sec is None else timeout_sec
         if not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
             raise ValueError("timeout_sec must be positive and finite")
-        profile = profile or SimpleNamespace(model=model or self.model, effort="", binary=self.binary, timeout_sec=timeout_sec)
-        result = _execute(harness, profile, prompt, workdir, json_schema, required_keys, cancel_event, **env_policy)
+        profile = profile or SimpleNamespace(
+            model=model or self.model,
+            effort=effort or "",
+            binary=self.binary,
+            timeout_sec=timeout_sec,
+            session_id=session_id or "",
+            force_sandbox=bool(force_sandbox),
+        )
+        if dry_run:
+            preview = _prepare_dry_run(harness, profile, prompt, workdir, json_schema, extra_env=extra_env, **env_policy)
+            preview.update(asdict(grant))
+            return preview
+        result = _execute(
+            harness, profile, prompt, workdir, json_schema, required_keys, cancel_event,
+            extra_env=extra_env, **env_policy,
+        )
         result.update(asdict(grant))
-        if grant.effective_permission != "readonly" and result["ok"]:
+        if result["ok"]:
+            normalized = normalize_harness_output(
+                self.name,
+                raw=result["raw_output"],
+                stdout_text=result["stdout_text"],
+                stderr_text=result["stderr_text"],
+                payload=result["payload"],
+            )
+            failure = normalized.pop("_failure", None)
+            result.update(normalized)
+            if failure is not None:
+                result["ok"] = False
+                result["error_code"], result["error"] = failure
+        if grant.effective_permission != "readonly" and result["ok"] and not result.get("session_id"):
             # Codex emits JSONL thread.started, while print-mode hosts return a JSON envelope.
             for line in result["stdout_text"].splitlines():
                 try:
@@ -379,7 +541,7 @@ class HeadlessRunner:
                 except ValueError:
                     continue
                 if isinstance(event, dict):
-                    session = event.get("session_id") or event.get("conversationId")
+                    session = event.get("session_id") or event.get("conversationId") or event.get("conversation_id")
                     if event.get("type") == "thread.started":
                         session = event.get("thread_id")
                     if isinstance(session, str) and session:
@@ -388,9 +550,69 @@ class HeadlessRunner:
         return result
 
 
+def _merge_extra_env(run_env: dict[str, str], extra_env: dict[str, str] | None) -> dict[str, str]:
+    if not extra_env:
+        return run_env
+    blocked = {"DCP_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", os.getenv("DCP_TOKEN_ENV", "")}
+    merged = dict(run_env)
+    for k, v in extra_env.items():
+        if k and k not in blocked and isinstance(v, str):
+            merged[k] = v
+    return merged
+
+
+def _prepare_dry_run(
+    harness, profile, prompt, workdir, schema, *,
+    strip_env_prefixes=(), strip_env_keys=frozenset(), strip_env_values=frozenset(), env_allowlist=None,
+    disable_dcp_config=False, extra_env=None,
+):
+    with tempfile.TemporaryDirectory(prefix="dcp-harness-dryrun-") as td:
+        tmp = Path(td)
+        schema_path = tmp / "schema.json"
+        output_file = tmp / "output.json"
+        schema_path.write_text(json.dumps(schema, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            invocation = harness.prepare_invocation(
+                profile,
+                prompt=prompt,
+                schema=schema,
+                workdir=workdir,
+                temp_dir=tmp,
+                schema_path=schema_path,
+                output_file=output_file,
+                settings_path=None,
+            )
+        except ValueError as exc:
+            return _failure(str(exc))
+        if env_allowlist is None and invocation.env is None and (
+            disable_dcp_config or not (strip_env_keys or strip_env_prefixes or strip_env_values)
+        ):
+            env_allowlist = RUNTIME_ENV
+        run_env = _build_sanitized_env(
+            invocation.env, env_allowlist=env_allowlist,
+            strip_env_prefixes=strip_env_prefixes,
+            strip_env_keys=strip_env_keys,
+            strip_env_values=strip_env_values,
+        )
+        if disable_dcp_config:
+            run_env["DCP_CONFIG"] = os.devnull
+        run_env = _merge_extra_env(run_env, extra_env)
+        argv_preview = [("<prompt>" if part == prompt else part) for part in invocation.argv]
+        return {
+            "ok": True,
+            "dry_run": True,
+            "argv": argv_preview,
+            "cwd": str(invocation.cwd),
+            "env_keys": sorted(run_env.keys()),
+            "stdin_present": invocation.stdin_text is not None,
+            "elapsed_s": 0.0,
+            "error": None,
+        }
+
+
 def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_event,
              strip_env_prefixes=(), strip_env_keys=frozenset(), strip_env_values=frozenset(), env_allowlist=None,
-             disable_dcp_config=False):
+             disable_dcp_config=False, extra_env=None):
     started = time.time()
     with tempfile.TemporaryDirectory(prefix="dcp-harness-") as td:
         tmp = Path(td)
@@ -435,6 +657,7 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
         )
         if disable_dcp_config:
             run_env["DCP_CONFIG"] = os.devnull
+        run_env = _merge_extra_env(run_env, extra_env)
         stdin_text = invocation.stdin_text
         hard_timeout = profile.timeout_sec + _SUBPROCESS_GRACE_SEC
         stdout_text = ""

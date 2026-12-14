@@ -112,6 +112,15 @@ def test_transitions_sanitized_locally_and_over_http(tmp_path, capsys, monkeypat
     assert hook(capsys, "Notification", notification_type=SECRET) == {}
     assert hook(capsys, "PreToolUse", agent_id=SECRET) == {}
     assert not posted
+    # Permission mode observation is isolated in coord-permission without altering coord-runtime or HTTP payloads.
+    assert hook(capsys, "PreToolUse", permission_mode="bypassPermissions") == {}
+    cached_perm = runtime.read_observed_permission("claude-code", SESSION, home=tmp_path)
+    assert cached_perm and cached_perm["permission_mode"] == "bypassPermissions"
+    assert hook(capsys, "PreToolUse", permission_mode=SECRET) == {}
+    assert runtime.read_observed_permission("claude-code", SESSION, home=tmp_path)["permission_mode"] == "bypassPermissions"
+    perm_file, = (tmp_path / ".local/state/dcp/coord-permission").iterdir()
+    assert stat.S_IMODE(perm_file.stat().st_mode) == 0o600
+    assert SESSION not in perm_file.name and SECRET not in perm_file.read_text()
 
 
 def test_remote_notification_uses_only_sanitized_fields(tmp_path, capsys, monkeypatch):

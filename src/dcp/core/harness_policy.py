@@ -14,6 +14,7 @@ from .schema import require
 ALIASES = {"agy": "antigravity", "claude": "claude-code"}
 BUILTINS = ("antigravity", "claude-code", "codex", "generic", "http_llm")
 PERMISSIONS = ("readonly", "workspace_dev", "workspace_full")
+EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 _RUN_COMMANDS = ("readonly_cmd", "write_cmd", "dev_cmd", "full_cmd")
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 SESSION_ADDRESS = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}|%[0-9]{1,16})")
@@ -40,7 +41,9 @@ _METADATA = {"family", "aliases", "session_env", "hook_format", "model", "timeou
 _LOCAL_FIELDS = _HTTP | _METADATA | {
     "binary", *_RUN_COMMANDS, "max_permission", "wake_cmd", "wake_driver", "wake_url",
     "wake_mode", "env_allowlist", "http_llm", "session_check_cmd", "acp_cmd", "acp_wake_enabled",
+    "models", "priority",
 }
+_AGENT_FIELDS = {"harness", "model", "effort", "aliases", "fallback", "timeout_sec", "max_permission", "description"}
 
 
 def validate_harnesses(config, *, machine_local=False):
@@ -72,6 +75,16 @@ def validate_harnesses(config, *, machine_local=False):
         for key in ("api_key_env", "session_env"):
             if key in fields:
                 require(isinstance(fields[key], str) and ENV_NAME.fullmatch(fields[key]), f"invalid {key}")
+        if "models" in fields:
+            models = fields["models"]
+            require(
+                isinstance(models, list)
+                and all(isinstance(m, str) and m.strip() and "\0" not in m and "\n" not in m for m in models),
+                "invalid models",
+            )
+        if "priority" in fields:
+            prio = fields["priority"]
+            require(type(prio) is int and -10000 <= prio <= 10000, "invalid priority")
         if "timeout_sec" in fields:
             val = fields["timeout_sec"]
             require(type(val) in (int, float) and math.isfinite(val) and val > 0, "invalid timeout_sec")
@@ -148,22 +161,78 @@ def validate_harnesses(config, *, machine_local=False):
             require("wake_cmd" in fields, "wake_cmd required for command wake")
 
 
-def local_harness_settings():
-    """Read operator-owned harnesses and reviewer profiles for this installation."""
+def validate_agents(agents):
+    """Validate operator-local [agents.<name>] target/alias definitions."""
+    require(isinstance(agents, dict), "agents must be a table")
+    seen_names: set[str] = set()
+    for name, spec in agents.items():
+        require(isinstance(name, str) and NAME.fullmatch(name), f"invalid agent name: {name!r}")
+        require(name not in seen_names, f"duplicate agent name or alias: {name}")
+        seen_names.add(name)
+        require(isinstance(spec, dict), f"agents.{name} must be a table")
+        require(not (set(spec) - _AGENT_FIELDS), f"agents.{name}: unknown fields {set(spec) - _AGENT_FIELDS}")
+        harness = spec.get("harness")
+        model = spec.get("model")
+        require(harness is not None or model is not None, f"agents.{name}: set at least harness or model")
+        if harness is not None:
+            require(isinstance(harness, str) and NAME.fullmatch(harness.strip().casefold()), f"agents.{name}: invalid harness")
+        if model is not None:
+            require(isinstance(model, str) and model.strip() and "\0" not in model and "\n" not in model,
+                    f"agents.{name}: invalid model")
+        if "effort" in spec:
+            require(isinstance(spec["effort"], str) and spec["effort"].strip().casefold() in EFFORTS,
+                    f"agents.{name}: invalid effort")
+        if "aliases" in spec:
+            aliases = spec["aliases"]
+            require(isinstance(aliases, list) and all(isinstance(a, str) and NAME.fullmatch(a) for a in aliases),
+                    f"agents.{name}: invalid aliases")
+            for alias in aliases:
+                require(alias not in seen_names, f"duplicate agent alias {alias}")
+                seen_names.add(alias)
+        if "fallback" in spec:
+            fallbacks = spec["fallback"]
+            require(
+                isinstance(fallbacks, list)
+                and all(isinstance(f, str) and f.strip() and "\0" not in f and "\n" not in f for f in fallbacks),
+                f"agents.{name}: invalid fallback",
+            )
+        if "timeout_sec" in spec:
+            val = spec["timeout_sec"]
+            require(type(val) in (int, float) and math.isfinite(val) and val > 0, f"agents.{name}: invalid timeout_sec")
+        if "max_permission" in spec:
+            require(spec["max_permission"] in PERMISSIONS, f"agents.{name}: invalid max_permission")
+        if "description" in spec:
+            require(isinstance(spec["description"], str), f"agents.{name}: description must be text")
+
+
+def load_local_harness_config():
+    """Read operator-owned harnesses, reviewers and agent aliases for this installation."""
     override = os.getenv("DCP_HARNESSES_FILE")
     path = Path(override or "~/.config/dcp/harnesses.toml").expanduser()
     local = {}
     reviewers = {}
+    agents = {}
     if override or path.exists():
         try:
             with path.open("rb") as source:
                 raw = tomllib.load(source)
         except (OSError, ValueError) as exc:
             raise ValidationError(f"cannot load harness configuration {path}: {exc}") from exc
-        require(raw.keys() <= {"harnesses", "reviewers"}, "expected [harnesses.<name>] or [reviewers.<name>] tables")
+        require(
+            raw.keys() <= {"harnesses", "reviewers", "agents"},
+            "expected [harnesses.<name>], [reviewers.<name>] or [agents.<name>] tables",
+        )
         local = raw.get("harnesses", {})
         reviewers = raw.get("reviewers", {})
+        agents = raw.get("agents", {})
         require(isinstance(reviewers, dict) and all(isinstance(p, dict) for p in reviewers.values()),
                 "reviewers must contain reviewer profile tables")
         validate_harnesses(local, machine_local=True)
+        validate_agents(agents)
+    return local, reviewers, agents
+
+
+def local_harness_settings():
+    """Read operator-owned harnesses and reviewer profiles for this installation."""
+    local, reviewers, _ = load_local_harness_config()
     return local, reviewers

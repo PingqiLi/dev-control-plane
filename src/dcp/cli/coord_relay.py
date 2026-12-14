@@ -23,7 +23,7 @@ from ..harnesses.protocol import (
     format_fixed_wake_prompt, try_format_fixed_wake_prompt,
 )
 from ..harnesses.builtins import coord_hook_host
-from ..harnesses.runtime import observe, runtime_event, runtime_session
+from ..harnesses.runtime import observe, observe_permission, runtime_event, runtime_session
 from ..harnesses.codex_coord import cache_name, hinted_projects
 from ..harnesses.hook_files import _locked_directory, _read_json, _write_json, _inspect_json
 from .coord_service import SIDECAR_NAME, setup_antigravity_sidecar
@@ -422,6 +422,11 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
         if thread and observing:
             try:
                 state = observe(host, thread, event, payload)
+            except (OSError, ValueError):
+                pass
+        if thread:
+            try:
+                observe_permission(host, thread, payload)
             except (OSError, ValueError):
                 pass
         mail = (thread and event in getattr(adapter.hooks, "mail_events", adapter.hooks.coord_events)

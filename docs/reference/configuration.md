@@ -197,14 +197,22 @@ Configure each harness in `~/.config/dcp/harnesses.toml` or the file selected by
 ```toml
 [harnesses.codex]
 max_permission = "readonly"
+priority = 20
+models = ["gpt-6*", "gpt-5*"]
 
 [harnesses.local_agent]
 max_permission = "workspace_dev"
 readonly_cmd = ["local-agent", "review", "{prompt}"]
 dev_cmd = ["local-agent", "edit", "--directory", "{workdir}", "{prompt}"]
+
+[agents.fast-helper]
+harness = "codex"
+model = "gpt-6.2-astra"
+effort = "medium"
+aliases = ["helper"]
 ```
 
-The levels in ascending order are `readonly`, `workspace_dev` and `workspace_full`. Each harness defaults to a **ceiling** of `workspace_dev`. To enable full access, the operator must set `max_permission = "workspace_full"` and the caller must explicitly request that level. Review the [native permission mappings](../extending/harnesses.md#choose-headless-permissions) before enabling it.
+The levels in ascending order are `readonly`, `workspace_dev` and `workspace_full`. For `harness run` and `coord dispatch`, each harness defaults to a **ceiling** of `workspace_dev`, and enabling full access requires setting `max_permission = "workspace_full"` and explicitly requesting that level. For `agent call`, `--permission inherit` passes through the calling session's permission tier unless an explicit `max_permission` ceiling is configured in `harnesses.toml`. Optional `models` glob lists, `priority` integers (lower wins) and `[agents.<name>]` tables control automatic model-to-harness routing and aliases for `agent call`. Review the [native permission mappings](../extending/harnesses.md#choose-headless-permissions) before enabling full access.
 
 For a custom CLI, set `readonly_cmd`, `dev_cmd` and optionally `full_cmd` for the levels it supports. The legacy `write_cmd` still works in place of `dev_cmd`. Supplying both is an error. Defining `full_cmd` alone never raises the ceiling. HTTP harnesses support read-only requests and reject CLI command templates.
 
