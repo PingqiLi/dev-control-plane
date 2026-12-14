@@ -378,13 +378,23 @@ def _codex_home() -> Path:
 
 
 def _session_files(thread: str, after_ts: float | None = None) -> Iterator[Path]:
+    from .codex_coord import is_thread_rollout_name, state_rollout_path
+
     thread = _uuid(thread)
     if not thread:
         return
     home = _codex_home()
+    seen: set[Path] = set()
+    current = state_rollout_path(home, thread)
+    if current is not None and (after_ts is None or current.parent.name != "archived_sessions"):
+        try:
+            if after_ts is None or current.stat().st_mtime >= after_ts:
+                seen.add(current.resolve())
+                yield current
+        except OSError:
+            pass
     day = datetime.fromtimestamp(after_ts).date() if after_ts is not None else datetime.now().date()
-    # Rollouts are filed under the session creation date. A bounded lookup may
-    # leave a very old live session unconfirmed, which is safe for delivery.
+    # Rollouts are filed under the session creation date (and rotated segments under their rotation date).
     dates = (day - timedelta(days=offset) for offset in range(-1, 14))
     # UUIDv7 Codex threads also identify their original rollout date.
     # Older live threads can therefore be found without walking older years.
@@ -400,14 +410,29 @@ def _session_files(thread: str, after_ts: float | None = None) -> Iterator[Path]
     if after_ts is None:
         directories.append(home / "archived_sessions")
     for directory in directories:
+        matches: list[tuple[float, Path]] = []
         try:
             with os.scandir(directory) as entries:
                 for entry in islice(entries, 512):
-                    if (entry.name.endswith(f"{thread}.jsonl") and entry.is_file(follow_symlinks=False)
-                            and (after_ts is None or entry.stat().st_mtime >= after_ts)):
-                        yield Path(entry.path)
+                    if not (is_thread_rollout_name(entry.name, thread) and entry.is_file(follow_symlinks=False)):
+                        continue
+                    try:
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    if after_ts is None or mtime >= after_ts:
+                        matches.append((mtime, Path(entry.path)))
         except OSError:
             continue
+        matches.sort(key=lambda item: item[0], reverse=True)
+        for _, path in matches:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                yield path
 
 
 def _writer_idle(thread: str) -> bool:

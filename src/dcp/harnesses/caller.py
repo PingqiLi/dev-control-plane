@@ -114,11 +114,22 @@ def _map_codex_sandbox(value: Any) -> str | None:
 
 
 def _codex_rollout_files(thread: str, env: Mapping[str, str]) -> list[Path]:
+    from .codex_coord import is_thread_rollout_name, state_rollout_path
+
     if not _UUID.fullmatch(thread):
         return []
     thread_l = thread.lower()
     raw_home = env.get("CODEX_HOME")
     codex_home = Path(raw_home).expanduser() if raw_home else _home_dir(env) / ".codex"
+    found: list[Path] = []
+    seen: set[Path] = set()
+    current = state_rollout_path(codex_home, thread_l)
+    if current is not None:
+        try:
+            seen.add(current.resolve())
+            found.append(current)
+        except OSError:
+            pass
     today = datetime.now(timezone.utc).date()
     dates = {today - timedelta(days=offset) for offset in range(-1, 14)}
     if thread_l[14] == "7":
@@ -130,17 +141,30 @@ def _codex_rollout_files(thread: str, env: Mapping[str, str]) -> list[Path]:
             pass
     dirs = [codex_home / "sessions" / d.strftime("%Y/%m/%d") for d in sorted(dates, reverse=True)]
     dirs.append(codex_home / "archived_sessions")
-    found: list[Path] = []
     for directory in dirs:
+        matches: list[tuple[float, Path]] = []
         try:
             with os.scandir(directory) as entries:
                 for idx, entry in enumerate(entries):
                     if idx >= 512:
                         break
-                    if entry.name.endswith(f"{thread_l}.jsonl") and entry.is_file(follow_symlinks=False):
-                        found.append(Path(entry.path))
+                    if is_thread_rollout_name(entry.name, thread_l) and entry.is_file(follow_symlinks=False):
+                        try:
+                            mtime = entry.stat().st_mtime
+                        except OSError:
+                            continue
+                        matches.append((mtime, Path(entry.path)))
         except OSError:
             continue
+        matches.sort(key=lambda item: item[0], reverse=True)
+        for _, path in matches:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(path)
     return found
 
 

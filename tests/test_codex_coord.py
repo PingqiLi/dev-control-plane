@@ -219,3 +219,153 @@ def test_merge_recovery_uses_busy_hooks_or_queue_but_never_starts_a_second_write
     else:
         assert (home.parent / "calls").read_text() == "queue\n"
     assert app.coordination.ack_message("demo", note["message_id"])["state"] == "acked"
+
+
+def _write_state_db(home, thread, rollout_path, *, name="state_5.sqlite"):
+    db = sqlite3.connect(home / name)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, rollout_path TEXT)")
+        db.execute("INSERT OR REPLACE INTO threads VALUES(?, ?)", (thread, str(rollout_path)))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _write_turn_rows(home, rows, *, name="thread_history_1.sqlite"):
+    db = sqlite3.connect(home / name)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS thread_turns(thread_id, rollout_ordinal, status)")
+        db.executemany("INSERT INTO thread_turns VALUES(?,?,?)", rows)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_rotated_segment_active_turn_uses_hooks_not_queue(desktop, capsys):
+    app, runner, home = desktop
+    seg_id = "01a2753e-ecac-75a0-b375-dc12e67ac4ee"
+    today_dir = home / "sessions" / datetime.now().strftime("%Y/%m/%d")
+    seg_rollout = today_dir / f"rollout-2026-12-14T07-49-47-{THREAD}_{seg_id}.jsonl"
+    seg_rollout.write_text(
+        json.dumps({"timestamp": time.time(), "type": "event_msg", "payload": {"type": "task_started"}}) + "\n"
+    )
+    _write_state_db(home, THREAD, seg_rollout)
+    # Exact production failure shape: base thread stopped at interrupted while rotated segment is inProgress.
+    _write_turn_rows(
+        home,
+        [
+            (THREAD, 32800, "interrupted"),
+            (seg_id, 32803, "inProgress"),
+        ],
+    )
+
+    app.coordination.send_message("demo", target_task_id="T-1", body="rotated active", message_id="rot-active")
+    assert runner.run_once()["results"][0]["outcome"] == "hook_only"
+    assert not (home.parent / "calls").exists()
+    out = hook(app, capsys)
+    assert "rot-active" in out["hookSpecificOutput"]["additionalContext"]
+
+    # Once the rotated segment finishes, idle delivery falls back to codex queue normally.
+    _write_turn_rows(home, [(seg_id, 32810, "completed")])
+    app.coordination.send_message("demo", target_task_id="T-1", body="rotated idle", message_id="rot-idle")
+    assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
+    assert (home.parent / "calls").read_text() == "queue\n"
+
+
+def test_rotated_segment_missing_from_history_falls_back_to_segment_rollout(desktop):
+    app, runner, home = desktop
+    seg_id = "01a2753e-ecac-75a0-b375-dc12e67ac4ef"
+    today_dir = home / "sessions" / datetime.now().strftime("%Y/%m/%d")
+    seg_rollout = today_dir / f"rollout-2026-12-14T07-49-47-{THREAD}_{seg_id}.jsonl"
+    seg_rollout.write_text(
+        json.dumps({"timestamp": time.time(), "payload": {"type": "task_started"}}) + "\n"
+    )
+    _write_state_db(home, THREAD, seg_rollout)
+    # History DB only knows the pre-rotation interrupted base thread, NOT the newly rotated segment yet.
+    _write_turn_rows(home, [(THREAD, 32800, "interrupted")])
+
+    assert codex_coord._in_progress(home, THREAD, session_files=builtins._session_files) is None
+    app.coordination.send_message("demo", target_task_id="T-1", body="before projection", message_id="rot-unprojected")
+    assert runner.run_once()["results"][0]["outcome"] == "hook_only"
+    assert not (home.parent / "calls").exists()
+
+    with seg_rollout.open("a") as stream:
+        stream.write(json.dumps({"timestamp": time.time() + 1, "payload": {"type": "task_complete"}}) + "\n")
+    app.coordination.send_message("demo", target_task_id="T-1", body="after complete", message_id="rot-done")
+    assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
+    assert (home.parent / "calls").read_text() == "queue\n"
+
+
+def test_rotated_segment_directory_fallback_observe_and_symlink_rejection(desktop):
+    app, runner, home = desktop
+    seg_id = "01a2753e-ecac-75a0-b375-dc12e67ac4f0"
+    today_dir = home / "sessions" / datetime.now().strftime("%Y/%m/%d")
+    old_rollout = today_dir / f"rollout-{THREAD}.jsonl"
+    # Backdate the base rollout so directory scan orders the rotated segment first even without state_5.sqlite.
+    old_ts = time.time() - 600
+    import os
+    os.utime(old_rollout, (old_ts, old_ts))
+
+    seg_rollout = today_dir / f"rollout-2026-12-14T08-00-00-{THREAD}_{seg_id}.jsonl"
+    now = time.time() - 2.0
+    notice = (
+        "DCP coordination notice for T-1. Read the message with:\n"
+        "dcp msg read --project demo --id rot-obs --ack"
+    )
+    seg_rollout.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (
+                {"timestamp": now + 1, "payload": {"type": "task_started"}},
+                {"timestamp": now + 2, "payload": {"type": "user_message", "message": notice}},
+            )
+        )
+        + "\n"
+    )
+    _write_turn_rows(home, [(THREAD, 100, "interrupted"), (seg_id, 105, "inProgress")])
+
+    # Without state_*.sqlite, directory scan still discovers the rotated segment first.
+    files = list(builtins._session_files(THREAD))
+    assert files[0] == seg_rollout
+    assert codex_coord.active_turn(home, THREAD, builtins._session_files, builtins._new_steps) is True
+    assert builtins.CodexAdapter().observe_turn_started(THREAD, after_ts=now, msg_id="rot-obs") is True
+
+    # state_5.sqlite rejecting symlinks, outside-home paths, and mismatched filenames.
+    outside = home.parent / f"rollout-{THREAD}_{seg_id}.jsonl"
+    outside.write_text("{}\n")
+    _write_state_db(home, THREAD, outside)
+    assert codex_coord.state_rollout_path(home, THREAD) is None
+
+    sym = today_dir / f"rollout-sym-{THREAD}_{seg_id}.jsonl"
+    sym.symlink_to(seg_rollout)
+    _write_state_db(home, THREAD, sym)
+    assert codex_coord.state_rollout_path(home, THREAD) is None
+
+    wrong = today_dir / f"rollout-{OTHER}.jsonl"
+    wrong.write_text("{}\n")
+    _write_state_db(home, THREAD, wrong)
+    assert codex_coord.state_rollout_path(home, THREAD) is None
+
+
+def test_caller_codex_rollout_prefers_rotated_segment(tmp_path):
+    from dcp.harnesses import caller
+
+    home = tmp_path / ".codex"
+    day_dir = home / "sessions" / datetime.now().strftime("%Y/%m/%d")
+    day_dir.mkdir(parents=True)
+    seg_id = "01a2753e-ecac-75a0-b375-dc12e67ac4f1"
+    old_file = day_dir / f"rollout-2026-12-11T07-00-00-{THREAD}.jsonl"
+    old_file.write_text(
+        json.dumps({"type": "turn_context", "payload": {"sandbox_policy": {"type": "read-only"}}}) + "\n"
+    )
+    new_file = day_dir / f"rollout-2026-12-14T08-00-00-{THREAD}_{seg_id}.jsonl"
+    new_file.write_text(
+        json.dumps({"type": "turn_context", "payload": {"sandbox_policy": {"type": "workspace-write"}}}) + "\n"
+    )
+    _write_state_db(home, THREAD, new_file)
+
+    env = {"HOME": str(tmp_path), "CODEX_HOME": str(home), "CODEX_THREAD_ID": THREAD}
+    files = caller._codex_rollout_files(THREAD, env)
+    assert files[0] == new_file
+    ctx = caller.detect_caller_context(env)
+    assert ctx.permission == "workspace_dev"
