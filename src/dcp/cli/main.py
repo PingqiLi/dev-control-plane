@@ -65,7 +65,7 @@ from .task_selection import register_selection, selection_query
 from .task_dependencies import add_dependency_handoff, register_dependency_handoff
 from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
-from .pre_land_worker import candidate_checkout, drain_pre_land_slots
+from .pre_land_worker import candidate_checkout, drain_pre_land_slots, maybe_compact_preland_workdir
 from .preview import local_preview_client
 from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, path_observation, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
@@ -965,6 +965,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     m_uninst = p_mir_sub.add_parser("uninstall-daemon", help="uninstall the local mirror-sync daemon")
     m_uninst.add_argument("--no-unload", action="store_true", help="remove daemon file without invoking launchctl/systemctl")
+    from .daemon_mirror import register_mirror_gc_subcommand
+    register_mirror_gc_subcommand(p_mir_sub)
 
     # 12. hook
     p_hook = sub.add_parser("hook", help="manage cross-host SessionStart workspace freshness guard hooks")
@@ -1762,6 +1764,8 @@ def _pre_land_worker(pid, args, client):
             if response is None:
                 break
             results.append(review(args.worker_id, response))
+        if results:
+            maybe_compact_preland_workdir(args.workdir)
     _emit({"project_id": pid, "worker_id": args.worker_id, "processed": len(results), "results": results})
     return 0
 
@@ -2282,6 +2286,9 @@ def _handle_mirror(args: argparse.Namespace) -> int:
             )
         )
         return 0
+    if act == "gc":
+        from .daemon_mirror import handle_mirror_gc_cli
+        return handle_mirror_gc_cli(args, _emit)
     return 0
 
 

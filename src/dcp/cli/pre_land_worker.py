@@ -14,8 +14,17 @@ from pathlib import Path
 from ..core import ValidationError
 from ..core.schema import check_git_sha, check_sha256
 from ..executors.local_sandbox import _terminate_pg
+from .daemon_mirror import compact_repo_if_needed, parse_pack_threshold
 
 IDLE_POLL_SECONDS = 15.0
+
+
+def maybe_compact_preland_workdir(workdir: Path) -> dict | None:
+    """Compact accumulated candidate packfiles once concurrent pre-land slots have drained."""
+    threshold = parse_pack_threshold("DCP_PRELAND_GC_PACK_THRESHOLD")
+    if threshold <= 0:
+        return None
+    return compact_repo_if_needed(Path(workdir), pack_threshold=threshold)
 
 
 def drain_pre_land_slots(args, claim, review):
@@ -64,7 +73,10 @@ def drain_pre_land_slots(args, claim, review):
                     pending[job] = worker_id
                     reviewing.add(job)
 
-    return [result for batch in results.values() for result in batch]
+    flat = [result for batch in results.values() for result in batch]
+    if flat and getattr(args, "workdir", None):
+        maybe_compact_preland_workdir(args.workdir)
+    return flat
 
 
 def _check_claim(cancel):

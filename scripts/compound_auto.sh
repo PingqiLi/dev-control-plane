@@ -110,14 +110,25 @@ done_tick() {
 }
 
 sync_mirror() (
-    local url="ssh://${host}${1}" changes
+    local url="ssh://${host}${1}" changes shared_bare="$state/daemon-mirrors/$project.git" pack_count=0
+    local threshold=${DCP_COMPOUND_GC_PACK_THRESHOLD:-20}
     export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -oBatchMode=yes -oConnectTimeout=15}"
     if [[ -d $mirror/.git ]]; then
         git -C "$mirror" fetch --quiet --depth=1 --no-tags -- "$url" HEAD &&
             git -C "$mirror" checkout --quiet --detach FETCH_HEAD
     else
-        git clone --quiet --depth=1 --no-tags -- "$url" "$mirror"
+        if [[ -d $shared_bare/objects ]]; then
+            git clone --quiet --depth=1 --no-tags --reference-if-able "$shared_bare" -- "$url" "$mirror"
+        else
+            git clone --quiet --depth=1 --no-tags -- "$url" "$mirror"
+        fi
     fi || return 1
+    if (( threshold > 0 )) && [[ -d $mirror/.git/objects/pack ]]; then
+        pack_count=$(find "$mirror/.git/objects/pack" -maxdepth 1 -name '*.pack' 2>/dev/null | wc -l | tr -d ' ')
+        if (( pack_count >= threshold )); then
+            git -C "$mirror" gc --prune=now --quiet || true
+        fi
+    fi
     git -C "$mirror" rev-parse --verify --quiet HEAD >/dev/null &&
         changes=$(git -C "$mirror" status --porcelain) && [[ -z $changes ]]
 )
