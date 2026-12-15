@@ -219,7 +219,7 @@ def setup(receipt: dict, record: dict, settings: Settings, enabled: bool) -> dic
 
 
 def collect(mirror: Path, path: Path, project_id: str, branch: str, record: dict | None, *,
-            remove: bool, enabled: bool, force: bool, git) -> dict:
+            remove: bool, enabled: bool, force: bool, git, configured_root: Path | None = None) -> dict:
     """Only a successful Git removal releases the reservation, even with --force."""
     receipt = _metadata(path, branch, record)
     receipt["removed"] = False
@@ -228,14 +228,21 @@ def collect(mirror: Path, path: Path, project_id: str, branch: str, record: dict
         return receipt
     try:
         with checkout_lock(path):
-            return _remove(mirror, path, project_id, branch, receipt, enabled, force, git)
+            return _remove(mirror, path, project_id, branch, receipt, enabled, force, git, configured_root)
     except (BlockingIOError, FileNotFoundError) as exc:
         reason = "lifecycle operation in progress" if isinstance(exc, BlockingIOError) else "worktree disappeared"
         receipt["hooks"]["teardown"] = {"stage": "teardown", "status": "skipped", "reason": reason}
         return {**receipt, "remove_error": reason}
 
 
-def _remove(mirror, path, project_id, branch, receipt, enabled, force, git):
+def _remove(mirror, path, project_id, branch, receipt, enabled, force, git, configured_root=None):
+    from .worktree_gc import (
+        cleanup_empty_worktree_parent,
+        purge_staged_dirs,
+        restore_staged_dirs,
+        stage_ignored_heavy_dirs,
+    )
+
     try:
         settings = configure(project_id) if enabled else Settings()
         if settings.teardown and receipt["port_slot"] is None:
@@ -250,9 +257,14 @@ def _remove(mirror, path, project_id, branch, receipt, enabled, force, git):
         if not force:
             return {**receipt, "remove_error": error}
         receipt["hooks"]["teardown"]["forced"] = True
-    result = git(mirror, "worktree", "remove", str(path), timeout=20)
+    staged = stage_ignored_heavy_dirs(path, git)
+    result = git(mirror, "worktree", "remove", str(path), timeout=60)
     if result.returncode:
+        restore_staged_dirs(staged)
         return {**receipt, "remove_error": (result.stderr or result.stdout).strip()}
+    if staged:
+        purge_staged_dirs(staged)
+    cleanup_empty_worktree_parent(path, mirror_root=mirror, configured_root=configured_root)
     if receipt["port_slot"] is not None:
         snapshot(prune=True)
     return {**receipt, "removed": True}

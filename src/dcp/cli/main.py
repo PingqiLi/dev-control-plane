@@ -931,6 +931,8 @@ def build_parser() -> argparse.ArgumentParser:
     m_sync.add_argument("--wait-op", dest="wait_op", default=None, help="optional operation ID to wait for before syncing")
     m_sync.add_argument("--wait-timeout", type=float, default=300.0, help="max seconds to wait for --wait-op (default: 300)")
     m_sync.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
+    from .worktree_gc import add_mirror_sync_gc_options
+    add_mirror_sync_gc_options(m_sync)
 
     m_list = p_mir_sub.add_parser("list", help="list registered local mirrors and live freshness status")
     m_list.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
@@ -2014,6 +2016,7 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
                 config_path=getattr(args, "config", None),
                 core_url=getattr(args, "core_url", None),
                 token_env=getattr(args, "token_env", None),
+                land_commit=land_commit,
             )
         if (isinstance(client, _LocalAppClient) and getattr(args, "wait", None) and getattr(args, "local_staging", False)
                 and land_resp["operation"]["state"] == "queued"):
@@ -2224,6 +2227,9 @@ def _handle_mirror(args: argparse.Namespace) -> int:
             config_path=getattr(args, "config", None),
             core_url=getattr(args, "core_url", None),
             token_env=getattr(args, "token_env", None),
+            land_worktree=getattr(args, "land_worktree", None),
+            land_commit=getattr(args, "land_commit", None),
+            auto_gc=False if bool(getattr(args, "no_auto_gc", False)) else None,
         )
         if not bool(getattr(args, "quiet", False)):
             _emit(res)

@@ -101,6 +101,10 @@ Inspection is the default. It runs no hooks and changes no reservations. Check e
 
 With `--apply`, DCP runs teardown immediately before removing each eligible checkout. Failure leaves that checkout and slot intact, records `remove_error` and continues with the other candidates. Use `--force` to proceed after a teardown failure or `--no-hooks` to skip teardown. Both options leave the usual Git removal safeguards in place. If another lifecycle operation holds the checkout lock, DCP skips removal even with `--force`. Check for running services yourself when bypassing teardown.
 
+Successful `dcp land` records the exact landed commit SHA in the linked worktree's Git admin directory (`dcp-landed.json`), so `dcp worktree gc --apply` can recognize clean squash-merged checkouts (`landed_exact_head: true`) after a short grace window (default 10 minutes, configurable via `DCP_WORKTREE_LANDED_GRACE_SECONDS`, preserving recently squash-merged worktrees safely) without waiting for `stale_commits`, while any new commit or dirty edit revokes eligibility. During removal, DCP safely stages Git-ignored heavy directories (such as `.venv` and `node_modules`) out before `git worktree remove`, rolls them back if removal fails, removes newly emptied single-level wrapper parent directories, and sweeps stale unlinked orphan or trash directories under the configured worktree root. `dcp mirror sync --all` (used by the background mirror daemon) also runs throttled safe worktree GC every 6 hours by default (override with `DCP_AUTO_WORKTREE_GC_INTERVAL_SECONDS`, set `0` to disable, or pass `--no-auto-gc`).
+
+`dcp doctor` includes read-only `local_storage` diagnostics covering free disk space, registered project worktree and orphan counts, and local daemon repository packfile counts, surfacing actionable `advisories` without failing unrelated delivery checks.
+
 ## Run a local harness
 
 ```sh

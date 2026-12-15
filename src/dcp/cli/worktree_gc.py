@@ -1,0 +1,445 @@
+"""Safe worktree reclamation helpers: landed-head tracking, fast ignored-dir staging, orphan sweeps & throttled auto-GC.
+
+Design invariants:
+- Pure Python standard library only (zero heavy `dcp.server`/`dcp.core` imports).
+- Never deletes dirty, locked, active-cwd, or unlanded worktrees.
+- Staging ignored heavy directories (e.g. `.venv`, `node_modules`) before `git worktree remove`
+  happens only after confirming a clean working tree inside `checkout_lock`, and rolls back
+  atomically if Git removal fails.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+from typing import Any
+
+DEFAULT_AUTO_GC_INTERVAL_SECONDS = 6 * 3600.0
+DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS = 600.0
+DEFAULT_ORPHAN_MIN_AGE_SECONDS = 24 * 3600.0
+DEFAULT_TRASH_MIN_AGE_SECONDS = 3600.0
+TRASH_PREFIX = ".dcp-gc-trash-"
+HEAVY_IGNORED_DIR_NAMES: tuple[str, ...] = (
+    ".venv",
+    "node_modules",
+    ".tox",
+    ".nox",
+    "target",
+    ".next",
+    ".nuxt",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+)
+_PROTECTED_PARENT_NAMES = frozenset({"dcp-worktrees", "worktrees", "tmp", "T", "temp"})
+_LANDED_MARKER_NAME = "dcp-landed.json"
+
+
+def _utc_now_iso() -> str:
+    import datetime
+
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _rm_readonly(func, path: str, _exc) -> None:
+    try:
+        parent = os.path.dirname(path)
+        if parent and os.path.exists(parent):
+            os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        if os.path.exists(path):
+            os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        func(path)
+    except OSError:
+        pass
+
+
+def safe_rmtree(path: Path) -> bool:
+    """Remove a directory tree, relaxing read-only file/dir modes when necessary."""
+    if not os.path.lexists(path):
+        return True
+    try:
+        shutil.rmtree(path, onexc=_rm_readonly)
+    except OSError:
+        return not os.path.lexists(path)
+    return not os.path.lexists(path)
+
+
+def linked_worktree_root(cwd: Path | None = None) -> Path | None:
+    """Return the resolved linked-worktree root containing `cwd`, or None for primary/non-git dirs."""
+    from .workspace_guard import _git_text, resolve_primary_repo_root
+
+    try:
+        target = (cwd or Path.cwd()).expanduser().resolve()
+        if not target.is_dir():
+            return None
+        top = _git_text(target, "rev-parse", "--show-toplevel", timeout=3)
+        if top.returncode != 0 or not top.stdout.strip():
+            return None
+        wt_root = Path(top.stdout.strip()).resolve()
+        _, is_linked = resolve_primary_repo_root(wt_root)
+        return wt_root if is_linked else None
+    except Exception:
+        return None
+
+
+def add_mirror_sync_gc_options(parser: Any) -> None:
+    """Attach landed-worktree tracking and auto-GC flags to `dcp mirror sync`."""
+    parser.add_argument("--land-worktree", dest="land_worktree", default=None, help="linked worktree path landed by --wait-op")
+    parser.add_argument("--land-commit", dest="land_commit", default=None, help="commit SHA landed by --wait-op")
+    parser.add_argument("--no-auto-gc", dest="no_auto_gc", action="store_true", help="skip periodic throttled worktree GC")
+
+
+def mark_landed_worktree(
+    project_id: str,
+    commit_sha: str,
+    *,
+    task_id: str | None = None,
+    cwd: Path | None = None,
+) -> Path | None:
+    """Record exact landed commit SHA inside a linked worktree's Git admin directory.
+
+    Stored inside `.git/worktrees/<name>/dcp-landed.json` so it never dirties the
+    working tree and automatically disappears when Git removes the worktree.
+    """
+    from .workspace_guard import _resolve_git_meta_path, atomic_write_json
+
+    sha = str(commit_sha or "").strip()
+    pid = str(project_id or "").strip()
+    if not pid or not sha:
+        return None
+    try:
+        wt_root = linked_worktree_root(cwd)
+        if wt_root is None:
+            return None
+        marker = _resolve_git_meta_path(_LANDED_MARKER_NAME, cwd=wt_root, timeout=3)
+        if marker is None:
+            return None
+        now_ts = time.time()
+        payload = {
+            "project_id": pid,
+            "commit_sha": sha,
+            "task_id": str(task_id or "").strip() or None,
+            "landed_at": _utc_now_iso(),
+            "landed_at_ts": now_ts,
+        }
+        atomic_write_json(marker, payload)
+        return marker
+    except Exception:
+        return None
+
+
+def read_landed_info(wt_path: Path, project_id: str) -> tuple[str | None, float | None]:
+    """Return `(commit_sha, landed_at_ts)` for a linked worktree, or `(None, None)`."""
+    from .workspace_guard import _resolve_git_meta_path
+
+    try:
+        marker = _resolve_git_meta_path(_LANDED_MARKER_NAME, cwd=wt_path, timeout=2)
+        if marker is None or not marker.is_file():
+            return None, None
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("project_id") != project_id:
+            return None, None
+        sha = str(data.get("commit_sha") or "").strip()
+        if not sha:
+            return None, None
+        raw_ts = data.get("landed_at_ts")
+        ts = float(raw_ts) if isinstance(raw_ts, (int, float)) else marker.stat().st_mtime
+        return sha, ts
+    except Exception:
+        return None, None
+
+
+def read_landed_commit(wt_path: Path, project_id: str) -> str | None:
+    """Return the recorded landed commit SHA for a linked worktree, or None."""
+    return read_landed_info(wt_path, project_id)[0]
+
+
+def stage_ignored_heavy_dirs(wt_path: Path, git) -> list[tuple[Path, Path]]:
+    """Atomically move Git-ignored heavy directories out of a clean worktree before removal.
+
+    This avoids `git worktree remove` timing out while unlinking tens of thousands of
+    ignored files (such as `.venv` or `node_modules`) while preserving Git's safety
+    checks for tracked/untracked files.
+    """
+    try:
+        status = git(wt_path, "--no-optional-locks", "status", "--porcelain", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if status.returncode != 0 or status.stdout.strip():
+        return []
+
+    staged: list[tuple[Path, Path]] = []
+    parent = wt_path.parent
+    for name in HEAVY_IGNORED_DIR_NAMES:
+        candidate = wt_path / name
+        try:
+            if not candidate.is_dir() or candidate.is_symlink():
+                continue
+            ignored = git(wt_path, "check-ignore", "-q", "--", name, timeout=5)
+            if ignored.returncode != 0:
+                continue
+            dest = parent / f"{TRASH_PREFIX}{uuid.uuid4().hex[:10]}-{name}"
+            os.rename(candidate, dest)
+            staged.append((candidate, dest))
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return staged
+
+
+def restore_staged_dirs(staged: list[tuple[Path, Path]]) -> None:
+    """Roll back staged ignored directories if `git worktree remove` fails."""
+    for original, dest in reversed(staged):
+        try:
+            if dest.exists() and not os.path.lexists(original) and original.parent.is_dir():
+                os.rename(dest, original)
+        except OSError:
+            pass
+
+
+def purge_staged_dirs(staged: list[tuple[Path, Path]]) -> int:
+    """Best-effort delete previously staged trash directories after Git removal succeeds."""
+    removed = 0
+    for _, dest in staged:
+        if safe_rmtree(dest):
+            removed += 1
+    return removed
+
+
+def cleanup_empty_worktree_parent(
+    wt_path: Path,
+    *,
+    mirror_root: Path,
+    configured_root: Path | None = None,
+) -> bool:
+    """Safely `rmdir` an immediately emptied single-level wrapper parent (never recursive)."""
+    try:
+        parent = wt_path.parent.resolve()
+    except OSError:
+        return False
+    protected = {
+        Path("/"),
+        mirror_root.resolve(),
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+        (Path(tempfile.gettempdir()) / "dcp-worktrees").resolve(),
+    }
+    if configured_root is not None:
+        try:
+            protected.add(configured_root.resolve())
+        except OSError:
+            pass
+    if parent in protected or parent == parent.parent or parent.name in _PROTECTED_PARENT_NAMES:
+        return False
+    if (parent / ".git").exists():
+        return False
+    try:
+        os.rmdir(parent)
+        return True
+    except OSError:
+        return False
+
+
+def configured_worktree_root(primary: Path, entry: dict[str, Any]) -> Path | None:
+    """Resolve the project's worktree parent root without mutating the filesystem."""
+    from . import worktree_env
+    from .workspace_guard import read_local_dcp_file
+
+    try:
+        parent, _ = worktree_env.configure(primary, read_local_dcp_file(primary), entry, None, False)
+        return parent
+    except (ValueError, OSError):
+        return None
+
+
+def sweep_orphan_worktree_dirs(
+    project_id: str,
+    primary: Path,
+    entry: dict[str, Any],
+    registered_paths: set[Path],
+    *,
+    apply: bool,
+    orphan_min_age_seconds: float = DEFAULT_ORPHAN_MIN_AGE_SECONDS,
+    trash_min_age_seconds: float = DEFAULT_TRASH_MIN_AGE_SECONDS,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Identify (and on `--apply`, remove) stale orphan/trash directories under the worktree root."""
+    from .workspace_guard import _safe_filename
+
+    root = configured_worktree_root(primary, entry)
+    if root is None or not root.is_dir():
+        return {"root": str(root) if root else None, "candidates": [], "removed_count": 0}
+
+    cur_now = time.time() if now is None else now
+    prefix = f"{_safe_filename(project_id)}-"
+    candidates: list[dict[str, Any]] = []
+    removed = 0
+
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return {"root": str(root), "candidates": [], "removed_count": 0}
+
+    for child in children:
+        if child.is_symlink() or not child.is_dir():
+            continue
+        name = child.name
+        is_trash = name.startswith(TRASH_PREFIX)
+        is_project_orphan = name.startswith(prefix)
+        if not (is_trash or is_project_orphan):
+            continue
+        try:
+            resolved = child.resolve()
+        except OSError:
+            resolved = child
+        if resolved in registered_paths:
+            continue
+        if not is_trash and (resolved / ".git").exists():
+            continue
+        try:
+            age_seconds = max(0.0, cur_now - resolved.stat().st_mtime)
+        except OSError:
+            continue
+        min_age = trash_min_age_seconds if is_trash else orphan_min_age_seconds
+        if age_seconds < min_age:
+            continue
+        kind = "trash" if is_trash else "orphan"
+        did_remove = False
+        if apply:
+            did_remove = safe_rmtree(resolved)
+            if did_remove:
+                removed += 1
+        candidates.append(
+            {
+                "path": str(resolved),
+                "kind": kind,
+                "age_seconds": round(age_seconds, 1),
+                "removed": did_remove,
+            }
+        )
+
+    return {"root": str(root), "candidates": candidates, "removed_count": removed}
+
+
+def parse_landed_grace_seconds(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get("DCP_WORKTREE_LANDED_GRACE_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS
+
+
+def _parse_auto_gc_interval(explicit: float | None) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get("DCP_AUTO_WORKTREE_GC_INTERVAL_SECONDS", "").strip().lower()
+    if not raw:
+        return DEFAULT_AUTO_GC_INTERVAL_SECONDS
+    if raw in ("0", "false", "off", "no", "disabled"):
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_AUTO_GC_INTERVAL_SECONDS
+
+
+def maybe_auto_gc_worktrees(
+    *,
+    registry_path: Path | None = None,
+    interval_seconds: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Run throttled, non-blocking, safe worktree GC across registered mirrors."""
+    from .workspace_guard import _append_guard_log, atomic_write_json, gc_worktrees, guard_state_dir
+
+    interval = _parse_auto_gc_interval(interval_seconds)
+    if interval <= 0:
+        return {"status": "disabled"}
+
+    state_dir = guard_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "auto-worktree-gc.lock"
+    stamp_path = state_dir / "auto-worktree-gc.json"
+    cur_now = time.time() if now is None else now
+
+    with lock_path.open("a+b") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "skipped_locked"}
+        try:
+            if stamp_path.is_file():
+                try:
+                    prev = json.loads(stamp_path.read_text(encoding="utf-8"))
+                    last_run = float(prev.get("last_run_at") or 0.0) if isinstance(prev, dict) else 0.0
+                except (OSError, ValueError, TypeError):
+                    last_run = 0.0
+                if cur_now - last_run < interval:
+                    return {
+                        "status": "throttled",
+                        "next_due_in_seconds": round(interval - (cur_now - last_run), 1),
+                    }
+
+            report = gc_worktrees(
+                apply=True,
+                registry_path=registry_path,
+                landed_grace_seconds=DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS,
+            )
+            removed_wt = sum(int(p.get("removed_count") or 0) for p in report.get("projects") or [])
+            removed_orphans = sum(int(p.get("orphans_removed") or 0) for p in report.get("projects") or [])
+            summary = {
+                "status": "completed",
+                "last_run_at": cur_now,
+                "ran_at": _utc_now_iso(),
+                "projects_scanned": len(report.get("projects") or []),
+                "removed_worktrees": removed_wt,
+                "removed_orphans": removed_orphans,
+            }
+            atomic_write_json(stamp_path, summary)
+            if removed_wt or removed_orphans:
+                _append_guard_log(
+                    f"AUTO_GC: removed_worktrees={removed_wt} removed_orphans={removed_orphans}"
+                )
+            return summary
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def reclaim_landed_worktree(
+    project_id: str,
+    worktree_path: Path,
+    commit_sha: str,
+    *,
+    registry_path: Path | None = None,
+) -> dict[str, Any]:
+    """Mark a freshly landed worktree and run safe GC for that project."""
+    from .workspace_guard import gc_worktrees
+
+    marker = mark_landed_worktree(project_id, commit_sha, cwd=worktree_path)
+    report = gc_worktrees(project_id=project_id, apply=True, registry_path=registry_path)
+    projects = report.get("projects") or []
+    removed = 0
+    target_removed = False
+    resolved_target = str(worktree_path.expanduser().resolve())
+    for proj in projects:
+        removed += int(proj.get("removed_count") or 0)
+        for row in proj.get("linked_worktrees") or []:
+            if row.get("path") == resolved_target and row.get("removed"):
+                target_removed = True
+    return {
+        "marked": marker is not None,
+        "worktree_path": resolved_target,
+        "target_removed": target_removed,
+        "removed_count": removed,
+    }

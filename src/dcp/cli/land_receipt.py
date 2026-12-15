@@ -133,5 +133,15 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
         recovery = receipt.get("recovery") or {}
         return emit_error(state, recovery.get("next_action") or f"Delivery {state}",
                           next_action=receipt.get("next_action") or status, details=receipt)
+    if state == "succeeded":
+        from .worktree_gc import mark_landed_worktree
+
+        landed_sha = (
+            (op.get("payload") or {}).get("commit_sha")
+            or (op.get("result") or {}).get("commit_sha")
+            or getattr(args, "commit", None)
+        )
+        if landed_sha:
+            mark_landed_worktree(pid, str(landed_sha), task_id=getattr(args, "task_id", None))
     emit(receipt)
     return 0

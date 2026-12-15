@@ -174,6 +174,13 @@ def run(args, client, emit):
             check("project_delivery", False, str(exc))
     report = {"ok": all(c["ok"] for c in checks), "checks": checks, "target": target,
               "warnings": [c["detail"] for c in checks if not c["ok"]]}
+    from .storage_health import inspect_local_storage
+
+    reg_path = getattr(args, "mirrors_file", None)
+    storage = inspect_local_storage(inspect_mirrors_health(registry_path=reg_path), registry_path=reg_path)
+    report["local_storage"] = storage
+    if storage["warnings"]:
+        report["advisories"] = storage["warnings"]
     watch = _task_watch_health(config_path=args.config, core_url=args.core_url, token_env=args.token_env)
     if watch["bound"]:
         report["task_watch"] = watch

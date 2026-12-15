@@ -689,8 +689,12 @@ def sync_mirrors(
     config_path: Path | None = None,
     core_url: str | None = None,
     token_env: str | None = None,
+    land_worktree: str | None = None,
+    land_commit: str | None = None,
+    auto_gc: bool | None = None,
 ) -> dict[str, Any]:
     projects = load_mirrors_registry(registry_path)
+    landed_marked = False
     if project_id:
         entry = projects.get(project_id)
         if entry is None:
@@ -703,6 +707,7 @@ def sync_mirrors(
                     }
                 ],
             }
+        term_state: str | None = None
         if wait_operation_id:
             origin, token = read_client_origin_and_token(
                 config_path=config_path, core_url=core_url, token_env=token_env
@@ -726,16 +731,27 @@ def sync_mirrors(
                             }
                         ],
                     }
+        if land_worktree and land_commit and (not wait_operation_id or term_state == "succeeded"):
+            from .worktree_gc import mark_landed_worktree
+
+            landed_marked = mark_landed_worktree(project_id, land_commit, cwd=Path(land_worktree)) is not None
         targets = [entry]
     else:
         targets = [projects[pid] for pid in sorted(projects)]
 
     results = [sync_mirror_entry(e, force_enabled=False) for e in targets]
-    return {
+    payload: dict[str, Any] = {
         "registry_path": str(mirrors_registry_path(registry_path)),
         "synced_all": bool(sync_all or not project_id),
         "results": results,
     }
+    if landed_marked:
+        payload["landed_worktree_marked"] = True
+    if bool(sync_all) and auto_gc is not False:
+        from .worktree_gc import maybe_auto_gc_worktrees
+
+        payload["auto_worktree_gc"] = maybe_auto_gc_worktrees(registry_path=registry_path)
+    return payload
 
 
 def trigger_background_mirror_sync(
@@ -747,6 +763,8 @@ def trigger_background_mirror_sync(
     core_url: str | None = None,
     token_env: str | None = None,
     registry_path: Path | None = None,
+    land_worktree: Path | str | None = None,
+    land_commit: str | None = None,
 ) -> bool:
     """Spawn a detached non-blocking `dcp mirror sync --project <id> --quiet` after `dcp land`."""
     if os.environ.get("DCP_NO_AUTO_MIRROR_SYNC", "").strip().lower() in ("1", "true", "yes"):
@@ -766,6 +784,13 @@ def trigger_background_mirror_sync(
     cmd.extend(["mirror", "sync", "--project", project_id, "--quiet"])
     if operation_id and str(operation_state or "").strip().lower() in ("queued", "running"):
         cmd.extend(["--wait-op", str(operation_id)])
+    eff_wt = Path(land_worktree).expanduser().resolve() if land_worktree else None
+    if eff_wt is None and land_commit:
+        from .worktree_gc import linked_worktree_root
+
+        eff_wt = linked_worktree_root()
+    if eff_wt is not None and land_commit:
+        cmd.extend(["--land-worktree", str(eff_wt), "--land-commit", str(land_commit)])
 
     try:
         subprocess.Popen(
@@ -2147,8 +2172,13 @@ def gc_worktrees(
     force: bool = False,
     registry_path: Path | None = None,
     cwd: Path | None = None,
+    landed_grace_seconds: float | None = None,
+    prune_orphans: bool = True,
 ) -> dict[str, Any]:
-    from . import worktree_hooks
+    import time
+    from . import worktree_gc, worktree_hooks
+
+    eff_landed_grace = worktree_gc.parse_landed_grace_seconds(landed_grace_seconds)
 
     projects = load_mirrors_registry(registry_path)
     if project_id:
@@ -2160,6 +2190,7 @@ def gc_worktrees(
         targets = [projects[pid] for pid in sorted(projects)]
 
     cur_cwd = (cwd or Path.cwd()).resolve()
+    now_ts = time.time()
     project_reports: list[dict[str, Any]] = []
 
     for entry in targets:
@@ -2171,6 +2202,7 @@ def gc_worktrees(
             continue
 
         mirror_resolved = mirror_dir.resolve()
+        configured_root = worktree_gc.configured_worktree_root(mirror_resolved, entry)
         # Count prunable entries before lossless prune
         before_list = _parse_worktree_porcelain(
             _git_text(mirror_resolved, "worktree", "list", "--porcelain", timeout=10).stdout
@@ -2228,13 +2260,21 @@ def gc_worktrees(
                         except ValueError:
                             behind_count = None
 
+            landed_sha, landed_ts = (
+                worktree_gc.read_landed_info(wt_resolved, pid) if (exists and not broken_git and wt_head) else (None, None)
+            )
+            landed_exact_head = bool(landed_sha and wt_head and landed_sha == wt_head)
+            landed_ready = landed_exact_head and (
+                eff_landed_grace <= 0 or (now_ts - (landed_ts or 0.0)) >= eff_landed_grace
+            )
+
             is_current_cwd = cur_cwd == wt_resolved or wt_resolved in cur_cwd.parents
             locked = bool(item.get("locked", False))
             retain_reason = ""
-            if not item.get("branch") and not merged:
+            if not item.get("branch") and not merged and not landed_exact_head:
                 retain_reason = _detached_head_retain_reason(mirror_resolved, wt_head)
             stale = behind_count is not None and behind_count >= stale_commits
-            eligible = merged or (stale and not retain_reason)
+            eligible = merged or landed_ready or (stale and not retain_reason)
 
             removable = (
                 exists
@@ -2249,6 +2289,7 @@ def gc_worktrees(
             lifecycle = worktree_hooks.collect(
                 mirror_resolved, wt_resolved, pid, branch, slots.get(str(wt_resolved)),
                 remove=apply and removable, enabled=hooks, force=force, git=_git_text,
+                configured_root=configured_root,
             )
             wt_reports.append(
                 {
@@ -2258,6 +2299,7 @@ def gc_worktrees(
                     "behind_count": behind_count,
                     "dirty_files": dirty_count,
                     "merged_into_main": merged,
+                    "landed_exact_head": landed_exact_head,
                     "locked": locked,
                     "broken_git": broken_git,
                     "is_current_cwd": is_current_cwd,
@@ -2267,6 +2309,12 @@ def gc_worktrees(
                 }
             )
 
+        registered_paths = {mirror_resolved, *(Path(row["path"]) for row in wt_reports if not row["removed"])}
+        orphans = (
+            worktree_gc.sweep_orphan_worktree_dirs(pid, mirror_resolved, entry, registered_paths, apply=apply)
+            if prune_orphans
+            else {"root": str(configured_root) if configured_root else None, "candidates": [], "removed_count": 0}
+        )
         project_reports.append(
             {
                 "project_id": pid,
@@ -2276,6 +2324,8 @@ def gc_worktrees(
                 "pruned_dead_metadata": prunable_before if apply else 0,
                 "linked_worktrees": wt_reports,
                 "removed_count": sum(row["removed"] for row in wt_reports),
+                "orphan_candidates": orphans["candidates"],
+                "orphans_removed": orphans["removed_count"],
                 "dry_run": not apply,
             }
         )
@@ -2391,6 +2441,9 @@ def run_doctor(
     if health["bound"] and (not health["config_resolved"] or health["consecutive_failures"] or health["stale"]):
         warnings.append("Current worktree task-watch binding needs attention. See task_watch diagnostics.")
     client_cfg = _watch_config_path(config_path)
+    from .storage_health import inspect_local_storage
+
+    storage = inspect_local_storage(mirrors, registry_path=registry_path)
     return {
         "ok": len(warnings) == 0,
         "registry_path": str(reg_file),
@@ -2399,5 +2452,6 @@ def run_doctor(
         "daemon": daemon,
         "hooks": hooks,
         "task_watch": health,
+        "storage": storage,
         "warnings": warnings,
     }
