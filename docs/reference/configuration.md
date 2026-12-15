@@ -110,7 +110,8 @@ Add an optional `[worktree]` table to the **primary checkout's** `.dcp.toml`. Bo
 [worktree]
 root_dir = ".worktrees"
 copy_paths = [".env.local", "fixtures/local"]
-cow_clone_paths = [".venv", "node_modules"]
+cow_clone_paths = ["node_modules"]
+python_venv = ".venv"
 cow_fallback = "skip"
 shared_readonly_paths = ["datasets/reference"]
 ```
@@ -130,7 +131,9 @@ Each list defaults to empty. Paths are literal and relative to the primary check
 - `cow_clone_paths` requests copy-on-write clones using `cp -cR` on macOS after a same-volume clone check, or `cp -a --reflink=always` on Linux. If cloning fails, `"skip"` records a warning in `hydration.skipped`. Set `cow_fallback = "copy"` to allow a full independent copy. DCP never substitutes a link to a writable dependency directory.
 - `shared_readonly_paths` creates links only to existing files or trees that are already read-only throughout and contain no symlinks. DCP checks permissions at creation and leaves the source unchanged. Keep these sources read-only for the lifetime of the worktree.
 
-DCP skips missing sources, existing destinations, paths tracked in either checkout, directories containing tracked files, and unsafe entries. Absolute hydration paths, parent traversal, `.git` components and symlinks along a declared path are forbidden. A copied or cloned tree may contain relative symlinks only if they stay within that tree. An external interpreter link in a virtual environment, for example, causes DCP to skip that environment.
+DCP skips missing sources, existing destinations, paths tracked in either checkout, directories containing tracked files, and unsafe entries. Absolute hydration paths, parent traversal, `.git` components and symlinks along a declared path are forbidden. A copied or cloned tree may contain relative symlinks only if they stay within that tree. An external interpreter link in a virtual environment, for example, causes generic `cow_clone_paths` to skip that environment.
+
+Use `python_venv = ".venv"` instead to hydrate a PEP 405 Python virtual environment. DCP verifies `pyvenv.cfg`, allows external symlinks only for `bin/python*` (or `Scripts/python*`) binaries owned by `pyvenv.cfg`'s `home` directory, clones via strict copy-on-write (respecting `cow_fallback`), and atomically relocates `bin/*` shebangs, activate scripts, editable `.pth`/`.egg-link`/`__editable__*.py` entries and editable `direct_url.json` URLs to the new worktree without mutating the primary checkout. The hydration receipt reports relocated counts and `lockfiles_changed` whenever dependency manifests differ between the primary checkout and the new worktree.
 
 ### Machine-local worktree hooks and ports
 

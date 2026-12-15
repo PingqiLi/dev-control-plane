@@ -52,6 +52,11 @@ def configure(primary: Path, document: dict, mirror: dict, explicit: Path | None
         items = settings.get(key, [])
         if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
             raise ValueError(f"worktree.{key} must be an array of paths")
+    venv_path = settings.get("python_venv")
+    if venv_path is not None:
+        if not isinstance(venv_path, str):
+            raise ValueError("worktree.python_venv must be a repository-relative path string")
+        _relative(venv_path)
     return parent, settings
 
 
@@ -196,4 +201,24 @@ def hydrate(primary: Path, worktree: Path, settings: dict | None, git) -> dict[s
                 result["skipped"].append({"path": raw, "reason": str(exc)})
             else:
                 result[outcome].append(raw)
+    venv_raw = settings.get("python_venv")
+    if venv_raw is not None:
+        from .worktree_venv import hydrate_python_venv
+
+        try:
+            venv_info = hydrate_python_venv(
+                primary,
+                worktree,
+                venv_raw,
+                cow_fallback=settings.get("cow_fallback", "skip"),
+                git=git,
+                relative_fn=_relative,
+                internal_link_fn=_internal_link,
+                clone_fn=_clone,
+            )
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            result["skipped"].append({"path": venv_raw, "reason": str(exc)})
+        else:
+            result[venv_info["outcome"]].append(venv_raw)
+            result["python_venv"] = venv_info
     return result
