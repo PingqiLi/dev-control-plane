@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,7 @@ import tempfile
 from typing import Any
 
 _MAX_TEXT_RELOCATE_BYTES = 512 * 1024
+_MAX_SHEBANG_BYTES = 120
 _ACTIVATE_NAMES = frozenset({"activate", "activate.csh", "activate.fish", "activate.nu", "activate.ps1"})
 _LOCKFILE_CANDIDATES: tuple[str, ...] = (
     "uv.lock",
@@ -30,6 +32,30 @@ _LOCKFILE_CANDIDATES: tuple[str, ...] = (
     "pdm.lock",
     "requirements.txt",
 )
+
+
+def _broad_forbidden_homes() -> set[Path]:
+    roots = [
+        Path("/"),
+        Path("/usr"),
+        Path("/usr/bin"),
+        Path("/bin"),
+        Path("/opt"),
+        Path("/sbin"),
+        Path("/usr/sbin"),
+    ]
+    try:
+        roots.append(Path.home())
+    except RuntimeError:
+        pass
+    out: set[Path] = set()
+    for p in roots:
+        out.add(p)
+        try:
+            out.add(p.resolve())
+        except OSError:
+            pass
+    return out
 
 
 def _parse_pyvenv_home(venv_root: Path) -> tuple[Path, Path]:
@@ -53,7 +79,34 @@ def _parse_pyvenv_home(venv_root: Path) -> tuple[Path, Path]:
         raise ValueError(f"pyvenv.cfg 'home' does not exist: {home_raw}") from exc
     if not resolved.is_dir():
         raise ValueError("pyvenv.cfg 'home' must be a directory")
+    forbidden = _broad_forbidden_homes()
+    if raw_path in forbidden or resolved in forbidden:
+        raise ValueError(f"pyvenv.cfg 'home' cannot be a broad system or user root directory: {home_raw}")
     return raw_path, resolved
+
+
+def _is_python_binary_name(name: str) -> bool:
+    return name.lower().startswith("python")
+
+
+def _home_python_targets(home_raw: Path, home_resolved: Path) -> frozenset[Path]:
+    targets: set[Path] = set()
+    for base in (home_raw, home_resolved):
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not _is_python_binary_name(entry.name):
+                continue
+            try:
+                target = entry.resolve(strict=True)
+                info = target.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and os.access(target, os.X_OK) and _is_python_binary_name(target.name):
+                targets.add(target)
+    return frozenset(targets)
 
 
 def _is_trusted_interpreter_symlink(
@@ -62,6 +115,8 @@ def _is_trusted_interpreter_symlink(
     primary: Path,
     home_raw: Path,
     home_resolved: Path,
+    *,
+    home_targets: frozenset[Path] | None = None,
 ) -> bool:
     try:
         rel = item.relative_to(source)
@@ -69,34 +124,38 @@ def _is_trusted_interpreter_symlink(
         return False
     if len(rel.parts) != 2 or rel.parts[0] not in ("bin", "Scripts"):
         return False
-    if not rel.parts[1].lower().startswith("python"):
+    if not _is_python_binary_name(rel.parts[1]):
         return False
     try:
         raw_target = item.readlink()
         resolved = item.resolve(strict=True)
     except OSError:
         return False
+    if not raw_target.is_absolute():
+        if ".." in raw_target.parts:
+            return False
+        normalized = Path(os.path.normpath(str(item.parent / raw_target)))
+        if normalized.parent != item.parent:
+            return False
     if resolved.is_relative_to(primary):
         return False
     info = resolved.stat()
     if not stat.S_ISREG(info.st_mode) or not os.access(resolved, os.X_OK):
         return False
+    if not _is_python_binary_name(resolved.name):
+        return False
     if resolved.is_relative_to(home_resolved):
         return True
-    # Handle toolchain wrapper directories (e.g. Homebrew opt/python@3.x/bin symlinks).
-    candidate_in_home = home_raw / raw_target.name
-    try:
-        if candidate_in_home.resolve(strict=True) == resolved:
-            return True
-    except OSError:
-        pass
-    return raw_target.is_absolute() and raw_target.parent == home_raw
+    # Handle toolchain wrapper directories and relative bin/ chains (e.g. Homebrew / uv).
+    eff_targets = _home_python_targets(home_raw, home_resolved) if home_targets is None else home_targets
+    return resolved in eff_targets
 
 
 def _check_venv_tree(source: Path, primary: Path, internal_link_fn) -> None:
     home_raw, home_resolved = _parse_pyvenv_home(source)
     if home_resolved.is_relative_to(primary):
         raise ValueError("pyvenv.cfg 'home' cannot reside inside the primary checkout")
+    home_targets = _home_python_targets(home_raw, home_resolved)
     device = source.lstat().st_dev
     pending = [source]
     while pending:
@@ -107,7 +166,14 @@ def _check_venv_tree(source: Path, primary: Path, internal_link_fn) -> None:
         if stat.S_ISLNK(info.st_mode):
             if internal_link_fn(item, source):
                 continue
-            if _is_trusted_interpreter_symlink(item, source, primary, home_raw, home_resolved):
+            if _is_trusted_interpreter_symlink(
+                item,
+                source,
+                primary,
+                home_raw,
+                home_resolved,
+                home_targets=home_targets,
+            ):
                 continue
             raise ValueError(f"unsafe symlink in python_venv: {item.relative_to(source)}")
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
@@ -132,11 +198,59 @@ def _atomic_replace_bytes(path: Path, data: bytes, mode: int) -> None:
         raise
 
 
+def _posix_single_quote_escape(raw: bytes) -> bytes:
+    """Escape single quotes inside a POSIX sh single-quoted string without emitting `'''`."""
+    return raw.replace(b"'", b"'\"'\"'")
+
+
+def _rewrite_shebang_script(data: bytes, old_candidates: list[bytes], new_b: bytes) -> bytes | None:
+    first_nl = data.find(b"\n")
+    head = data if first_nl == -1 else data[: first_nl + 1]
+    rest = b"" if first_nl == -1 else data[first_nl + 1 :]
+    for old_b in old_candidates:
+        if old_b in head:
+            replaced_head = head.replace(old_b, new_b)
+            body = head[2:].lstrip(b" \t").rstrip(b"\r\n")
+            needs_wrapper = (
+                b" " in new_b
+                or b"\t" in new_b
+                or len(replaced_head.rstrip(b"\r\n")) > _MAX_SHEBANG_BYTES
+            )
+            if needs_wrapper and body.startswith(old_b):
+                after_old = body[len(old_b) :]
+                parts = after_old.split(None, 1)
+                interp_suffix = parts[0] if parts else b""
+                extra_args = parts[1] if len(parts) > 1 else b""
+                interp_bytes = new_b + interp_suffix
+                arg_suffix = (b" " + extra_args) if extra_args else b""
+                wrapper = (
+                    b"#!/bin/sh\n"
+                    b"'''exec' '" + _posix_single_quote_escape(interp_bytes) + b"'" + arg_suffix + b' "$0" "$@"\n'
+                    b"' '''\n"
+                )
+                return wrapper + rest
+            return replaced_head + rest
+    if rest.startswith(b"'''exec'"):
+        second_nl = rest.find(b"\n")
+        if second_nl != -1:
+            exec_line = rest[: second_nl + 1]
+            for old_b in old_candidates:
+                if old_b in exec_line:
+                    return head + exec_line.replace(old_b, _posix_single_quote_escape(new_b)) + rest[second_nl + 1 :]
+    return None
+
+
 def _relocate_bin_scripts(staged: Path, primary_venv: Path, dest_venv: Path) -> int:
-    old_b = os.fsencode(primary_venv)
     new_b = os.fsencode(dest_venv)
-    if old_b == new_b:
+    old_candidates: list[bytes] = []
+    for candidate in (primary_venv, primary_venv.resolve()):
+        cand_b = os.fsencode(candidate)
+        if cand_b != new_b and cand_b not in old_candidates:
+            old_candidates.append(cand_b)
+    if not old_candidates:
         return 0
+    old_candidates.sort(key=len, reverse=True)
+    probe_window = max(512, len(old_candidates[0]) + 256)
     changed = 0
     for dirname in ("bin", "Scripts"):
         bin_dir = staged / dirname
@@ -153,22 +267,15 @@ def _relocate_bin_scripts(staged: Path, primary_venv: Path, dest_venv: Path) -> 
             if b"\x00" in data[:4096]:
                 continue
             updated: bytes | None = None
-            if entry.name in _ACTIVATE_NAMES and old_b in data:
-                updated = data.replace(old_b, new_b)
-            elif data.startswith(b"#!") and old_b in data[:512]:
-                first_nl = data.find(b"\n")
-                if first_nl == -1:
-                    updated = data.replace(old_b, new_b)
-                else:
-                    head = data[: first_nl + 1]
-                    rest = data[first_nl + 1 :]
-                    # Handle Python's `#!/bin/sh\n'''exec' '/abs/venv/bin/python' ...` wrapper too.
-                    if old_b in head:
-                        updated = head.replace(old_b, new_b) + rest
-                    elif rest.startswith(b"'''exec'") and old_b in rest[:512]:
-                        second_nl = rest.find(b"\n")
-                        if second_nl != -1:
-                            updated = head + rest[: second_nl + 1].replace(old_b, new_b) + rest[second_nl + 1 :]
+            if entry.name in _ACTIVATE_NAMES:
+                cur = data
+                for old_b in old_candidates:
+                    if old_b in cur:
+                        cur = cur.replace(old_b, new_b)
+                if cur != data:
+                    updated = cur
+            elif data.startswith(b"#!") and any(old_b in data[:probe_window] for old_b in old_candidates):
+                updated = _rewrite_shebang_script(data, old_candidates, new_b)
             if updated is not None and updated != data:
                 _atomic_replace_bytes(entry, updated, info.st_mode)
                 changed += 1
@@ -203,12 +310,30 @@ def _relocate_path_string(raw: str, old_prefix: str, new_prefix: str) -> str | N
     return None
 
 
+def _replace_path_prefix_boundary(text: str, old_prefix: str, new_prefix: str) -> str:
+    """Replace `old_prefix` only on path boundaries (followed by `/`, `\\`, quote, newline, or EOF)."""
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9._/\\-])" + re.escape(old_prefix) + r"(?=[/\\'\"\r\n]|$)"
+    )
+    return pattern.sub(lambda _m: new_prefix, text)
+
+
 def _relocate_site_packages(staged: Path, primary: Path, worktree: Path) -> int:
-    old_prefix = str(primary.resolve())
     new_prefix = str(worktree.resolve())
-    if old_prefix == new_prefix:
+    old_prefixes: list[str] = []
+    old_uris: list[str] = []
+    for candidate in (primary, primary.resolve()):
+        pref = str(candidate)
+        if pref != new_prefix and pref not in old_prefixes:
+            old_prefixes.append(pref)
+        if candidate.is_absolute():
+            uri = candidate.as_uri().rstrip("/")
+            if uri not in old_uris:
+                old_uris.append(uri)
+    if not old_prefixes:
         return 0
-    old_uri = primary.resolve().as_uri().rstrip("/")
+    old_prefixes.sort(key=len, reverse=True)
+    old_uris.sort(key=len, reverse=True)
     new_uri = worktree.resolve().as_uri().rstrip("/")
     changed = 0
 
@@ -227,7 +352,11 @@ def _relocate_site_packages(staged: Path, primary: Path, worktree: Path) -> int:
                     for line in lines:
                         stripped = line.rstrip("\r\n")
                         ending = line[len(stripped) :]
-                        mapped = _relocate_path_string(stripped, old_prefix, new_prefix)
+                        mapped = None
+                        for old_prefix in old_prefixes:
+                            mapped = _relocate_path_string(stripped, old_prefix, new_prefix)
+                            if mapped is not None:
+                                break
                         if mapped is not None:
                             new_lines.append(mapped + ending)
                             dirty = True
@@ -242,15 +371,17 @@ def _relocate_site_packages(staged: Path, primary: Path, worktree: Path) -> int:
                         changed += 1
                 elif entry.name.startswith("__editable__") and entry.suffix == ".py":
                     text = entry.read_text(encoding="utf-8", errors="surrogateescape")
-                    if old_prefix in text:
-                        updated = text.replace(old_prefix, new_prefix)
-                        if updated != text:
-                            _atomic_replace_bytes(
-                                entry,
-                                updated.encode("utf-8", errors="surrogateescape"),
-                                info.st_mode,
-                            )
-                            changed += 1
+                    updated = text
+                    for old_prefix in old_prefixes:
+                        if old_prefix in updated:
+                            updated = _replace_path_prefix_boundary(updated, old_prefix, new_prefix)
+                    if updated != text:
+                        _atomic_replace_bytes(
+                            entry,
+                            updated.encode("utf-8", errors="surrogateescape"),
+                            info.st_mode,
+                        )
+                        changed += 1
             elif stat.S_ISDIR(info.st_mode) and entry.name.endswith(".dist-info"):
                 direct_url = entry / "direct_url.json"
                 try:
@@ -267,14 +398,17 @@ def _relocate_site_packages(staged: Path, primary: Path, worktree: Path) -> int:
                     continue
                 url = doc.get("url")
                 editable = isinstance(doc.get("dir_info"), dict) and doc["dir_info"].get("editable") is True
-                if editable and isinstance(url, str) and (url == old_uri or url.startswith(old_uri + "/")):
-                    doc["url"] = new_uri + url[len(old_uri) :]
-                    _atomic_replace_bytes(
-                        direct_url,
-                        (json.dumps(doc, ensure_ascii=False) + "\n").encode("utf-8"),
-                        dinfo.st_mode,
-                    )
-                    changed += 1
+                if editable and isinstance(url, str):
+                    for old_uri in old_uris:
+                        if url == old_uri or url.startswith(old_uri + "/"):
+                            doc["url"] = new_uri + url[len(old_uri) :]
+                            _atomic_replace_bytes(
+                                direct_url,
+                                (json.dumps(doc, ensure_ascii=False) + "\n").encode("utf-8"),
+                                dinfo.st_mode,
+                            )
+                            changed += 1
+                            break
     return changed
 
 
@@ -337,7 +471,7 @@ def hydrate_python_venv(
     if not source.exists():
         raise ValueError("source does not exist")
 
-    _check_venv_tree(source, primary.resolve(), internal_link_fn)
+    _check_venv_tree(source.resolve(), primary.resolve(), internal_link_fn)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".dcp-hydrate-venv-") as tmp:
@@ -353,8 +487,8 @@ def hydrate_python_venv(
         else:
             outcome = "cow_cloned"
 
-        scripts_relocated = _relocate_bin_scripts(staged, source.resolve(), dest.resolve())
-        editable_relocated = _relocate_site_packages(staged, primary.resolve(), worktree.resolve())
+        scripts_relocated = _relocate_bin_scripts(staged, source, dest.resolve())
+        editable_relocated = _relocate_site_packages(staged, primary, worktree.resolve())
         if os.path.lexists(dest):
             raise ValueError("destination already exists")
         staged.rename(dest)

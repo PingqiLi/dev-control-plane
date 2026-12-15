@@ -133,9 +133,10 @@ def inspect_local_storage(
             continue
         wt_count = int(item.get("worktree_count") or 0)
         prunable = int(item.get("prunable_worktrees") or 0)
-        mirror_path = Path(str(item.get("mirror_repo_path") or "")).expanduser()
+        raw_mirror = str(item.get("mirror_repo_path") or "").strip()
+        mirror_path = Path(raw_mirror).expanduser() if raw_mirror else None
         entry = registry.get(pid, item)
-        wt_root = configured_worktree_root(mirror_path, entry) if mirror_path.is_dir() else None
+        wt_root = configured_worktree_root(mirror_path, entry) if (mirror_path is not None and mirror_path.is_dir()) else None
         orphans, trash = _count_root_orphans(wt_root, f"{_safe_filename(pid)}-")
         row = {
             "project_id": pid,
@@ -176,7 +177,7 @@ def inspect_local_storage(
             if pack_count >= eff_warn_packs:
                 warnings.append(
                     f"Local daemon repo {child} has {pack_count} Git packfiles (>= {eff_warn_packs}). "
-                    f"Run `git -C {child} gc --prune=now` to compact objects."
+                    "Run `dcp mirror gc` to compact local daemon repositories safely."
                 )
 
     return {

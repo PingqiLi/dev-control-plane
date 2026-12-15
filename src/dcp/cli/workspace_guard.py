@@ -316,6 +316,30 @@ def _primary_repo_from_git_file(dot_git_file: Path) -> Path | None:
     return None
 
 
+def _parse_positive_int(raw: Any, default: int) -> int:
+    if isinstance(raw, bool):
+        return default
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+@contextmanager
+def _mirrors_registry_lock(path: Path | None = None) -> Iterator[None]:
+    import fcntl
+
+    reg_path = mirrors_registry_path(path)
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = reg_path.parent / f".{reg_path.name}.lock"
+    with lock_path.open("a+b") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def load_mirrors_registry(path: Path | None = None) -> dict[str, dict[str, Any]]:
     reg_path = mirrors_registry_path(path)
     if not reg_path.is_file():
@@ -342,7 +366,9 @@ def load_mirrors_registry(path: Path | None = None) -> dict[str, dict[str, Any]]
             or DEFAULT_CANONICAL_REMOTE,
             "main_branch": str(entry.get("main_branch") or DEFAULT_MAIN_BRANCH).strip() or DEFAULT_MAIN_BRANCH,
             "guard_files": _normalize_guard_files(entry.get("guard_files")),
-            "behind_warn_commits": max(1, int(entry.get("behind_warn_commits", DEFAULT_BEHIND_WARN_COMMITS))),
+            "behind_warn_commits": _parse_positive_int(
+                entry.get("behind_warn_commits", DEFAULT_BEHIND_WARN_COMMITS), DEFAULT_BEHIND_WARN_COMMITS
+            ),
             "auto_ff_mirror": bool(entry.get("auto_ff_mirror", True)),
             "remote_urls": [
                 str(u).strip()
@@ -386,61 +412,63 @@ def register_local_mirror(
     primary_root, is_linked = resolve_primary_repo_root(resolved_input)
     target_root = resolved_input if (allow_linked_worktree and is_linked) else primary_root
 
-    projects = load_mirrors_registry(registry_path)
-    existing = projects.get(pid, {})
+    with _mirrors_registry_lock(registry_path):
+        projects = load_mirrors_registry(registry_path)
+        existing = projects.get(pid, {})
 
-    # If invoked from a linked worktree and we already have a registered primary mirror, keep it.
-    if is_linked and not allow_linked_worktree and existing.get("mirror_repo_path"):
-        existing_path = Path(existing["mirror_repo_path"])
-        if existing_path.exists():
-            target_root = existing_path.resolve()
+        # If invoked from a linked worktree and we already have a registered primary mirror, keep it.
+        if is_linked and not allow_linked_worktree and existing.get("mirror_repo_path"):
+            existing_path = Path(existing["mirror_repo_path"])
+            if existing_path.exists():
+                target_root = existing_path.resolve()
 
-    local_doc = read_local_dcp_file(target_root)
-    parsed_wg = parse_workspace_guard_config(
-        local_doc,
-        default_branch=main_branch or existing.get("main_branch"),
-    )
+        local_doc = read_local_dcp_file(target_root)
+        parsed_wg = parse_workspace_guard_config(
+            local_doc,
+            default_branch=main_branch or existing.get("main_branch"),
+        )
 
-    eff_remote = str(canonical_remote or "").strip() or resolve_canonical_remote(
-        target_root, raw_doc=local_doc, repo_path_hint=repo_path_hint
-    )
-    eff_branch = str(main_branch or "").strip() or parsed_wg["main_branch"]
-    eff_guard_files = (
-        _normalize_guard_files(guard_files) if guard_files is not None else parsed_wg["guard_files"]
-    )
-    eff_behind = (
-        max(1, int(behind_warn_commits))
-        if behind_warn_commits is not None
-        else parsed_wg["behind_warn_commits"]
-    )
-    eff_auto_ff = bool(auto_ff_mirror) if auto_ff_mirror is not None else parsed_wg["auto_ff_mirror"]
+        eff_remote = str(canonical_remote or "").strip() or resolve_canonical_remote(
+            target_root, raw_doc=local_doc, repo_path_hint=repo_path_hint
+        )
+        eff_branch = str(main_branch or "").strip() or parsed_wg["main_branch"]
+        eff_guard_files = (
+            _normalize_guard_files(guard_files) if guard_files is not None else parsed_wg["guard_files"]
+        )
+        eff_behind = (
+            max(1, int(behind_warn_commits))
+            if behind_warn_commits is not None
+            else parsed_wg["behind_warn_commits"]
+        )
+        eff_auto_ff = bool(auto_ff_mirror) if auto_ff_mirror is not None else parsed_wg["auto_ff_mirror"]
 
-    remotes = extract_git_remotes(target_root)
-    remote_urls = sorted({_normalize_repo_url(u) for u in remotes.values() if _normalize_repo_url(u)})
+        remotes = extract_git_remotes(target_root)
+        remote_urls = sorted({_normalize_repo_url(u) for u in remotes.values() if _normalize_repo_url(u)})
 
-    entry: dict[str, Any] = {
-        "project_id": pid,
-        "mirror_repo_path": str(target_root),
-        **({"worktree": existing["worktree"]} if "worktree" in existing else {}),
-        "canonical_remote": eff_remote,
-        "main_branch": eff_branch,
-        "guard_files": eff_guard_files,
-        "behind_warn_commits": eff_behind,
-        "auto_ff_mirror": eff_auto_ff,
-        "remote_urls": remote_urls,
-        "updated_at": _utc_now_iso(),
-    }
-    projects[pid] = entry
-    reg_file = save_mirrors_registry(projects, registry_path)
+        entry: dict[str, Any] = {
+            "project_id": pid,
+            "mirror_repo_path": str(target_root),
+            **({"worktree": existing["worktree"]} if "worktree" in existing else {}),
+            "canonical_remote": eff_remote,
+            "main_branch": eff_branch,
+            "guard_files": eff_guard_files,
+            "behind_warn_commits": eff_behind,
+            "auto_ff_mirror": eff_auto_ff,
+            "remote_urls": remote_urls,
+            "updated_at": _utc_now_iso(),
+        }
+        projects[pid] = entry
+        reg_file = save_mirrors_registry(projects, registry_path)
     return {"registry_path": str(reg_file), "mirror": entry, "linked_worktree_resolved": is_linked}
 
 
 def unregister_local_mirror(project_id: str, *, registry_path: Path | None = None) -> dict[str, Any]:
     pid = str(project_id or "").strip()
-    projects = load_mirrors_registry(registry_path)
-    existed = pid in projects
-    projects.pop(pid, None)
-    reg_file = save_mirrors_registry(projects, registry_path)
+    with _mirrors_registry_lock(registry_path):
+        projects = load_mirrors_registry(registry_path)
+        existed = pid in projects
+        projects.pop(pid, None)
+        reg_file = save_mirrors_registry(projects, registry_path)
     return {"registry_path": str(reg_file), "project_id": pid, "removed": existed}
 
 
@@ -646,8 +674,8 @@ def read_client_origin_and_token(
     token_env: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve the endpoint and credentials from explicit options or client configuration."""
-    if core_url and config_path is None:
-        return core_url.strip(), os.environ.get(token_env) if token_env else None
+    if core_url and str(core_url).strip():
+        return str(core_url).strip(), os.environ.get(token_env) if token_env else None
     config = _watch_config_path(config_path)
     if not config.is_file() or config.stat().st_size > 256 * 1024:
         return None, None
@@ -782,15 +810,22 @@ def trigger_background_mirror_sync(
     if token_env:
         cmd.extend(["--token-env", str(token_env)])
     cmd.extend(["mirror", "sync", "--project", project_id, "--quiet"])
-    if operation_id and str(operation_state or "").strip().lower() in ("queued", "running"):
+    norm_state = str(operation_state or "").strip().lower()
+    if operation_id and norm_state in ("queued", "running"):
         cmd.extend(["--wait-op", str(operation_id)])
-    eff_wt = Path(land_worktree).expanduser().resolve() if land_worktree else None
-    if eff_wt is None and land_commit:
-        from .worktree_gc import linked_worktree_root
+    allow_land_mark = (
+        norm_state == "succeeded"
+        or (norm_state in ("queued", "running") and bool(operation_id))
+        or (operation_state is None and not operation_id)
+    )
+    if allow_land_mark and land_commit:
+        eff_wt = Path(land_worktree).expanduser().resolve() if land_worktree else None
+        if eff_wt is None:
+            from .worktree_gc import linked_worktree_root
 
-        eff_wt = linked_worktree_root()
-    if eff_wt is not None and land_commit:
-        cmd.extend(["--land-worktree", str(eff_wt), "--land-commit", str(land_commit)])
+            eff_wt = linked_worktree_root()
+        if eff_wt is not None:
+            cmd.extend(["--land-worktree", str(eff_wt), "--land-commit", str(land_commit)])
 
     try:
         subprocess.Popen(
@@ -832,7 +867,6 @@ def install_mirror_daemon(
     load_service: bool = True,
 ) -> dict[str, Any]:
     import plistlib
-    import shlex
 
     interval = max(30, int(interval_seconds))
     plat = platform_override or sys.platform
@@ -907,7 +941,10 @@ def install_mirror_daemon(
     unit_dir = (systemd_user_dir or (Path.home() / ".config" / "systemd" / "user")).expanduser()
     service_path = unit_dir / SYSTEMD_SERVICE_NAME
     timer_path = unit_dir / SYSTEMD_TIMER_NAME
-    exec_start = " ".join(shlex.quote(arg) for arg in sync_argv)
+    exec_start = " ".join(
+        '"' + arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+        for arg in sync_argv
+    )
     service_content = (
         "[Unit]\n"
         "Description=DCP local main mirror safe fast-forward sync\n\n"
@@ -1757,7 +1794,6 @@ def evaluate_task_watch(
         if remind_cooldown_seconds is not None
         else (0.0 if cache_seconds == 0 else DEFAULT_TASK_WATCH_REMIND_COOLDOWN_SECONDS)
     )
-    deadline = time.monotonic() + timeout
     raw_cwd = payload.get("cwd")
     if not raw_cwd and isinstance(payload.get("workspacePaths"), list) and payload["workspacePaths"]:
         raw_cwd = payload["workspacePaths"][0]
@@ -1815,6 +1851,7 @@ def evaluate_task_watch(
             elif getattr(exc, "reason", None):
                 result["error"] += f" ({type(exc.reason).__name__})"
 
+    deadline = time.monotonic() + timeout
     worker = threading.Thread(target=fetch, daemon=True)
     worker.start()
     worker.join(max(0, deadline - time.monotonic()))
@@ -2126,41 +2163,33 @@ def create_worktree(
     eff_branch = str(branch or f"dcp/{slug}").strip()
     config = worktree_hooks.configure(pid, hooks)
     with ExitStack() as lifecycle:
-        with worktree_hooks.reserve(wt_path, name, config) as record:
-            add_res = _git_text(mirror_dir, "worktree", "add", "--no-track", "-b", eff_branch,
-                                str(wt_path), canonical_ref, timeout=30)
-            if add_res.returncode != 0:
-                raise RuntimeError(f"git worktree add failed: {(add_res.stderr or add_res.stdout).strip()}")
-            lifecycle.enter_context(worktree_hooks.checkout_lock(wt_path))
+        wt_created = False
+        try:
+            with worktree_hooks.reserve(wt_path, name, config) as record:
+                add_res = _git_text(mirror_dir, "worktree", "add", "--no-track", "-b", eff_branch,
+                                    str(wt_path), canonical_ref, timeout=30)
+                if add_res.returncode != 0:
+                    raise RuntimeError(f"git worktree add failed: {(add_res.stderr or add_res.stdout).strip()}")
+                wt_created = True
+                lifecycle.enter_context(worktree_hooks.checkout_lock(wt_path))
 
-        receipt = {
-            "project_id": pid,
-            "mirror_repo_path": str(mirror_dir),
-            "worktree_path": str(wt_path.resolve()),
-            "hydration": worktree_env.hydrate(primary, wt_path, settings, _git_bytes),
-            "branch": eff_branch,
-            "base_ref": canonical_ref,
-            "base_commit": base_sha,
-        }
+            receipt = {
+                "project_id": pid,
+                "mirror_repo_path": str(mirror_dir),
+                "worktree_path": str(wt_path.resolve()),
+                "hydration": worktree_env.hydrate(primary, wt_path, settings, _git_bytes),
+                "branch": eff_branch,
+                "base_ref": canonical_ref,
+                "base_commit": base_sha,
+            }
+        except Exception:
+            if wt_created:
+                lifecycle.close()
+                from .worktree_gc import rollback_failed_worktree_create
+
+                rollback_failed_worktree_create(mirror_dir, wt_path, eff_branch, _git_text)
+            raise
         return worktree_hooks.setup(receipt, record, config, hooks)
-
-
-def _detached_head_retain_reason(mirror: Path, head: str) -> str:
-    if not head:
-        return "Detached HEAD is missing; cannot verify a retained ref."
-    # Only branches, remote-tracking branches and tags count as retained refs.
-    try:
-        refs = _git_text(
-            mirror, "for-each-ref", "--contains", head, "--count=1", "--format=%(refname)",
-            "refs/heads", "refs/remotes", "refs/tags", timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return "Could not verify whether a retained ref contains the detached HEAD."
-    if refs.returncode != 0:
-        return "Could not verify whether a retained ref contains the detached HEAD."
-    if not refs.stdout.strip():
-        return "No retained ref contains the detached HEAD."
-    return ""
 
 
 def gc_worktrees(
@@ -2173,12 +2202,14 @@ def gc_worktrees(
     registry_path: Path | None = None,
     cwd: Path | None = None,
     landed_grace_seconds: float | None = None,
+    fresh_grace_seconds: float = 0.0,
     prune_orphans: bool = True,
 ) -> dict[str, Any]:
     import time
     from . import worktree_gc, worktree_hooks
 
     eff_landed_grace = worktree_gc.parse_landed_grace_seconds(landed_grace_seconds)
+    eff_fresh_grace = max(0.0, float(fresh_grace_seconds))
 
     projects = load_mirrors_registry(registry_path)
     if project_id:
@@ -2203,7 +2234,6 @@ def gc_worktrees(
 
         mirror_resolved = mirror_dir.resolve()
         configured_root = worktree_gc.configured_worktree_root(mirror_resolved, entry)
-        # Count prunable entries before lossless prune
         before_list = _parse_worktree_porcelain(
             _git_text(mirror_resolved, "worktree", "list", "--porcelain", timeout=10).stdout
         )
@@ -2221,97 +2251,21 @@ def gc_worktrees(
         wt_reports: list[dict[str, Any]] = []
 
         for item in after_list:
-            wt_p = Path(item["path"])
-            try:
-                wt_resolved = wt_p.resolve()
-            except OSError:
-                wt_resolved = wt_p
-            if wt_resolved == mirror_resolved:
-                continue  # Never treat the primary mirror as a linked worktree candidate
-
-            exists = wt_resolved.exists()
-            dirty_count = 0
-            broken_git = False
-            if exists:
-                st = _git_text(wt_resolved, "--no-optional-locks", "status", "--porcelain", timeout=10)
-                if st.returncode != 0:
-                    broken_git = True
-                else:
-                    dirty_count = len([ln for ln in st.stdout.splitlines() if ln.strip()])
-
-            wt_head = str(item.get("head") or "").strip()
-            behind_count: int | None = None
-            merged = False
-            if wt_head and canon_sha:
-                if wt_head == canon_sha:
-                    behind_count = 0
-                    merged = True
-                else:
-                    anc = _git_text(
-                        mirror_resolved, "merge-base", "--is-ancestor", wt_head, canon_sha, timeout=10
-                    )
-                    merged = anc.returncode == 0
-                    cnt = _git_text(
-                        mirror_resolved, "rev-list", "--count", f"{wt_head}..{canon_sha}", timeout=10
-                    )
-                    if cnt.returncode == 0:
-                        try:
-                            behind_count = int(cnt.stdout.strip())
-                        except ValueError:
-                            behind_count = None
-
-            landed_sha, landed_ts = (
-                worktree_gc.read_landed_info(wt_resolved, pid) if (exists and not broken_git and wt_head) else (None, None)
+            row = worktree_gc.inspect_and_collect_worktree(
+                pid=pid, mirror_resolved=mirror_resolved, configured_root=configured_root,
+                item=item, canon_sha=canon_sha, cur_cwd=cur_cwd, now_ts=now_ts,
+                stale_commits=stale_commits, eff_landed_grace=eff_landed_grace, eff_fresh_grace=eff_fresh_grace,
+                apply=apply, hooks=hooks, force=force, slots=slots,
+                git=_git_text, read_claim_fn=read_local_claim_state,
             )
-            landed_exact_head = bool(landed_sha and wt_head and landed_sha == wt_head)
-            landed_ready = landed_exact_head and (
-                eff_landed_grace <= 0 or (now_ts - (landed_ts or 0.0)) >= eff_landed_grace
-            )
-
-            is_current_cwd = cur_cwd == wt_resolved or wt_resolved in cur_cwd.parents
-            locked = bool(item.get("locked", False))
-            retain_reason = ""
-            if not item.get("branch") and not merged and not landed_exact_head:
-                retain_reason = _detached_head_retain_reason(mirror_resolved, wt_head)
-            stale = behind_count is not None and behind_count >= stale_commits
-            eligible = merged or landed_ready or (stale and not retain_reason)
-
-            removable = (
-                exists
-                and not broken_git
-                and not locked
-                and not is_current_cwd
-                and dirty_count == 0
-                and eligible
-            )
-
-            branch = item.get("branch") or ("detached" if item.get("detached") else "")
-            lifecycle = worktree_hooks.collect(
-                mirror_resolved, wt_resolved, pid, branch, slots.get(str(wt_resolved)),
-                remove=apply and removable, enabled=hooks, force=force, git=_git_text,
-                configured_root=configured_root,
-            )
-            wt_reports.append(
-                {
-                    "path": str(wt_resolved),
-                    "branch": branch,
-                    "head": wt_head[:12],
-                    "behind_count": behind_count,
-                    "dirty_files": dirty_count,
-                    "merged_into_main": merged,
-                    "landed_exact_head": landed_exact_head,
-                    "locked": locked,
-                    "broken_git": broken_git,
-                    "is_current_cwd": is_current_cwd,
-                    "removable_candidate": removable,
-                    **lifecycle,
-                    **({"retain_reason": retain_reason} if retain_reason else {}),
-                }
-            )
+            if row is not None:
+                wt_reports.append(row)
 
         registered_paths = {mirror_resolved, *(Path(row["path"]) for row in wt_reports if not row["removed"])}
         orphans = (
-            worktree_gc.sweep_orphan_worktree_dirs(pid, mirror_resolved, entry, registered_paths, apply=apply)
+            worktree_gc.sweep_orphan_worktree_dirs(
+                pid, mirror_resolved, entry, registered_paths, apply=apply, cwd=cur_cwd
+            )
             if prune_orphans
             else {"root": str(configured_root) if configured_root else None, "candidates": [], "removed_count": 0}
         )

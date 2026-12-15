@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import tempfile
 import threading
+import time
+import uuid
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
@@ -14,7 +17,7 @@ from pathlib import Path
 from ..core import ValidationError
 from ..core.schema import check_git_sha, check_sha256
 from ..executors.local_sandbox import _terminate_pg
-from .daemon_mirror import compact_repo_if_needed, parse_pack_threshold
+from .daemon_mirror import _resolve_git_dir, compact_repo_if_needed, parse_pack_threshold, repo_gc_lock_path
 
 IDLE_POLL_SECONDS = 15.0
 
@@ -107,25 +110,51 @@ def _fetch(git, ref, cancel):
                     raise TimeoutError("pre-land claim expired or changed during fetch") from None
 
 
-def _ensure_commit(git, sha, cancel, *, ref=None, required=True):
+@contextmanager
+def _shared_gc_lock(workdir: Path, cancel):
+    """Hold a shared flock on the repo GC lock so concurrent `dcp mirror gc` cannot prune in-flight objects."""
+    if _resolve_git_dir(workdir) is None:
+        yield
+        return
+    lock_path = repo_gc_lock_path(workdir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        while True:
+            _check_claim(cancel)
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _ensure_commit(git, sha, cancel, *, ref=None, required=True) -> bool:
     def present():
         _check_claim(cancel)
         return subprocess.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
 
     if present():
-        return
+        return True
     if ref:
         _fetch(git, ref, cancel)
         if present():
-            return
+            return True
     _fetch(git, sha, cancel)
-    if not present() and required:
+    if present():
+        return True
+    if required:
         raise RuntimeError(f"pre-land fetch did not provide commit {sha}")
+    return False
 
 
 @contextmanager
 def candidate_checkout(workdir, job, git_lock, cancel):
-    git = ["git", "-C", str(workdir)]
+    workdir_path = Path(workdir).expanduser().resolve()
+    git = ["git", "-C", str(workdir_path)]
     base = check_git_sha(job["authoritative_base_sha"], "authoritative_base_sha")
     head = check_git_sha(job["commit_sha"], "commit_sha")
     fp = check_sha256(job["fingerprint"], "fingerprint")
@@ -133,28 +162,56 @@ def candidate_checkout(workdir, job, git_lock, cancel):
     if job["git_ref"] != ref:
         raise ValidationError("candidate ref does not match fingerprint")
 
-    _ensure_commit(git, head, cancel, ref=ref)
-    _ensure_commit(git, base, cancel)
     prior = job.get("prior_review_commit_sha")
+    prior_sha: str | None = None
     if isinstance(prior, str) and prior.strip():
         try:
-            prior = check_git_sha(prior.strip(), "prior_review_commit_sha")
+            prior_sha = check_git_sha(prior.strip(), "prior_review_commit_sha")
         except ValidationError:
-            prior = None
-        if prior:
-            previous_ref = ref + "-prev" if job.get("prior_review_git_ref") == ref + "-prev" else None
-            _ensure_commit(git, prior, cancel, ref=previous_ref, required=False)
+            prior_sha = None
 
-    # Only worktree metadata needs serialization. Never prune unrelated worktrees.
     metadata_lock = git_lock if git_lock is not None else nullcontext()
-    with tempfile.TemporaryDirectory(prefix="dcp-preland-wt-") as temp:
-        tree = Path(temp).resolve() / "candidate"
+    slot_id = f"{os.getpid()}-{uuid.uuid4().hex[:10]}"
+    keep_refs: list[str] = []
+
+    def _pin(name: str, sha: str) -> None:
+        keep_ref = f"refs/dcp-inflight/{slot_id}/{name}"
         with metadata_lock:
             _check_claim(cancel)
-            subprocess.run([*git, "worktree", "add", "--detach", str(tree), head], check=True, capture_output=True)
+            res = subprocess.run([*git, "update-ref", keep_ref, sha], capture_output=True, text=True)
+            if res.returncode == 0:
+                keep_refs.append(keep_ref)
+
+    def _unpin_all() -> None:
+        if not keep_refs:
+            return
+        with metadata_lock:
+            for keep_ref in reversed(keep_refs):
+                subprocess.run([*git, "update-ref", "-d", keep_ref], capture_output=True, check=False)
+            keep_refs.clear()
+
+    with _shared_gc_lock(workdir_path, cancel):
         try:
-            _check_claim(cancel)
-            yield tree, base, head
+            _ensure_commit(git, head, cancel, ref=ref)
+            _pin("head", head)
+            _ensure_commit(git, base, cancel)
+            _pin("base", base)
+            if prior_sha:
+                previous_ref = ref + "-prev" if job.get("prior_review_git_ref") == ref + "-prev" else None
+                if _ensure_commit(git, prior_sha, cancel, ref=previous_ref, required=False):
+                    _pin("prior", prior_sha)
+
+            # Only worktree metadata needs serialization. Never prune unrelated worktrees.
+            with tempfile.TemporaryDirectory(prefix="dcp-preland-wt-") as temp:
+                tree = Path(temp).resolve() / "candidate"
+                with metadata_lock:
+                    _check_claim(cancel)
+                    subprocess.run([*git, "worktree", "add", "--detach", str(tree), head], check=True, capture_output=True)
+                try:
+                    _check_claim(cancel)
+                    yield tree, base, head
+                finally:
+                    with metadata_lock:
+                        subprocess.run([*git, "worktree", "remove", "--force", str(tree)], check=True, capture_output=True)
         finally:
-            with metadata_lock:
-                subprocess.run([*git, "worktree", "remove", "--force", str(tree)], check=True, capture_output=True)
+            _unpin_all()

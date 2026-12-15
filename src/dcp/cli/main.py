@@ -1023,19 +1023,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_worktree_options(wt_cr, create=True)
 
     wt_gc = p_wt_sub.add_parser("gc", help="inspect local worktrees; --apply prunes metadata and removes eligible worktrees")
-    wt_gc.add_argument("--project", default=None, help="target project ID (defaults to all registered mirrors)")
-    wt_gc.add_argument(
-        "--stale-commits",
-        type=int,
-        default=DEFAULT_BEHIND_WARN_COMMITS,
-        help=f"behind-commit threshold for stale clean worktrees (default: {DEFAULT_BEHIND_WARN_COMMITS})",
-    )
-    gc_mode = wt_gc.add_mutually_exclusive_group()
-    gc_mode.add_argument("--dry-run", action="store_true", help="inspect only; do not change local Git metadata")
-    gc_mode.add_argument("--apply", action="store_true", help="prune dead local Git metadata and remove eligible clean linked worktrees")
-    wt_gc.add_argument("--force", action="store_true", help="continue removal after a failed teardown hook")
-    wt_gc.add_argument("--no-hooks", action="store_true", help="skip machine-local teardown hooks")
-    wt_gc.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
+    from .worktree_gc import add_worktree_gc_options
+
+    add_worktree_gc_options(wt_gc, default_stale_commits=DEFAULT_BEHIND_WARN_COMMITS)
 
     # 14. doctor
     p_doc = sub.add_parser("doctor", help="check whether this checkout can deliver")
@@ -2010,15 +2000,17 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
             land_resp["interface_advisory"] = advisory
         if not getattr(client, "is_local", False) and isinstance(land_resp, dict):
             op_obj = land_resp.get("operation") if isinstance(land_resp.get("operation"), dict) else {}
-            trigger_background_mirror_sync(
-                pid,
-                operation_id=op_obj.get("operation_id"),
-                operation_state=op_obj.get("state"),
-                config_path=getattr(args, "config", None),
-                core_url=getattr(args, "core_url", None),
-                token_env=getattr(args, "token_env", None),
-                land_commit=land_commit,
-            )
+            op_state = str(op_obj.get("state") or "").strip().lower()
+            if op_state in ("succeeded", "queued", "running"):
+                trigger_background_mirror_sync(
+                    pid,
+                    operation_id=op_obj.get("operation_id"),
+                    operation_state=op_state,
+                    config_path=getattr(args, "config", None),
+                    core_url=getattr(args, "core_url", None),
+                    token_env=getattr(args, "token_env", None),
+                    land_commit=land_commit,
+                )
         if (isinstance(client, _LocalAppClient) and getattr(args, "wait", None) and getattr(args, "local_staging", False)
                 and land_resp["operation"]["state"] == "queued"):
             local_delivery.start_local_worker(client.app.db.path, pid, land_resp["operation"]["operation_id"])
@@ -2419,6 +2411,7 @@ def _handle_worktree(args: argparse.Namespace) -> int:
                 hooks=not args.no_hooks,
                 force=args.force,
                 registry_path=getattr(args, "mirrors_file", None),
+                landed_grace_seconds=getattr(args, "landed_grace_seconds", None),
             )
         except (ValueError, RuntimeError) as exc:
             raise ValidationError(str(exc)) from exc

@@ -178,3 +178,132 @@ def test_invalid_python_venv_config_fails_before_worktree_add(checkout, tmp_path
     with pytest.raises(ValueError):
         create_worktree("V-inv", project_id="demo", root_dir=tmp_path, registry_path=registry, fetch=False)
     assert not _git(primary, "branch", "--list", "dcp/v-inv")
+
+
+def test_python_venv_rejects_broad_home_and_non_python_exec_and_supports_homebrew_chain(
+    checkout, tmp_path: Path
+):
+    from dcp.cli import worktree_venv as wv
+
+    primary, registry = checkout
+
+    # 1. Broad system roots and HOME itself must be rejected as pyvenv.cfg home
+    for broad in ("/", "/usr", "/usr/bin", "/bin", "/opt", str(Path.home())):
+        if not Path(broad).is_dir():
+            continue
+        vdir = tmp_path / f"broad-{abs(hash(broad))}"
+        vdir.mkdir()
+        (vdir / "pyvenv.cfg").write_text(f"home = {broad}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="broad system or user root"):
+            wv._parse_pyvenv_home(vdir)
+
+    # 2. Fake Homebrew/uv toolchain layout:
+    #    home_raw = toolchain/opt/bin
+    #    opt/bin/python3.12 -> ../../Frameworks/Python.framework/Resources/Python.app/Contents/MacOS/Python
+    #    .venv/bin/python -> <opt/bin/python3.12>
+    #    .venv/bin/python3 -> python (relative chain inside bin/)
+    toolchain = tmp_path / "toolchain"
+    fw_bin = toolchain / "Frameworks" / "Python.framework" / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    fw_bin.parent.mkdir(parents=True)
+    fw_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fw_bin.chmod(0o755)
+
+    opt_bin = toolchain / "opt" / "bin"
+    opt_bin.mkdir(parents=True)
+    (opt_bin / "python3.12").symlink_to(fw_bin)
+
+    # Non-python executable inside the same opt_bin must still be rejected!
+    sh_bin = opt_bin / "sh"
+    sh_bin.write_text("#!/bin/sh\necho sh\n", encoding="utf-8")
+    sh_bin.chmod(0o755)
+
+    vdir = primary / ".venv-hb"
+    (vdir / "bin").mkdir(parents=True)
+    (vdir / "pyvenv.cfg").write_text(f"home = {opt_bin}\n", encoding="utf-8")
+    (vdir / "bin" / "python").symlink_to(opt_bin / "python3.12")
+    (vdir / "bin" / "python3").symlink_to("python")
+
+    # Chained Homebrew-style symlinks pass validation cleanly
+    wv._check_venv_tree(vdir.resolve(), primary.resolve(), env._internal_link)
+
+    # Symlink named python-x pointing to non-python executable `sh` is rejected
+    (vdir / "bin" / "python-x").symlink_to(sh_bin)
+    with pytest.raises(ValueError, match="unsafe symlink"):
+        wv._check_venv_tree(vdir.resolve(), primary.resolve(), env._internal_link)
+    (vdir / "bin" / "python-x").unlink()
+
+    # Relative escape symlink out of bin/ is rejected
+    (vdir / "bin" / "python-esc").symlink_to("../../outside")
+    with pytest.raises(ValueError, match="unsafe symlink"):
+        wv._check_venv_tree(vdir.resolve(), primary.resolve(), env._internal_link)
+
+
+def test_python_venv_relocates_unresolved_prefix_long_space_shebang_and_editable_boundary(
+    checkout, tmp_path: Path
+):
+    from dcp.cli import worktree_venv as wv
+
+    primary, registry = checkout
+    venv_dir = _build_real_venv(primary)
+
+    # Create a symlinked alias for primary to simulate unresolved vs resolved prefixes
+    primary_alias = tmp_path / "alias-primary"
+    primary_alias.symlink_to(primary)
+    tool_alias = venv_dir / "bin" / "alias-tool"
+    tool_alias.write_text(
+        f"#!{primary_alias / '.venv' / 'bin' / 'python'}\n"
+        "import demo_pkg, sys\n"
+        "print('alias-ok', demo_pkg.WHO, sys.prefix)\n",
+        encoding="utf-8",
+    )
+    tool_alias.chmod(0o755)
+
+    # Add sibling prefix directory references in __editable__*.py
+    sp = next((venv_dir / "lib").glob("python*/site-packages"))
+    primary_resolved = str(primary.resolve())
+    (sp / "__editable___boundary.py").write_text(
+        f'A = "{primary_resolved}/src"\n'
+        f'B = "{primary_resolved}-plugin/src"\n'
+        f'C = "/prefix{primary_resolved}/src"\n'
+        f'D = "{primary_resolved}"\n',
+        encoding="utf-8",
+    )
+
+    # Hydrate into a destination path with spaces and length > 120 bytes
+    long_root = tmp_path / ("worktree with spaces " + "x" * 95)
+    long_root.mkdir()
+    wt = long_root / "wt-target"
+    _git(primary, "worktree", "add", "-b", "dcp/space-long", str(wt), "origin/main")
+
+    info = wv.hydrate_python_venv(
+        primary_alias,
+        wt,
+        ".venv",
+        cow_fallback="copy",
+        git=lambda repo, *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, check=False),
+        relative_fn=env._relative,
+        internal_link_fn=env._internal_link,
+        clone_fn=env._clone,
+    )
+    assert info["scripts_relocated"] >= 3
+
+    # Rewritten shebangs must use POSIX `#!/bin/sh\n'''exec' ...` wrapper and execute cleanly
+    rewritten_tool = (wt / ".venv" / "bin" / "demo-tool").read_text(encoding="utf-8")
+    assert rewritten_tool.startswith("#!/bin/sh\n'''exec' '")
+    rewritten_alias = (wt / ".venv" / "bin" / "alias-tool").read_text(encoding="utf-8")
+    assert rewritten_alias.startswith("#!/bin/sh\n'''exec' '")
+    assert str(primary_alias) not in rewritten_alias
+
+    (wt / "src" / "demo_pkg" / "__init__.py").write_text('WHO = "from-space-wt"\n', encoding="utf-8")
+    out1 = subprocess.check_output([str(wt / ".venv" / "bin" / "demo-tool")], text=True).strip()
+    out2 = subprocess.check_output([str(wt / ".venv" / "bin" / "alias-tool")], text=True).strip()
+    assert out1.startswith("from-space-wt ")
+    assert out2.startswith("alias-ok from-space-wt ")
+
+    # Boundary-aware replacement in __editable__*.py must NOT touch sibling `-plugin` or `/prefix...`
+    wt_resolved = str(wt.resolve())
+    editable_text = next((wt / ".venv" / "lib").glob("python*/site-packages/__editable___boundary.py")).read_text()
+    assert f'A = "{wt_resolved}/src"' in editable_text
+    assert f'B = "{primary_resolved}-plugin/src"' in editable_text
+    assert f'C = "/prefix{primary_resolved}/src"' in editable_text
+    assert f'D = "{wt_resolved}"' in editable_text

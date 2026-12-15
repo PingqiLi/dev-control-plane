@@ -197,23 +197,41 @@ def test_orphan_and_trash_directory_sweep(env_setup):
     assert with_git.exists()
 
 
+def _age_worktree(wt: Path, age_seconds: float) -> None:
+    old_ts = time.time() - age_seconds
+    for p in (wt, wt / ".git"):
+        if p.exists():
+            os.utime(p, (old_ts, old_ts))
+    git_head = Path(_git(wt, "rev-parse", "--git-path", "HEAD"))
+    if not git_head.is_absolute():
+        git_head = (wt / git_head).resolve()
+    if git_head.exists():
+        os.utime(git_head, (old_ts, old_ts))
+
+
 def test_sync_mirrors_throttled_auto_gc_and_land_mark(env_setup, monkeypatch: pytest.MonkeyPatch):
     tmp_path, _, _ = env_setup
-    created = create_worktree("T-auto", project_id="demo", fetch=False)
-    wt = Path(created["worktree_path"])
+    created_aged = create_worktree("T-auto", project_id="demo", fetch=False)
+    wt_aged = Path(created_aged["worktree_path"])
+    _age_worktree(wt_aged, 7200)
+
+    created_fresh = create_worktree("T-fresh", project_id="demo", fetch=False)
+    wt_fresh = Path(created_fresh["worktree_path"])
 
     # Disable auto-gc via env
     monkeypatch.setenv("DCP_AUTO_WORKTREE_GC_INTERVAL_SECONDS", "0")
     res_disabled = sync_mirrors(sync_all=True)
     assert res_disabled["auto_worktree_gc"]["status"] == "disabled"
-    assert wt.exists()
+    assert wt_aged.exists() and wt_fresh.exists()
 
-    # Enable auto-gc: first run cleans merged worktree, second run is throttled.
+    # Enable auto-gc: first run cleans aged merged worktree, retains freshly created worktree,
+    # and second run is throttled.
     monkeypatch.setenv("DCP_AUTO_WORKTREE_GC_INTERVAL_SECONDS", "3600")
     res_first = sync_mirrors(sync_all=True)
     assert res_first["auto_worktree_gc"]["status"] == "completed"
     assert res_first["auto_worktree_gc"]["removed_worktrees"] == 1
-    assert not wt.exists()
+    assert not wt_aged.exists()
+    assert wt_fresh.exists()
 
     res_second = sync_mirrors(sync_all=True)
     assert res_second["auto_worktree_gc"]["status"] == "throttled"
@@ -305,3 +323,145 @@ def test_doctor_cli_includes_local_storage_advisories_without_breaking_delivery(
     assert payload["local_storage"]["healthy"] is False
     assert payload["local_storage"]["daemon_repos"][0]["pack_count"] == 30
     assert any("30 Git packfiles" in msg for msg in payload["advisories"])
+    assert any("dcp mirror gc" in msg for msg in payload["advisories"])
+    assert not any("gc --prune=now" in msg for msg in payload["advisories"])
+
+
+def test_gc_protects_active_claim_unmerged_ahead_branch_and_honors_grace_overrides(
+    env_setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from dcp.cli.workspace_guard import write_local_claim_state
+
+    tmp_path, _, primary = env_setup
+
+    # 1. Active claim on a zero-commit worktree must NEVER be deleted before landing
+    wt_claimed = Path(create_worktree("T-claim", project_id="demo", fetch=False)["worktree_path"])
+    assert write_local_claim_state("demo", "T-claim", "tok-live", cwd=wt_claimed) is not None
+    res_claim = gc_worktrees(project_id="demo", apply=True)["projects"][0]["linked_worktrees"]
+    row_claim = next(r for r in res_claim if r["path"] == str(wt_claimed.resolve()))
+    assert row_claim["removable_candidate"] is False
+    assert row_claim["removed"] is False
+    assert "Active DCP claim" in row_claim.get("retain_reason", "")
+    assert wt_claimed.exists()
+
+    # 2. Named branch with unmerged commits ahead of canonical main must NEVER be deleted even when stale
+    wt_ahead = Path(create_worktree("T-ahead", project_id="demo", fetch=False)["worktree_path"])
+    (wt_ahead / "wip.txt").write_text("unmerged work\n", encoding="utf-8")
+    _git(wt_ahead, "add", "wip.txt")
+    _git(wt_ahead, "commit", "-m", "unmerged feature commit")
+
+    for idx in range(3):
+        (primary / f"main-{idx}.txt").write_text(f"{idx}\n", encoding="utf-8")
+        _git(primary, "add", f"main-{idx}.txt")
+        _git(primary, "commit", "-m", f"advance main {idx}")
+    _git(primary, "push", "origin", "main")
+    _git(primary, "fetch", "origin", "main")
+
+    res_ahead = gc_worktrees(project_id="demo", stale_commits=2, apply=True)["projects"][0]["linked_worktrees"]
+    row_ahead = next(r for r in res_ahead if r["path"] == str(wt_ahead.resolve()))
+    assert row_ahead["behind_count"] >= 3
+    assert row_ahead["ahead_count"] == 1
+    assert row_ahead["removable_candidate"] is False
+    assert row_ahead["removed"] is False
+    assert "unmerged commit" in row_ahead.get("retain_reason", "")
+    assert wt_ahead.exists()
+
+    # 3. Freshly landed stale worktree is still protected within grace, then immediately reclaimed via
+    # reclaim_landed_worktree() and CLI `--landed-grace-seconds 0`
+    ahead_sha = _git(wt_ahead, "rev-parse", "HEAD")
+    worktree_gc.mark_landed_worktree("demo", ahead_sha, cwd=wt_ahead)
+    held = gc_worktrees(project_id="demo", stale_commits=2, apply=True)["projects"][0]["linked_worktrees"]
+    row_held = next(r for r in held if r["path"] == str(wt_ahead.resolve()))
+    assert row_held["landed_exact_head"] is True
+    assert row_held["removable_candidate"] is False
+    assert wt_ahead.exists()
+
+    reclaimed = worktree_gc.reclaim_landed_worktree("demo", wt_ahead, ahead_sha)
+    assert reclaimed["target_removed"] is True
+    assert not wt_ahead.exists()
+
+    # 4. `maybe_auto_gc_worktrees` honors `DCP_WORKTREE_LANDED_GRACE_SECONDS=0`
+    wt_env = Path(create_worktree("T-envgrace", project_id="demo", fetch=False)["worktree_path"])
+    (wt_env / "e.txt").write_text("env\n", encoding="utf-8")
+    _git(wt_env, "add", "e.txt")
+    _git(wt_env, "commit", "-m", "env grace commit")
+    worktree_gc.mark_landed_worktree("demo", _git(wt_env, "rev-parse", "HEAD"), cwd=wt_env)
+    monkeypatch.setenv("DCP_WORKTREE_LANDED_GRACE_SECONDS", "0")
+    auto = worktree_gc.maybe_auto_gc_worktrees(interval_seconds=60.0)
+    assert auto["status"] == "completed"
+    assert auto["removed_worktrees"] == 1
+    assert not wt_env.exists()
+
+    # 5. CLI `--landed-grace-seconds 0` immediately reclaims a freshly landed worktree
+    monkeypatch.delenv("DCP_WORKTREE_LANDED_GRACE_SECONDS", raising=False)
+    wt_cli = Path(create_worktree("T-cligrace", project_id="demo", fetch=False)["worktree_path"])
+    (wt_cli / "c.txt").write_text("cli\n", encoding="utf-8")
+    _git(wt_cli, "add", "c.txt")
+    _git(wt_cli, "commit", "-m", "cli grace commit")
+    worktree_gc.mark_landed_worktree("demo", _git(wt_cli, "rev-parse", "HEAD"), cwd=wt_cli)
+    assert main(["worktree", "gc", "--project", "demo", "--apply", "--landed-grace-seconds", "0"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["projects"][0]["removed_count"] == 1
+    assert not wt_cli.exists()
+
+
+def test_orphan_sweep_skips_registered_ancestors_and_cwd_and_rm_readonly_preserves_symlink_target(env_setup):
+    tmp_path, _, primary = env_setup
+    wt_root = tmp_path / "wt-root"
+    wt_root.mkdir(parents=True, exist_ok=True)
+    old_ts = time.time() - 48 * 3600
+
+    # Nested active worktree inside a project-prefixed wrapper directory
+    wrapper = wt_root / "demo-wrapper"
+    nested_wt = wrapper / "nested-wt"
+    wrapper.mkdir()
+    _git(primary, "worktree", "add", "-b", "dcp/nested", str(nested_wt), "origin/main")
+    (nested_wt / "wip.txt").write_text("keep\n", encoding="utf-8")
+    os.utime(wrapper, (old_ts, old_ts))
+
+    # Directory containing current working directory
+    cwd_orphan = wt_root / "demo-active-cwd"
+    cwd_sub = cwd_orphan / "subdir"
+    cwd_sub.mkdir(parents=True)
+    os.utime(cwd_orphan, (old_ts, old_ts))
+
+    res = gc_worktrees(project_id="demo", apply=True, cwd=cwd_sub)["projects"][0]
+    assert res["orphans_removed"] == 0
+    assert res["orphan_candidates"] == []
+    assert wrapper.is_dir() and nested_wt.is_dir()
+    assert cwd_sub.is_dir()
+
+    # safe_rmtree on a read-only directory containing a symlink must NOT chmod the symlink target
+    shared_target_dir = tmp_path / "shared-ro-target"
+    shared_target_dir.mkdir()
+    shared_file = shared_target_dir / "model.bin"
+    shared_file.write_bytes(b"weights")
+    shared_file.chmod(0o444)
+    shared_target_dir.chmod(0o555)
+
+    ro_tree = tmp_path / "to-delete"
+    ro_tree.mkdir()
+    (ro_tree / "link-dir").symlink_to(shared_target_dir)
+    (ro_tree / "link-file").symlink_to(shared_file)
+    ro_tree.chmod(0o555)
+    try:
+        assert worktree_gc.safe_rmtree(ro_tree) is True
+        assert not ro_tree.exists()
+        assert (shared_file.stat().st_mode & 0o777) == 0o444
+        assert (shared_target_dir.stat().st_mode & 0o777) == 0o555
+    finally:
+        shared_target_dir.chmod(0o755)
+        shared_file.chmod(0o644)
+
+
+def test_storage_health_empty_mirror_path_does_not_resolve_cwd(env_setup, monkeypatch: pytest.MonkeyPatch):
+    tmp_path, _, primary = env_setup
+    monkeypatch.chdir(primary)
+    report = storage_health.inspect_local_storage(
+        [{"project_id": "missing-path", "mirror_repo_path": "", "worktree_count": 0, "prunable_worktrees": 0}],
+        registry_path=tmp_path / "local_mirrors.json",
+        state_dir=tmp_path / "state",
+        min_free_gib=0.0,
+    )
+    assert report["worktrees"][0]["worktree_root"] is None
+    assert report["worktrees"][0]["orphan_dirs"] == 0

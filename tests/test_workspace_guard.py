@@ -1382,3 +1382,176 @@ def test_case_distinct_remote_paths_preserve_exact_checkout_hint(tmp_path):
     entry = load_mirrors_registry(registry)["sample"]
     assert entry["canonical_remote"] == "origin"
     assert entry["remote_urls"] == ["/srv/Repo", "/srv/repo"]
+
+
+def test_failed_cancelled_uncertain_land_never_passes_land_commit_or_marks_landed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import importlib
+    cli_mod = importlib.import_module("dcp.cli.main")
+    from dcp.cli.worktree_gc import read_landed_commit
+
+    mirrors_file = tmp_path / "local_mirrors.json"
+    monkeypatch.setenv("DCP_MIRRORS_FILE", str(mirrors_file))
+    monkeypatch.delenv("DCP_NO_AUTO_MIRROR_SYNC", raising=False)
+    _, mirror, _ = _init_canonical_and_mirror(tmp_path, "landfail")
+    register_local_mirror("landfail", mirror, registry_path=mirrors_file)
+
+    wt = tmp_path / "landfail-wt"
+    _git(mirror, "worktree", "add", "-b", "dcp/t-fail", str(wt), "HEAD")
+    head_sha = _git(wt, "rev-parse", "HEAD")
+
+    spawned: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def _intercept_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, (list, tuple)) and "mirror" in cmd and "sync" in cmd:
+            spawned.append(list(cmd))
+            return object()
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("dcp.cli.workspace_guard.subprocess.Popen", _intercept_popen)
+
+    for bad_state in ("failed", "cancelled", "uncertain", "cancel_requested"):
+        spawned.clear()
+        ok = trigger_background_mirror_sync(
+            "landfail",
+            operation_id="op-bad",
+            operation_state=bad_state,
+            registry_path=mirrors_file,
+            land_worktree=wt,
+            land_commit=head_sha,
+        )
+        assert ok is True
+        assert "--land-worktree" not in spawned[0]
+        assert "--land-commit" not in spawned[0]
+
+    for good_state in ("succeeded", "queued", "running"):
+        spawned.clear()
+        ok = trigger_background_mirror_sync(
+            "landfail",
+            operation_id="op-ok",
+            operation_state=good_state,
+            registry_path=mirrors_file,
+            land_worktree=wt,
+            land_commit=head_sha,
+        )
+        assert ok is True
+        assert "--land-worktree" in spawned[0]
+        assert "--land-commit" in spawned[0]
+
+    # End-to-end `cmd == "land"` with failed/cancelled/uncertain response must not trigger sync or mark landed
+    triggered: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli_mod, "trigger_background_mirror_sync", lambda *a, **kw: triggered.append(kw) or True)
+    monkeypatch.chdir(wt)
+    for bad_state in ("failed", "cancelled", "uncertain"):
+        fake_client = type(
+            "FakeRemoteClient",
+            (),
+            {
+                "is_local": False,
+                "request": lambda self, method, path, payload=None, _st=bad_state: {
+                    "operation": {"operation_id": f"op-{_st}", "state": _st, "payload": {"commit_sha": head_sha}}
+                },
+            },
+        )()
+        args = cli_mod.build_parser().parse_args(
+            ["--core-url", "http://127.0.0.1:9", "land", "--project", "landfail", "--commit", head_sha, "--no-preflight"]
+        )
+        rc = cli_mod._dispatch_command(args, fake_client)
+        capsys.readouterr()
+        assert rc != 0
+        assert triggered == []
+        assert read_landed_commit(wt, "landfail") is None
+
+
+def test_workspace_guard_boundary_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from dcp.cli import workspace_guard as guard
+    from dcp.cli import worktree_env, worktree_hooks
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("DCP_STATE_DIR", str(tmp_path / "state"))
+
+    # 1. Explicit core_url takes precedence in read_client_origin_and_token even with config_path
+    cfg = tmp_path / "client.toml"
+    cfg.write_text('origin = "https://from-config.invalid"\n', encoding="utf-8")
+    monkeypatch.setenv("EXPLICIT_TOK", "tok-override")
+    assert guard.read_client_origin_and_token(
+        config_path=cfg, core_url="https://explicit.invalid", token_env="EXPLICIT_TOK"
+    ) == ("https://explicit.invalid", "tok-override")
+
+    # 2. Linux systemd ExecStart escapes %, $, \, ", and spaces
+    sd_dir = tmp_path / "systemd"
+    lin = install_mirror_daemon(
+        dcp_bin='/opt/my dir/100%$bin/d"cp',
+        platform_override="linux",
+        systemd_user_dir=sd_dir,
+        load_service=False,
+    )
+    svc_text = Path(lin["service_path"]).read_text(encoding="utf-8")
+    assert 'ExecStart="/opt/my dir/100%%$$bin/d\\"cp" "mirror" "sync" "--all" "--quiet"' in svc_text
+
+    # 3. Malformed behind_warn_commits in local_mirrors.json falls back without crashing
+    reg = tmp_path / "bad_behind.json"
+    reg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "projects": {
+                    "p1": {"mirror_repo_path": str(tmp_path), "behind_warn_commits": "bad"},
+                    "p2": {"mirror_repo_path": str(tmp_path), "behind_warn_commits": True},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_mirrors_registry(reg)
+    assert loaded["p1"]["behind_warn_commits"] == guard.DEFAULT_BEHIND_WARN_COMMITS
+    assert loaded["p2"]["behind_warn_commits"] == guard.DEFAULT_BEHIND_WARN_COMMITS
+
+    # 4. Concurrent register_local_mirror calls lose zero entries under file lock
+    conc_reg = tmp_path / "concurrent_mirrors.json"
+    repos = []
+    for idx in range(6):
+        r = tmp_path / f"repo-{idx}"
+        r.mkdir()
+        _git(r, "init", "-b", "main")
+        repos.append((f"proj-{idx}", r))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(lambda pair: register_local_mirror(pair[0], pair[1], registry_path=conc_reg), repos))
+    assert set(load_mirrors_registry(conc_reg)) == {f"proj-{idx}" for idx in range(6)}
+
+    # 5. evaluate_task_watch starts HTTP deadline AFTER evaluate_guard_watch_message
+    watch_repo = tmp_path / "watch-repo"
+    watch_repo.mkdir()
+    _git(watch_repo, "init", "-b", "main")
+    guard.write_local_claim_state("demo", "T-1", "tok-w", claimed_at=1, acked_spec_rev=1, cwd=watch_repo)
+    monkeypatch.setattr(
+        guard,
+        "evaluate_guard_watch_message",
+        lambda *a, **kw: (time.sleep(0.12), None)[1],
+    )
+    monkeypatch.setattr(
+        guard,
+        "_fetch_watch_context",
+        lambda *a, **kw: (
+            time.sleep(0.03),
+            {"spec_rev": 2, "acked_spec_rev": 1, "spec_changed": True, "last_spec_change": {"summary": "ok"}},
+        )[1],
+    )
+    out = guard.evaluate_task_watch({"cwd": str(watch_repo)}, host="codex", cache_seconds=0, timeout_seconds=0.1)
+    assert "rev 1 -> 2" in json.dumps(out)
+
+    # 6. create_worktree rolls back worktree, branch, and port slot on unexpected hydrate failure
+    _, primary, _ = _init_canonical_and_mirror(tmp_path, "rollback")
+    rb_reg = tmp_path / "rb_mirrors.json"
+    register_local_mirror("rollback", primary, registry_path=rb_reg)
+    wt_root = tmp_path / "rb-wts"
+    monkeypatch.setattr(worktree_env, "hydrate", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("hydrate exploded")))
+    with pytest.raises(RuntimeError, match="hydrate exploded"):
+        guard.create_worktree("T-boom", project_id="rollback", root_dir=wt_root, registry_path=rb_reg, fetch=False)
+    assert not (wt_root / "rollback-t-boom").exists()
+    assert _git(primary, "branch", "--list", "dcp/t-boom") == ""
+    assert worktree_hooks.snapshot(prune=False) == {}

@@ -24,6 +24,7 @@ from typing import Any
 
 DEFAULT_AUTO_GC_INTERVAL_SECONDS = 6 * 3600.0
 DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS = 600.0
+DEFAULT_AUTO_GC_FRESH_GRACE_SECONDS = 1800.0
 DEFAULT_ORPHAN_MIN_AGE_SECONDS = 24 * 3600.0
 DEFAULT_TRASH_MIN_AGE_SECONDS = 3600.0
 TRASH_PREFIX = ".dcp-gc-trash-"
@@ -52,9 +53,9 @@ def _utc_now_iso() -> str:
 def _rm_readonly(func, path: str, _exc) -> None:
     try:
         parent = os.path.dirname(path)
-        if parent and os.path.exists(parent):
+        if parent and not os.path.islink(parent) and os.path.exists(parent):
             os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
-        if os.path.exists(path):
+        if not os.path.islink(path) and os.path.exists(path):
             os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR | stat.S_IXUSR)
         func(path)
     except OSError:
@@ -95,6 +96,29 @@ def add_mirror_sync_gc_options(parser: Any) -> None:
     parser.add_argument("--land-worktree", dest="land_worktree", default=None, help="linked worktree path landed by --wait-op")
     parser.add_argument("--land-commit", dest="land_commit", default=None, help="commit SHA landed by --wait-op")
     parser.add_argument("--no-auto-gc", dest="no_auto_gc", action="store_true", help="skip periodic throttled worktree GC")
+
+
+def add_worktree_gc_options(parser: Any, *, default_stale_commits: int) -> None:
+    """Register CLI flags for `dcp worktree gc` without inflating `build_parser`."""
+    parser.add_argument("--project", default=None, help="target project ID (defaults to all registered mirrors)")
+    parser.add_argument(
+        "--stale-commits",
+        type=int,
+        default=default_stale_commits,
+        help=f"behind-commit threshold for stale clean worktrees (default: {default_stale_commits})",
+    )
+    parser.add_argument(
+        "--landed-grace-seconds",
+        type=float,
+        default=None,
+        help="minimum age in seconds before reclaiming freshly landed worktrees (default: DCP_WORKTREE_LANDED_GRACE_SECONDS or 600)",
+    )
+    gc_mode = parser.add_mutually_exclusive_group()
+    gc_mode.add_argument("--dry-run", action="store_true", help="inspect only; do not change local Git metadata")
+    gc_mode.add_argument("--apply", action="store_true", help="prune dead local Git metadata and remove eligible clean linked worktrees")
+    parser.add_argument("--force", action="store_true", help="continue removal after a failed teardown hook")
+    parser.add_argument("--no-hooks", action="store_true", help="skip machine-local teardown hooks")
+    parser.add_argument("--mirrors-file", type=Path, default=None, help="override local_mirrors.json registry path")
 
 
 def mark_landed_worktree(
@@ -266,6 +290,7 @@ def sweep_orphan_worktree_dirs(
     registered_paths: set[Path],
     *,
     apply: bool,
+    cwd: Path | None = None,
     orphan_min_age_seconds: float = DEFAULT_ORPHAN_MIN_AGE_SECONDS,
     trash_min_age_seconds: float = DEFAULT_TRASH_MIN_AGE_SECONDS,
     now: float | None = None,
@@ -281,6 +306,17 @@ def sweep_orphan_worktree_dirs(
     prefix = f"{_safe_filename(project_id)}-"
     candidates: list[dict[str, Any]] = []
     removed = 0
+
+    protected_paths: set[Path] = set()
+    for path in registered_paths:
+        try:
+            protected_paths.add(path.resolve())
+        except OSError:
+            protected_paths.add(path)
+    try:
+        protected_paths.add((cwd or Path.cwd()).expanduser().resolve())
+    except OSError:
+        pass
 
     try:
         children = sorted(root.iterdir())
@@ -299,7 +335,7 @@ def sweep_orphan_worktree_dirs(
             resolved = child.resolve()
         except OSError:
             resolved = child
-        if resolved in registered_paths:
+        if any(p == resolved or p.is_relative_to(resolved) for p in protected_paths):
             continue
         if not is_trash and (resolved / ".git").exists():
             continue
@@ -338,6 +374,249 @@ def parse_landed_grace_seconds(explicit: float | None = None) -> float:
         return max(0.0, float(raw))
     except ValueError:
         return DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS
+
+
+def parse_fresh_grace_seconds(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get("DCP_WORKTREE_FRESH_GRACE_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_AUTO_GC_FRESH_GRACE_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_AUTO_GC_FRESH_GRACE_SECONDS
+
+
+def _worktree_age_seconds(wt_resolved: Path, now_ts: float) -> float | None:
+    from .workspace_guard import _resolve_git_meta_path
+
+    mtimes: list[float] = []
+    probes: list[Path | None] = [wt_resolved, wt_resolved / ".git"]
+    try:
+        probes.append(_resolve_git_meta_path("HEAD", cwd=wt_resolved, timeout=2))
+    except Exception:
+        pass
+    for p in probes:
+        if p is None:
+            continue
+        try:
+            mtimes.append(p.stat().st_mtime)
+        except OSError:
+            continue
+    if not mtimes:
+        return None
+    return max(0.0, now_ts - max(mtimes))
+
+
+def _detached_head_retain_reason(mirror: Path, head: str, git: Any) -> str:
+    if not head:
+        return "Detached HEAD is missing; cannot verify a retained ref."
+    # Only branches, remote-tracking branches and tags count as retained refs.
+    try:
+        refs = git(
+            mirror, "for-each-ref", "--contains", head, "--count=1", "--format=%(refname)",
+            "refs/heads", "refs/remotes", "refs/tags", timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "Could not verify whether a retained ref contains the detached HEAD."
+    if refs.returncode != 0:
+        return "Could not verify whether a retained ref contains the detached HEAD."
+    if not refs.stdout.strip():
+        return "No retained ref contains the detached HEAD."
+    return ""
+
+
+def evaluate_worktree_retention(
+    *,
+    mirror_resolved: Path,
+    wt_resolved: Path,
+    item: dict[str, Any],
+    wt_head: str,
+    canon_sha: str,
+    merged: bool,
+    behind_count: int | None,
+    stale_commits: int,
+    landed_exact_head: bool,
+    landed_ready: bool,
+    eff_landed_grace: float,
+    eff_fresh_grace: float,
+    exists: bool,
+    broken_git: bool,
+    now_ts: float,
+    git: Any,
+    read_claim_fn: Any,
+) -> tuple[int | None, str, bool]:
+    """Evaluate unmerged commits, active claims, and grace windows before GC removal."""
+    ahead_count: int | None = None
+    if wt_head and canon_sha:
+        if wt_head == canon_sha or merged:
+            ahead_count = 0
+        else:
+            ahead_res = git(mirror_resolved, "rev-list", "--count", f"{canon_sha}..{wt_head}", timeout=10)
+            if ahead_res.returncode == 0:
+                try:
+                    ahead_count = int(ahead_res.stdout.strip())
+                except ValueError:
+                    ahead_count = None
+
+    active_claim = read_claim_fn(wt_resolved) if (exists and not broken_git) else None
+    if active_claim and not landed_exact_head:
+        reason = f"Active DCP claim ({active_claim['project_id']}/{active_claim['task_id']}) is not landed."
+        return ahead_count, reason, False
+
+    if landed_exact_head and not landed_ready:
+        reason = f"Landed worktree is within {int(eff_landed_grace)}s grace window."
+        return ahead_count, reason, False
+
+    if eff_fresh_grace > 0 and exists and not broken_git and merged and not landed_exact_head:
+        age = _worktree_age_seconds(wt_resolved, now_ts)
+        if age is None or age < eff_fresh_grace:
+            reason = f"Worktree was created recently (within {int(eff_fresh_grace)}s grace window)."
+            return ahead_count, reason, False
+
+    if item.get("branch") and not merged and not landed_exact_head:
+        if ahead_count is None:
+            return ahead_count, "Could not verify whether branch has unmerged commits ahead of canonical main.", False
+        if ahead_count > 0:
+            return ahead_count, f"Branch has {ahead_count} unmerged commit(s) ahead of canonical main.", False
+
+    if not item.get("branch") and not merged and not landed_exact_head:
+        detached_reason = _detached_head_retain_reason(mirror_resolved, wt_head, git)
+        if detached_reason:
+            return ahead_count, detached_reason, False
+
+    stale = behind_count is not None and behind_count >= stale_commits
+    eligible = merged or landed_ready or stale
+    return ahead_count, "", eligible
+
+
+def inspect_and_collect_worktree(
+    *,
+    pid: str,
+    mirror_resolved: Path,
+    configured_root: Path | None,
+    item: dict[str, Any],
+    canon_sha: str,
+    cur_cwd: Path,
+    now_ts: float,
+    stale_commits: int,
+    eff_landed_grace: float,
+    eff_fresh_grace: float,
+    apply: bool,
+    hooks: bool,
+    force: bool,
+    slots: dict[str, Any],
+    git: Any,
+    read_claim_fn: Any,
+) -> dict[str, Any] | None:
+    """Inspect one linked worktree entry, enforce retention rules, and optionally collect it."""
+    from . import worktree_hooks
+
+    wt_p = Path(item["path"])
+    try:
+        wt_resolved = wt_p.resolve()
+    except OSError:
+        wt_resolved = wt_p
+    if wt_resolved == mirror_resolved:
+        return None  # Never treat the primary mirror as a linked worktree candidate
+
+    exists = wt_resolved.exists()
+    dirty_count = 0
+    broken_git = False
+    if exists:
+        st = git(wt_resolved, "--no-optional-locks", "status", "--porcelain", timeout=10)
+        if st.returncode != 0:
+            broken_git = True
+        else:
+            dirty_count = len([ln for ln in st.stdout.splitlines() if ln.strip()])
+
+    wt_head = str(item.get("head") or "").strip()
+    behind_count: int | None = None
+    merged = False
+    if wt_head and canon_sha:
+        if wt_head == canon_sha:
+            behind_count = 0
+            merged = True
+        else:
+            anc = git(mirror_resolved, "merge-base", "--is-ancestor", wt_head, canon_sha, timeout=10)
+            merged = anc.returncode == 0
+            cnt = git(mirror_resolved, "rev-list", "--count", f"{wt_head}..{canon_sha}", timeout=10)
+            if cnt.returncode == 0:
+                try:
+                    behind_count = int(cnt.stdout.strip())
+                except ValueError:
+                    behind_count = None
+
+    landed_sha, landed_ts = (
+        read_landed_info(wt_resolved, pid) if (exists and not broken_git and wt_head) else (None, None)
+    )
+    landed_exact_head = bool(landed_sha and wt_head and landed_sha == wt_head)
+    landed_ready = landed_exact_head and (
+        eff_landed_grace <= 0 or (now_ts - (landed_ts or 0.0)) >= eff_landed_grace
+    )
+
+    is_current_cwd = cur_cwd == wt_resolved or wt_resolved in cur_cwd.parents
+    locked = bool(item.get("locked", False))
+    ahead_count, retain_reason, eligible = evaluate_worktree_retention(
+        mirror_resolved=mirror_resolved, wt_resolved=wt_resolved, item=item,
+        wt_head=wt_head, canon_sha=canon_sha, merged=merged, behind_count=behind_count,
+        stale_commits=stale_commits, landed_exact_head=landed_exact_head, landed_ready=landed_ready,
+        eff_landed_grace=eff_landed_grace, eff_fresh_grace=eff_fresh_grace,
+        exists=exists, broken_git=broken_git, now_ts=now_ts,
+        git=git, read_claim_fn=read_claim_fn,
+    )
+
+    removable = (
+        exists and not broken_git and not locked and not is_current_cwd and dirty_count == 0 and eligible
+    )
+    branch = item.get("branch") or ("detached" if item.get("detached") else "")
+    lifecycle = worktree_hooks.collect(
+        mirror_resolved, wt_resolved, pid, branch, slots.get(str(wt_resolved)),
+        remove=apply and removable, enabled=hooks, force=force, git=git,
+        configured_root=configured_root,
+    )
+    return {
+        "path": str(wt_resolved),
+        "branch": branch,
+        "head": wt_head[:12],
+        "behind_count": behind_count,
+        "ahead_count": ahead_count,
+        "dirty_files": dirty_count,
+        "merged_into_main": merged,
+        "landed_exact_head": landed_exact_head,
+        "locked": locked,
+        "broken_git": broken_git,
+        "is_current_cwd": is_current_cwd,
+        "removable_candidate": removable,
+        **lifecycle,
+        **({"retain_reason": retain_reason} if retain_reason else {}),
+    }
+
+
+def rollback_failed_worktree_create(mirror_dir: Path, wt_path: Path, branch: str, git: Any) -> None:
+    """Clean up a newly created worktree, branch, and port slot if hydration fails unexpectedly."""
+    from . import worktree_hooks
+
+    try:
+        git(mirror_dir, "worktree", "remove", "--force", str(wt_path), timeout=30)
+    except Exception:
+        pass
+    if os.path.lexists(wt_path):
+        safe_rmtree(wt_path)
+    try:
+        git(mirror_dir, "worktree", "prune", "--expire=now", timeout=15)
+    except Exception:
+        pass
+    if branch:
+        try:
+            git(mirror_dir, "branch", "-D", branch, timeout=10)
+        except Exception:
+            pass
+    try:
+        worktree_hooks.snapshot(prune=True)
+    except Exception:
+        pass
 
 
 def _parse_auto_gc_interval(explicit: float | None) -> float:
@@ -394,7 +673,8 @@ def maybe_auto_gc_worktrees(
             report = gc_worktrees(
                 apply=True,
                 registry_path=registry_path,
-                landed_grace_seconds=DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS,
+                landed_grace_seconds=None,
+                fresh_grace_seconds=parse_fresh_grace_seconds(None),
             )
             removed_wt = sum(int(p.get("removed_count") or 0) for p in report.get("projects") or [])
             removed_orphans = sum(int(p.get("orphans_removed") or 0) for p in report.get("projects") or [])
@@ -427,7 +707,12 @@ def reclaim_landed_worktree(
     from .workspace_guard import gc_worktrees
 
     marker = mark_landed_worktree(project_id, commit_sha, cwd=worktree_path)
-    report = gc_worktrees(project_id=project_id, apply=True, registry_path=registry_path)
+    report = gc_worktrees(
+        project_id=project_id,
+        apply=True,
+        registry_path=registry_path,
+        landed_grace_seconds=0.0,
+    )
     projects = report.get("projects") or []
     removed = 0
     target_removed = False
