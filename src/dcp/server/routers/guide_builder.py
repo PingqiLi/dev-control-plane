@@ -126,7 +126,7 @@ def _build_guide_commands(
         "block": f'dcp task block --project {pid} --id <TASK_ID> --kind external_wait --reason "<reason>"',
         "unblock": f'dcp task unblock --project {pid} --id <TASK_ID> --note "<note>"',
         "escalate": (
-            f'dcp task escalate --project {pid} --id <TASK_ID> --harness codex --reason "<decision needed>" '
+            f'dcp task escalate --project {pid} --id <TASK_ID> --harness <HARNESS> --claim-token <TOKEN> --reason "<decision needed>" '
             f'--question "<question>" --option "Approve & unblock::approve_and_unblock::Proceed with authorized input"'
         ),
         "decision": (
@@ -188,7 +188,9 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         github_sync_enabled=github_sync_enabled,
         delivery_mode=delivery_mode,
     )
-    delivery_rule = ("Confirm the candidate commit is pushed to the authoritative repository/staging ref. "
+    delivery_rule = ("Confirm the candidate commit is pushed to the authoritative repository/staging ref "
+                     "(for remote canonical repos push first, e.g. `git push <remote> HEAD:refs/staging/<TASK_ID>`; "
+                     "local `dcp init` checkouts stage `dcp-local` automatically). "
                      f"Run `{commands['land']}`. Without --wait, exit 0 for HTTP 202 only confirms enqueue. "
                      "Check operation.state and task_completion.state (done or awaiting_acceptance). "
                      "On timeout retain and run follow_up_command.")
@@ -209,7 +211,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         f"- **Task Authority**: `{task_authority}` | **GitHub Sync**: `{gh_status}`, auto_close_on_complete={gh_policy['auto_close_on_complete']} (default False)",
         f"- **Category Labels -> Prefix**: {prefix_summary}",
         f"- **Allowed Harnesses**: {harnesses_str}", lang_line,
-        f"- Claim in an isolated worktree with `{commands['claim_worktree']}`, then `cd` into the returned `worktree_path` before reading context or editing code. Codex and Antigravity claims automatically use the current session ID; other harnesses require `--owner`.",
+        f"- Claim in an isolated worktree with `{commands['claim_worktree']}`, then `cd` into the returned `worktree_path` before reading context or editing code. Codex and Antigravity always use their session env var (do not pass a conflicting `--owner`); `claude-code` (`CLAUDE_CODE_SESSION_ID`), `generic` (`DCP_THREAD_ID`), and `human --worktree` auto-resolve when available (otherwise pass `--owner`; aliases such as `claude` and `human` are accepted).",
     ]
     if caps["mode"] == "read_only":
         read_commands = {k: commands[k] for k in ("guide", "next", "context", "status_operation")}

@@ -47,9 +47,12 @@ def test_worker_prompt_default_limit_4_and_chrome_reexport() -> None:
     assert "--limit 1" not in auto_prompt
     assert "`paths`" in auto_prompt and "owned_paths" not in auto_prompt
     assert "dcp task claim --project demo --id <TASK_ID> --worktree --harness <HARNESS>" in auto_prompt
+    assert "--author-model <MODEL>" in auto_prompt
     assert "cd <worktree_path>" in auto_prompt
     assert "dcp task context --project demo --id <TASK_ID>" in auto_prompt
-    assert "dcp land --project demo --task <TASK_ID> --commit HEAD --wait" in auto_prompt
+    assert "dcp land --project demo --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>" in auto_prompt
+    assert "git push <remote> HEAD:refs/staging/<TASK_ID>" in auto_prompt
+    assert "--option " in auto_prompt
     assert "严禁直接推送 `trunk`" in auto_prompt
     assert "compound_lessons" not in auto_prompt
     assert "--catalog-governance-reason" not in auto_prompt

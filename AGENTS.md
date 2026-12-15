@@ -11,10 +11,10 @@ Before creating, changing, claiming or delivering a TaskBoard task, run `dcp gui
    ```sh
    dcp guide
    dcp task next --limit 1
-   dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree
+   dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree --author-model <MODEL>
    dcp task context --id <TASK_ID>
    ```
-3. Treat `paths` as the plan. When the live guide permits parallel plans, different tasks can edit the same file in separate worktrees. Use the ordinary claim above even for shared interfaces or refactors. Check the current claim receipt for actual reservations and follow `path_advisory` for changed files. Respect project limits and protected-path approvals. Run targeted tests locally, commit inside the worktree and submit with the active claim token:
+3. Treat `paths` as the plan. When the live guide permits parallel plans, different tasks can edit the same file in separate worktrees. Use the ordinary claim above even for shared interfaces or refactors. Check the current claim receipt for actual reservations and follow `path_advisory` for changed files. Respect project limits and protected-path approvals. Run targeted tests locally, commit inside the worktree, push to the remote staging ref for remote canonical repositories (`git push <remote> HEAD:refs/staging/<TASK_ID>`), and submit with the active claim token:
    ```sh
    dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
    ```

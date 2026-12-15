@@ -183,7 +183,7 @@ def test_worker_reads_same_receipts(tmp_path, remote, monkeypatch, capsys):
     ack = caller.invoke(commands["ack"], "POST", path + "/ack-spec", REV=ctx["spec_rev"], TOKEN=token, **task)
     assert ack["acked_spec_rev"] == ctx["spec_rev"]
     assert shlex.split(ctx["next_action"])[-1] == token
-    escalated = caller.invoke(commands["escalate"], "POST", path + "/escalate", **task)["task"]
+    escalated = caller.invoke(commands["escalate"], "POST", path + "/escalate", TOKEN=token, **task)["task"]
     did = escalated["context"]["decision_id"]
     question = escalated["context"]["decision_questions"][0]
     selection = {"QUESTION_ID": question["id"], "OPTION_ID": question["options"][0]["id"]}

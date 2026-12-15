@@ -69,7 +69,7 @@ from .pre_land_worker import candidate_checkout, drain_pre_land_slots, maybe_com
 from .preview import local_preview_client
 from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, path_observation, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
-from .hints import ack_command, task_command
+from .hints import CLI_HELP_EPILOG, ack_command, task_command
 from .land_receipt import describe_operation, finish_land
 from .watch_options import add_watch_options, watch_argv
 from .client import (
@@ -182,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = ArgumentParser(
         prog="dcp",
         description="DCP: Pluggable, high-efficiency, low-storage development control plane",
+        epilog=CLI_HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"dcp {__version__}")
     parser.add_argument(
@@ -380,7 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_compound_subcommands(sub, _add_project_arg)
 
     # 5. deliver & land
-    p_del = sub.add_parser("deliver", help="queue fenced delivery (verify + gate + atomic CAS merge)")
+    p_del = sub.add_parser("deliver", help="low-level fenced delivery without task binding (prefer 'land' for tasks)")
     _add_project_arg(p_del)
     p_del.add_argument("--aggregate", required=True)
     p_del.add_argument("--commit", required=True)
@@ -395,7 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional explicit commit message for squash/merge landing (auto-synthesized from source commits when omitted)",
     )
 
-    p_land = sub.add_parser("land", help="submit a candidate for verified delivery",
+    p_land = sub.add_parser("land", help="submit a task or governance candidate for verified delivery (recommended)",
         description="Confirm the candidate commit is pushed to the authoritative repository/staging ref. "
         "Run dcp land --wait and check operation.state and task_completion.state (done or awaiting_acceptance). "
         "In an interactive bound checkout, wait by default. Use --no-wait for an enqueue receipt. "

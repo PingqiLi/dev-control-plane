@@ -49,7 +49,7 @@ from .errors import emit_error
 
 
 def register(sub) -> None:
-    agent = sub.add_parser("agent", help="invoke and orchestrate local subagents with caller permission passthrough")
+    agent = sub.add_parser("agent", help="orchestrate local subagents with permission inheritance & isolation (recommended)")
     actions = agent.add_subparsers(dest="action", required=True)
 
     call = actions.add_parser("call", help="run one subagent turn (sync or --bg) with inherited caller permissions")

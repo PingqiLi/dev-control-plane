@@ -54,8 +54,8 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `schedule` | Manage recurring project schedules (e.g. daily/idle full test runs) | `list`, `upsert`, `delete` |
 | `patrol` | Inspect current board health | `status`, `run` |
 | `compound` | Manage solution cards and distill project evidence | `status`, `cards`, `collect`, `toggle`, `distill`, `curate`, `adopt`, `dismiss`, `backfill-proposals` |
-| `deliver` | Queue fenced delivery (verify + gate + atomic cas merge) | — |
-| `land` | Submit a candidate for verified delivery | — |
+| `deliver` | Low-level fenced delivery without task binding (prefer `land` for tasks) | — |
+| `land` | Submit a task or governance candidate for verified delivery (recommended) | — |
 | `task` | Multi-agent task dag & path-lease blackboard | `decision`, `add`, `show`, `update`, `list`, `consolidate`, `note`, `next`, `wait`, `context`, `claim`, `heartbeat`, `ack`, `release-paths`, `complete`, `cancel`, `requeue`, `block`, `unblock`, `escalate`, `evidence-wait`, `rebuttal`, `sync-github`, `progress` |
 | `recover` | Lease expiry, uncertain cas resolution & storage prune | `expire-leases`, `resolve`, `prune` |
 | `serve` | Run the authenticated http api & taskboard web ui | — |
@@ -66,8 +66,8 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `hook` | Manage cross-host sessionstart workspace freshness guard hooks | `session-start`, `post-compact`, `guard-watch`, `task-watch`, `coord-watch`, `install`, `uninstall`, `status`, `inspect` |
 | `worktree` | Standard short-lived worktree creation and garbage collection | `create`, `gc` |
 | `doctor` | Check whether this checkout can deliver | — |
-| `harness` | Discover installed CLI agents, suggest configuration and run a local prompt | `detect`, `run` |
-| `agent` | Invoke and orchestrate local subagents with caller permission passthrough | `call`, `wait`, `runs`, `cancel`, `gc`, `batch`, `list`, `whoami` |
+| `harness` | Low-level local CLI runner & discovery (prefer `agent` for subagents) | `detect`, `run` |
+| `agent` | Orchestrate local subagents with permission inheritance & isolation (recommended) | `call`, `wait`, `runs`, `cancel`, `gc`, `batch`, `list`, `whoami` |
 | `notify` | Operator notification outbox | `status`, `list`, `test`, `claim`, `settle`, `reconcile` |
 | `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
@@ -125,14 +125,14 @@ dcp agent whoami
 dcp agent list --no-probe
 dcp agent call --model gemini-4-neon-high --workdir . --prompt "Verify edge cases"
 dcp agent call --model gemini-4-neon-high --isolation scratch --bg --prompt "Run isolated experiment"
-dcp agent call --model gpt-6.2-astra --isolation worktree --bg --prompt "Implement module patch"
+dcp agent call --model gpt-6.3-astra --isolation worktree --bg --prompt "Implement module patch"
 dcp agent wait r-12345678 --any --timeout 120
 dcp agent call --resume r-12345678 --prompt "Address review findings in the same worktree"
 dcp agent runs --limit 10
 dcp agent cancel r-12345678
 dcp agent gc --dry-run
 dcp agent batch --spec tasks.json --max-concurrent 3 --fail-fast
-dcp agent call --harness codex --model gpt-6.2-astra --effort high --workdir . --prompt-file task.txt --dry-run
+dcp agent call --harness codex --model gpt-6.3-astra --effort high --workdir . --prompt-file task.txt --dry-run
 ```
 
 `agent call` wraps local harness CLIs with unified permission inheritance, model-to-harness routing, durable `Run` records and normalized JSON receipts.
@@ -174,6 +174,19 @@ dcp task release-paths --id <TASK_ID> --paths src/generated/index.py
 Release leaves the task plan intact. A lease never replaces authorization
 for a protected change. For a shared external service, use the project's
 [resource coordination](../guides/coordination.md).
+
+## Operator decisions (`task decision`)
+
+The `task decision` subcommand supports two input modes depending on the open decision card:
+
+- Use `--action <action>` for non-questionnaire arbitration decisions (such as `rework_arbitration` or `waive_pre_land`), matching the `next_action` emitted by `task context`:
+  ```sh
+  dcp task decision --id <TASK_ID> --decision-id <DECISION_ID> --action requeue
+  ```
+- Use `--answer` (repeatable, or `--answers`) for structured questionnaire decisions created with `task escalate --question ... --option ...`:
+  ```sh
+  dcp task decision --id <TASK_ID> --decision-id <DECISION_ID> --answer '{"question_id":"<QUESTION_ID>","option_id":"<OPTION_ID>"}'
+  ```
 
 ## Verification, schedules and snapshots
 

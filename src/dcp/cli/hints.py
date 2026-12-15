@@ -1,7 +1,18 @@
-"""Shell-safe follow-up commands for the target of the current invocation."""
+"""Shell-safe follow-up commands and concise CLI help grouping."""
 import os
 from pathlib import Path
 import shlex
+
+CLI_HELP_EPILOG = (
+    "Command groups (start with `dcp guide` inside any registered checkout):\n"
+    "  Daily agent workflow : guide, task, project explain, land, status, worktree\n"
+    "  Subagents & A2A coord: agent (recommended), msg, res, coord, harness (low-level runner)\n"
+    "  Verify & review      : verify, deliver (low-level non-task CAS), acceptance, compound, pr, schedule, patrol\n"
+    "  Setup, ops & recovery: init, up, demo, doctor, mirror, hook, project, operations, recover, notify,\n"
+    "                         serve, worker, runner, backup, restore\n"
+    "\n"
+    "Run `dcp <command> --help` for subcommands and exact flags."
+)
 
 
 def connection_flags(db=None, config=None, core_url=None, token_env=None):

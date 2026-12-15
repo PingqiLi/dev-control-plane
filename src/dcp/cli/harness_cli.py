@@ -10,7 +10,7 @@ from . import harness_run
 
 
 def register(sub):
-    harness = sub.add_parser("harness", help="inspect and run local CLI agents")
+    harness = sub.add_parser("harness", help="low-level local CLI runner & discovery (prefer 'agent' for subagents)")
     actions = harness.add_subparsers(dest="action", required=True)
     harness_run.register(actions)
     detect = actions.add_parser("detect", help="find CLI agents and check local login status")

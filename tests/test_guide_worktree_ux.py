@@ -90,6 +90,51 @@ def test_guide_exposes_claim_worktree_and_updates_full_and_compact_markdown(tmp_
     assert expected_worktree_claim in compact_bash
     assert expected_legacy_claim not in compact_bash
 
+    # Escalate command in guide is harness-neutral and includes --claim-token
+    assert "--harness codex" not in full["commands"]["escalate"]
+    assert "--harness <HARNESS>" in full["commands"]["escalate"]
+    assert "--claim-token <TOKEN>" in full["commands"]["escalate"]
+    assert "CLAUDE_CODE_SESSION_ID" in full["markdown"]
+    assert "DCP_THREAD_ID" in full["markdown"]
+    assert "human --worktree" in full["markdown"]
+    assert "refs/staging/<TASK_ID>" in full["markdown"]
+
+
+def test_cli_help_grouping_and_session_start_claim_worktree_guidance() -> None:
+    from dcp.cli.guard_session import build_session_start_message
+
+    help_text = build_parser().format_help()
+    help_flat = " ".join(help_text.split())
+    for snippet in (
+        "Command groups (start with `dcp guide`",
+        "Daily agent workflow",
+        "Subagents & A2A coord",
+        "prefer 'land' for tasks",
+        "prefer 'agent' for subagents",
+    ):
+        assert snippet in help_flat
+
+    msg = build_session_start_message(
+        [
+            {
+                "project_id": "demo",
+                "canonical_ref": "origin/main",
+                "mirror_repo_path": "/tmp/demo-mirror",
+                "root": "/tmp/demo-stale",
+                "missing_files": [],
+                "stale_files": ["AGENTS.md"],
+                "broken_git": False,
+                "behind_count": 25,
+                "behind_warn_commits": 10,
+                "ws_head": "1234567890abcdef",
+            }
+        ],
+        {"demo": ("fedcba0987654321", {"AGENTS.md": (b"# latest\n", "sha")})},
+    )
+    assert msg is not None
+    assert "dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree" in msg
+    assert "dcp worktree create <name>" in msg
+
 
 def test_guide_claim_worktree_executes_and_binds_real_worktree(
     tmp_path: Path,

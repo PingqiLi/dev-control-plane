@@ -20,7 +20,7 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
 2. **Pick or claim one task in an isolated worktree:**
    ```sh
    dcp task next --limit 1
-   dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree
+   dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree --author-model <MODEL>
    ```
    Change into the returned `worktree_path`, then read the current task context before editing:
    ```sh
@@ -34,6 +34,7 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
    - Run targeted tests inside the worktree and commit your changes.
 
 4. **Land and wait for the verified receipt:**
+   For remote canonical repositories, push your candidate commit to a staging ref first (`git push <remote> HEAD:refs/staging/<TASK_ID>`); local `dcp init` checkouts stage `dcp-local` automatically.
    ```sh
    dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
    ```

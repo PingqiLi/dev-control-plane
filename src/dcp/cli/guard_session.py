@@ -596,7 +596,7 @@ def build_session_start_message(
             "",
             "请遵守以下防护要求：",
             f"1. 查阅最新源码或确认项目进度时，以 `{canonical_ref}`（及本地主镜像 `{mirror_repo_path}`）为准，切勿信赖当前过时工作区中的历史代码或旧版规约。",
-            f"2. 发起新的代码修改任务前，先从最新 `{canonical_ref}` 创建干净的短命 worktree（如 `dcp worktree create <task-id>`），合入后即清理。",
+            f"2. 发起新的代码修改任务前，优先通过 `dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree` 从最新 `{canonical_ref}` 创建并绑定隔离 worktree（无任务临时排查可用 `dcp worktree create <name>`），合入后即清理。",
         ]
         for rel in files_to_embed:
             if rel in canon_files:
