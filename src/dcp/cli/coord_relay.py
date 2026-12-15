@@ -74,6 +74,22 @@ def _wake_ref(row: Mapping[str, Any]) -> MessageWakeRef:
     return MessageWakeRef(**data)
 
 
+def _adapter_wake_still_pending(
+    adapter_wake: Any,
+    thread: str,
+    *,
+    external_ref: str | None,
+    msg_id: str | None,
+) -> bool:
+    check = getattr(adapter_wake, "wake_still_pending", None)
+    if not callable(check) or not external_ref:
+        return False
+    try:
+        return bool(check(thread, external_ref=external_ref, msg_id=msg_id))
+    except Exception:
+        return False
+
+
 class CoordRelayRunner:
     def __init__(
         self,
@@ -100,6 +116,7 @@ class CoordRelayRunner:
         if not math.isfinite(observe_wait_seconds) or observe_wait_seconds < 0:
             raise ValueError("observe_wait_seconds must be finite and nonnegative")
         self.observe_wait_seconds = observe_wait_seconds
+        self._delivery_state = threading.local()
 
     def _origin(self) -> str | None:
         return canonical_origin(getattr(self.client, "base_url", None))
@@ -107,6 +124,7 @@ class CoordRelayRunner:
     def _deliver(self, row: Mapping[str, Any]) -> WakeAttemptResult:
         from ..core.errors import ValidationError
 
+        self._delivery_state.keep_queued = False
         try:
             ref = _wake_ref(row)
             format_fixed_wake_prompt(ref)
@@ -144,18 +162,39 @@ class CoordRelayRunner:
                 ):
                     return replace(result, outcome="turn_started", detail="Observed new turn")
             except Exception:
-                clear_relay_delivery(ref.project_id, ref.target_harness, ref.target_owner_thread, ref.message_id)
+                still_pending = _adapter_wake_still_pending(
+                    adapter,
+                    ref.target_owner_thread,
+                    external_ref=result.external_ref,
+                    msg_id=ref.message_id,
+                )
+                self._delivery_state.keep_queued = still_pending
+                if not still_pending:
+                    clear_relay_delivery(
+                        ref.project_id, ref.target_harness, ref.target_owner_thread, ref.message_id
+                    )
                 return replace(
                     result, outcome="start_unconfirmed", detail="Observation unavailable"
                 )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                clear_relay_delivery(ref.project_id, ref.target_harness, ref.target_owner_thread, ref.message_id)
-                return replace(
-                    result,
-                    outcome="start_unconfirmed",
-                    detail="No new turn observed within deadline",
+                still_pending = _adapter_wake_still_pending(
+                    adapter,
+                    ref.target_owner_thread,
+                    external_ref=result.external_ref,
+                    msg_id=ref.message_id,
                 )
+                self._delivery_state.keep_queued = still_pending
+                if not still_pending:
+                    clear_relay_delivery(
+                        ref.project_id, ref.target_harness, ref.target_owner_thread, ref.message_id
+                    )
+                detail = (
+                    "Queued wake still pending in host queue"
+                    if still_pending
+                    else "No new turn observed within deadline"
+                )
+                return replace(result, outcome="start_unconfirmed", detail=detail)
             time.sleep(min(remaining, 0.1))
 
     def _claim(self, limit):
@@ -207,10 +246,12 @@ class CoordRelayRunner:
         if not payload["claim_token"]:
             return {"project_id": row["project_id"], "message_id": row["message_id"],
                     "outcome": "uncertain", "detail": "Delivery claim has no fencing token"}
+        self._delivery_state.keep_queued = False
         try:
             result = self._deliver(row)
         except Exception as exc:
             result = WakeAttemptResult("uncertain", type(exc).__name__)
+        keep_queued = bool(getattr(self._delivery_state, "keep_queued", False))
         origin = self._origin()
         marked_dirty = False
         if origin and result.outcome == "hook_only" and row.get("target_harness") and row.get("target_owner_thread"):
@@ -233,6 +274,7 @@ class CoordRelayRunner:
         if (
             origin
             and not marked_dirty
+            and not keep_queued
             and outcome not in ("turn_started", "suppressed")
             and row.get("target_harness")
             and row.get("target_owner_thread")
@@ -396,6 +438,7 @@ def _row_eligible_for_phase(
     thread: str,
     phase: str,
     state: Mapping[str, Any],
+    adapter_wake: Any = None,
 ) -> tuple[bool, int | None, str | None, str | None]:
     if (
         row.get("project_id"),
@@ -415,6 +458,12 @@ def _row_eligible_for_phase(
     raw_flags = seen.get(mid, [])
     flags = raw_flags if isinstance(raw_flags, list) else []
     if type(seq) is not int or seq <= through or phase in flags:
+        return False, None, None, None
+    relay_refs = state.get("relay_refs") if isinstance(state.get("relay_refs"), dict) else {}
+    pending_ref = relay_refs.get(mid)
+    if isinstance(pending_ref, str) and _adapter_wake_still_pending(
+        adapter_wake, thread, external_ref=pending_ref, msg_id=mid
+    ):
         return False, None, None, None
     if phase == "pre" and "relay" in flags:
         return False, None, None, None
@@ -438,6 +487,7 @@ def _has_remaining_pre_notices(
 ) -> bool:
     path = watch_state_dir()
     has_dir = path.is_dir()
+    adapter_wake = getattr(adapter, "wake", None) or adapter.identity
     for project, messages in inbox:
         if not messages:
             continue
@@ -457,6 +507,7 @@ def _has_remaining_pre_notices(
                 thread=thread,
                 phase="pre",
                 state=state,
+                adapter_wake=adapter_wake,
             )
             if ok:
                 return True
@@ -476,6 +527,7 @@ def _next_notice(
     name = cache_name(project, adapter.name, thread)
     path = watch_state_dir()
     phase = "stop" if event == "Stop" else "pre"
+    adapter_wake = getattr(adapter, "wake", None) or adapter.identity
     # seq is the Core's immutable insertion order. Separate high-water marks
     # preserve at-most-once delivery even after an unread ID ages out of the LRU.
     with _locked_directory(path, cache=True) as directory:
@@ -495,6 +547,7 @@ def _next_notice(
                 thread=thread,
                 phase=phase,
                 state={**state, "seen": seen, phase: through},
+                adapter_wake=adapter_wake,
             )
             if not ok or seq is None or mid is None or notice is None:
                 continue
@@ -510,7 +563,18 @@ def _next_notice(
             return {}
         output = adapter.hooks.format_hook_output(event, "\n\n".join(notices), payload=payload)
         if output:
-            state["seen"] = dict(list(seen.items())[-_CACHE_LIMIT:])
+            pruned_seen = dict(list(seen.items())[-_CACHE_LIMIT:])
+            state["seen"] = pruned_seen
+            raw_refs = state.get("relay_refs")
+            if isinstance(raw_refs, dict):
+                pruned_refs = {
+                    k: v for k, v in raw_refs.items()
+                    if k in pruned_seen and isinstance(v, str) and v.strip()
+                }
+                if pruned_refs:
+                    state["relay_refs"] = pruned_refs
+                else:
+                    state.pop("relay_refs", None)
             state[phase] = through
             _write_json(directory, name, state)
         return output

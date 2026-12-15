@@ -2,19 +2,47 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 import tomllib
+from typing import Any
 
 from .hook_files import _locked_directory, _read_json, _write_json
 from .hooks import HostHooks
 from .protocol import MessageWakeRef
 
 _UUID_RE = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+_DCP_NOTICE_PREFIX = "DCP coordination notice for "
+_HUMAN_TURN_GRACE_SECONDS = 10.0
+_HUMAN_GRACE_POLL_SECONDS = 0.25
+_BOOTSTRAP_USER_PREFIXES = (
+    "# AGENTS.md instructions for ",
+    "<environment_context>",
+    "<INSTRUCTIONS>",
+)
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def thread_delivery_lock(thread: str) -> threading.Lock:
+    """Serialize Codex wake routing + enqueue per thread so concurrent bursts never stack queue items."""
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(thread)
+        if lock is not None:
+            return lock
+        if len(_THREAD_LOCKS) >= 256:
+            stale = [k for k, existing in _THREAD_LOCKS.items() if not existing.locked()]
+            for k in stale[: len(stale) // 2 + 1]:
+                _THREAD_LOCKS.pop(k, None)
+        lock = threading.Lock()
+        _THREAD_LOCKS[thread] = lock
+        return lock
 
 
 def cache_name(project: str, host: str, thread: str) -> str:
@@ -103,8 +131,112 @@ def _active_segment_id(home: Path, thread: str, session_files=None) -> str | Non
     return None
 
 
-def _in_progress(home: Path, thread: str, *, session_files=None) -> bool | None:
-    """One indexed read. A loaded desktop thread can hold its writer lock while idle.
+def _parse_timestamp(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+    elif isinstance(value, str) and value.strip():
+        try:
+            ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    else:
+        return None
+    if ts != ts or ts <= 0:
+        return None
+    return ts / 1000.0 if ts > 1e12 else ts
+
+
+def _extract_content_texts(obj: Any) -> list[str]:
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, list):
+        texts: list[str] = []
+        for part in obj:
+            if isinstance(part, str):
+                texts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+        return texts
+    if isinstance(obj, dict):
+        if isinstance(obj.get("UserInput"), dict):
+            return _extract_content_texts(obj["UserInput"])
+        if "content" in obj:
+            return _extract_content_texts(obj["content"])
+        if isinstance(obj.get("message"), (str, list)):
+            return _extract_content_texts(obj["message"])
+        if isinstance(obj.get("text"), str):
+            return [obj["text"]]
+    return []
+
+
+def _is_dcp_wake_text(text: str) -> bool:
+    return text.lstrip().startswith(_DCP_NOTICE_PREFIX)
+
+
+def _classify_prompt_texts(texts: list[str]) -> bool | None:
+    """Return True for a human prompt, False for a DCP wake prompt, None if bootstrap/empty."""
+    for raw in texts:
+        stripped = raw.lstrip()
+        if not stripped or stripped.startswith(_BOOTSTRAP_USER_PREFIXES):
+            continue
+        return not _is_dcp_wake_text(stripped)
+    return None
+
+
+def has_queued_item(
+    home: Path,
+    thread: str,
+    *,
+    item_id: str | None = None,
+    dcp_notice_only: bool = False,
+) -> bool:
+    """Read-only check against Codex's local `queue_<N>.sqlite` for pending queued wakes."""
+    path = _latest_versioned_db(home, "queue")
+    if path is None or not thread:
+        return False
+    try:
+        db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+        try:
+            if item_id:
+                row = db.execute(
+                    "SELECT 1 FROM queued_items WHERE id=? AND thread_id=? LIMIT 1",
+                    (item_id, thread),
+                ).fetchone()
+                return row is not None
+            if dcp_notice_only:
+                rows = db.execute(
+                    "SELECT payload_json FROM queued_items WHERE thread_id=? LIMIT 32",
+                    (thread,),
+                ).fetchall()
+                for (payload_json,) in rows:
+                    if not isinstance(payload_json, str) or _DCP_NOTICE_PREFIX not in payload_json:
+                        continue
+                    try:
+                        parsed = json.loads(payload_json)
+                    except ValueError:
+                        continue
+                    if any(_is_dcp_wake_text(t) for t in _extract_content_texts(parsed)):
+                        return True
+                return False
+            row = db.execute(
+                "SELECT 1 FROM queued_items WHERE thread_id=? LIMIT 1",
+                (thread,),
+            ).fetchone()
+            return row is not None
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return False
+
+
+def _latest_turn_state(
+    home: Path,
+    thread: str,
+    *,
+    session_files=None,
+    grace_seconds: float | None = None,
+) -> tuple[bool, float | None, bool] | None:
+    """Read latest turn `(is_active, completed_at, is_human_turn)` from `thread_history_<N>.sqlite`.
 
     Rotated Codex rollouts record new turns in `thread_turns` under the segment UUID
     suffix (`<thread>_<segment>.jsonl`) while the base thread ID stays on its final
@@ -114,18 +246,62 @@ def _in_progress(home: Path, thread: str, *, session_files=None) -> bool | None:
     if path is None:
         return None
     lookup_id = _active_segment_id(home, thread, session_files=session_files) or thread
+    grace = _HUMAN_TURN_GRACE_SECONDS if grace_seconds is None else max(0.0, float(grace_seconds))
     try:
         db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.05)
         try:
-            row = db.execute(
-                "SELECT status FROM thread_turns WHERE thread_id=? "
-                "ORDER BY rollout_ordinal DESC LIMIT 1", (lookup_id,),
-            ).fetchone()
-            return row[0] == "inProgress" if row else None
+            try:
+                row = db.execute(
+                    "SELECT status, completed_at, first_user_item_id FROM thread_turns "
+                    "WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1",
+                    (lookup_id,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = db.execute(
+                    "SELECT status FROM thread_turns WHERE thread_id=? "
+                    "ORDER BY rollout_ordinal DESC LIMIT 1",
+                    (lookup_id,),
+                ).fetchone()
+                return (row[0] == "inProgress", None, False) if row else None
+            if not row:
+                return None
+            status, raw_completed_at, first_user_item_id = row
+            if status == "inProgress":
+                return True, None, False
+            completed_at = _parse_timestamp(raw_completed_at)
+            is_human_turn = False
+            if (
+                completed_at is not None
+                and grace > 0
+                and isinstance(first_user_item_id, str)
+                and first_user_item_id
+                and (time.time() - completed_at) < grace
+            ):
+                try:
+                    item_row = db.execute(
+                        "SELECT item_json FROM thread_items WHERE thread_id=? AND item_id=? LIMIT 1",
+                        (lookup_id, first_user_item_id),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    item_row = None
+                if item_row and isinstance(item_row[0], str):
+                    try:
+                        parsed = json.loads(item_row[0])
+                    except ValueError:
+                        parsed = None
+                    classified = _classify_prompt_texts(_extract_content_texts(parsed))
+                    is_human_turn = classified is True
+            return False, completed_at, is_human_turn
         finally:
             db.close()
     except (OSError, sqlite3.Error):
         return None
+
+
+def _in_progress(home: Path, thread: str, *, session_files=None) -> bool | None:
+    """One indexed read. A loaded desktop thread can hold its writer lock while idle."""
+    state = _latest_turn_state(home, thread, session_files=session_files, grace_seconds=0.0)
+    return state[0] if state is not None else None
 
 
 def hooks_ready(adapter) -> bool:
@@ -143,23 +319,115 @@ def hooks_ready(adapter) -> bool:
         return False
 
 
+def _rollout_turn_state(thread, session_files, new_steps) -> tuple[bool, float | None, bool]:
+    for path in session_files(thread):
+        if path.parent.name == "archived_sessions":
+            continue
+        completed_at: float | None = None
+        saw_complete = False
+        for step, _ in reversed(list(new_steps(path, 0))):
+            payload = step.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            kind = payload.get("type")
+            if not saw_complete:
+                if kind in ("task_complete", "turn_aborted"):
+                    saw_complete = True
+                    completed_at = _parse_timestamp(step.get("timestamp", step.get("created_at")))
+                    continue
+                if kind in ("task_started", "function_call", "custom_tool_call"):
+                    return True, None, False
+            else:
+                if kind in ("task_started", "task_complete", "turn_aborted"):
+                    return False, completed_at, False
+                if kind == "user_message" or (kind == "message" and payload.get("role") == "user"):
+                    classified = _classify_prompt_texts(_extract_content_texts(payload))
+                    if classified is not None:
+                        return False, completed_at, classified
+        if saw_complete:
+            return False, completed_at, False
+    return False, None, False
+
+
 def active_turn(home, thread, session_files, new_steps) -> bool:
     active = _in_progress(home, thread, session_files=session_files)
     if active is not None:
         return active
     # Older clients (or newly rotated segments not yet projected to SQLite) fall back to rollout tail.
-    for path in session_files(thread):
-        if path.parent.name == "archived_sessions":
-            continue
-        for step, _ in reversed(list(new_steps(path, 0))):
-            payload = step.get("payload")
-            if not isinstance(payload, dict):
-                continue
-            if payload.get("type") in ("task_complete", "turn_aborted"):
-                return False
-            if payload.get("type") in ("task_started", "function_call", "custom_tool_call"):
-                return True
-    return False
+    return _rollout_turn_state(thread, session_files, new_steps)[0]
+
+
+def route_delivery(
+    home: Path,
+    thread: str,
+    ref: MessageWakeRef,
+    session_files,
+    new_steps,
+    *,
+    desktop_loaded: bool,
+    hooks_installed: bool,
+    allow_headless_resume: bool,
+    grace_seconds: float | None = None,
+    poll_interval: float | None = None,
+) -> str | None:
+    """Decide whether Codex delivery should route to hooks instead of enqueueing a new wake.
+
+    Encapsulates three Codex-specific safeguards:
+    1. Active Desktop turn -> route directly to coordination hooks.
+    2. Recently completed human-interactive Desktop turn -> yield briefly within a short grace
+       window so an immediate human follow-up transitions cleanly to hooks without queue pollution,
+       while unattended idle sessions and DCP-woken sessions wake with zero delay.
+    3. Existing pending DCP wake in `queue_<N>.sqlite` -> coalesce onto hooks so at most one
+       DCP notice occupies a thread's queue at any time.
+    """
+    if not hooks_installed:
+        return hook_route(ref, False)
+
+    already = hook_route(ref, False)
+    if already:
+        return already
+
+    grace = _HUMAN_TURN_GRACE_SECONDS if grace_seconds is None else max(0.0, float(grace_seconds))
+    poll = _HUMAN_GRACE_POLL_SECONDS if poll_interval is None else max(0.01, float(poll_interval))
+
+    if desktop_loaded:
+        state = _latest_turn_state(home, thread, session_files=session_files, grace_seconds=grace)
+        if state is None:
+            state = _rollout_turn_state(thread, session_files, new_steps)
+        is_active, completed_at, is_human_turn = state
+        if is_active:
+            return hook_route(ref, True)
+        if has_queued_item(home, thread, dcp_notice_only=True):
+            return hook_route(
+                ref,
+                True,
+                reason="Codex queue already has a pending DCP wake: use coordination hooks",
+            )
+        if is_human_turn and completed_at is not None and grace > 0:
+            remaining = grace - max(0.0, time.time() - completed_at)
+            if remaining > 0:
+                deadline = time.monotonic() + min(grace, remaining)
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    time.sleep(min(poll, left))
+                    if active_turn(home, thread, session_files, new_steps):
+                        return hook_route(ref, True)
+                    if has_queued_item(home, thread, dcp_notice_only=True):
+                        return hook_route(
+                            ref,
+                            True,
+                            reason="Codex queue already has a pending DCP wake: use coordination hooks",
+                        )
+    elif not allow_headless_resume and has_queued_item(home, thread, dcp_notice_only=True):
+        return hook_route(
+            ref,
+            True,
+            reason="Codex queue already has a pending DCP wake: use coordination hooks",
+        )
+
+    return hook_route(ref, False)
 
 
 def _hint_file(thread):
@@ -188,7 +456,12 @@ def hinted_projects(thread: str) -> tuple[str, ...]:
     return ()
 
 
-def hook_route(ref: MessageWakeRef, active: bool) -> str | None:
+def hook_route(
+    ref: MessageWakeRef,
+    active: bool,
+    *,
+    reason: str = "Active Codex turn: use coordination hooks",
+) -> str | None:
     """Return a hook-only reason. Hints contain no message text or authorization."""
     path = Path.home() / ".local/state/dcp/coord-watch"
     if not active and not path.is_dir():
@@ -211,7 +484,7 @@ def hook_route(ref: MessageWakeRef, active: bool) -> str | None:
                 if len(hints) > 8:
                     return None
                 _write_json(directory, _hint_file(thread), hints)
-                return "Active Codex turn: use coordination hooks"
+                return reason
         except BlockingIOError:
             time.sleep(0.01 * (attempt + 1))
         except (AttributeError, OSError, TypeError, ValueError):

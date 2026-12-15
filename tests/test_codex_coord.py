@@ -369,3 +369,282 @@ def test_caller_codex_rollout_prefers_rotated_segment(tmp_path):
     assert files[0] == new_file
     ctx = caller.detect_caller_context(env)
     assert ctx.permission == "workspace_dev"
+
+
+def _write_queue_item(home, item_id, thread, text, *, name="queue_1.sqlite"):
+    db = sqlite3.connect(home / name)
+    try:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS queued_items("
+            "id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT, queue_order INTEGER, "
+            "created_at_ms INTEGER, updated_at_ms INTEGER)"
+        )
+        payload = json.dumps({"UserInput": {"content": [{"type": "text", "text": text, "text_elements": []}]}})
+        now_ms = int(time.time() * 1000)
+        db.execute(
+            "INSERT OR REPLACE INTO queued_items VALUES(?, ?, ?, 0, ?, ?)",
+            (item_id, thread, payload, now_ms, now_ms),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def _delete_queue_item(home, item_id, *, name="queue_1.sqlite"):
+    db = sqlite3.connect(home / name)
+    try:
+        db.execute("DELETE FROM queued_items WHERE id=?", (item_id,))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _write_rich_turn(
+    home,
+    thread,
+    ordinal,
+    status,
+    *,
+    completed_at=None,
+    user_text=None,
+    item_id="item-1",
+    name="thread_history_1.sqlite",
+):
+    db = sqlite3.connect(home / name)
+    try:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS thread_turns("
+            "thread_id TEXT, rollout_ordinal INTEGER, status TEXT, "
+            "completed_at INTEGER, first_user_item_id TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS thread_items("
+            "thread_id TEXT, item_id TEXT, item_json TEXT)"
+        )
+        first_id = item_id if user_text is not None else None
+        db.execute(
+            "INSERT INTO thread_turns VALUES(?, ?, ?, ?, ?)",
+            (thread, ordinal, status, completed_at, first_id),
+        )
+        if user_text is not None:
+            item_json = json.dumps(
+                {"type": "userMessage", "id": item_id, "content": [{"type": "text", "text": user_text}]}
+            )
+            db.execute("INSERT INTO thread_items VALUES(?, ?, ?)", (thread, item_id, item_json))
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_queue_owned_receipt_suppresses_pre_stop_and_recovers_after_removal(desktop, capsys):
+    from dcp.harnesses import coord_state
+
+    app, _, home = desktop
+    history(home, "completed")
+    origin = "https://core.queue-owner.test"
+
+    class OriginLocalClient(_LocalAppClient):
+        base_url = origin
+
+    # Fake codex binary persists the queued item into queue_1.sqlite like real Codex Desktop.
+    binary = home.parent / "codex"
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sqlite3, sys, time\n"
+        "from pathlib import Path\n"
+        "thread = sys.argv[3]\n"
+        "msg = sys.argv[5]\n"
+        "qid = f'q-{int(time.time() * 1000000)}'\n"
+        "home = Path(os.environ['HOME']) / '.codex'\n"
+        "db = sqlite3.connect(home / 'queue_1.sqlite')\n"
+        "db.execute('CREATE TABLE IF NOT EXISTS queued_items(id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT, queue_order INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)')\n"
+        "payload = json.dumps({'UserInput': {'content': [{'type': 'text', 'text': msg, 'text_elements': []}]}})\n"
+        "db.execute('INSERT INTO queued_items VALUES(?, ?, ?, 0, 0, 0)', (qid, thread, payload))\n"
+        "db.commit()\n"
+        "db.close()\n"
+        "with (Path(os.environ['HOME']) / 'calls').open('a') as f:\n"
+        "    f.write(qid + '\\n')\n"
+        "print(f'Queued message {qid} for thread {thread}.')\n"
+    )
+    binary.chmod(0o700)
+
+    runner = CoordRelayRunner(OriginLocalClient(app), observe_wait_seconds=0)
+    app.coordination.send_message(
+        "demo", target_task_id="T-1", kind="reply", body="reply body", message_id="m-reply-owned"
+    )
+    res = runner.run_once()["results"][0]
+    assert res["outcome"] == "start_unconfirmed"
+    qid = (home.parent / "calls").read_text().strip()
+    assert codex_coord.has_queued_item(home, THREAD, item_id=qid) is True
+
+    # Because qid is still live in queue_1.sqlite, Relay keeps its marker and does NOT dirty hooks.
+    assert coord_state.read_session_dirty(origin, "codex", THREAD)[0] == 0
+    assert hook(app, capsys, "PreToolUse", project="demo") == {}
+    assert hook(app, capsys, "Stop", project="demo") == {}
+
+    # If the queued item is later removed (e.g. user deleted it) without acking the reply,
+    # Stop hook immediately surfaces the un-acked reply instead of losing it.
+    _delete_queue_item(home, qid)
+    assert codex_coord.has_queued_item(home, THREAD, item_id=qid) is False
+    stop_out = hook(app, capsys, "Stop", project="demo")
+    assert "m-reply-owned" in stop_out["reason"]
+
+    # Contrast: if a queued receipt is already absent when start_unconfirmed settles,
+    # Relay rolls back its tentative relay marker and marks dirty so PreToolUse rescues even a note.
+    binary.write_text('#!/bin/sh\necho "Queued message q-missing for thread $3."\n')
+    binary.chmod(0o700)
+    app.coordination.send_message(
+        "demo", target_task_id="T-1", kind="note", body="note body", message_id="m-note-lost"
+    )
+    res2 = runner.run_once()["results"][0]
+    assert res2["outcome"] == "start_unconfirmed"
+    assert coord_state.read_session_dirty(origin, "codex", THREAD)[0] >= 1
+    pre_out = hook(app, capsys, "PreToolUse", project="demo")
+    assert "m-note-lost" in pre_out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_human_turn_grace_defers_for_followup_while_idle_and_dcp_turns_wake_immediately(
+    desktop, monkeypatch
+):
+    import threading
+
+    app, runner, home = desktop
+    monkeypatch.setattr(codex_coord, "_HUMAN_TURN_GRACE_SECONDS", 0.30)
+    monkeypatch.setattr(codex_coord, "_HUMAN_GRACE_POLL_SECONDS", 0.02)
+    sleep_calls: list[float] = []
+    real_sleep = codex_coord.time.sleep
+
+    def spy_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+        real_sleep(seconds)
+
+    monkeypatch.setattr(codex_coord.time, "sleep", spy_sleep)
+
+    # 1. Idle >= grace window: wakes immediately with zero grace sleep.
+    _write_rich_turn(home, THREAD, 1, "completed", completed_at=int(time.time()) - 60, user_text="old human turn")
+    app.coordination.send_message("demo", target_task_id="T-1", body="idle wake", message_id="m-idle")
+    assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
+    assert sleep_calls == []
+    assert (home.parent / "calls").read_text().splitlines() == ["queue"]
+
+    # 2. Recent turn started by a DCP wake notice: wakes immediately with zero grace sleep.
+    dcp_prompt = (
+        "DCP coordination notice for T-1. Read the message with:\n"
+        "dcp msg read --project demo --id m-prev --ack"
+    )
+    _write_rich_turn(home, THREAD, 2, "completed", completed_at=time.time(), user_text=dcp_prompt, item_id="item-dcp")
+    app.coordination.send_message("demo", target_task_id="T-1", body="agent ping", message_id="m-agent")
+    assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
+    assert sleep_calls == []
+    assert len((home.parent / "calls").read_text().splitlines()) == 2
+
+    # 3. Recently completed human turn + user sends follow-up during grace -> seamlessly routes to hook_only.
+    _write_rich_turn(home, THREAD, 3, "completed", completed_at=time.time(), user_text="continue?", item_id="item-h1")
+
+    def user_starts_turn():
+        real_sleep(0.05)
+        _write_rich_turn(home, THREAD, 4, "inProgress", completed_at=None, user_text=None)
+
+    starter = threading.Thread(target=user_starts_turn, daemon=True)
+    starter.start()
+    app.coordination.send_message("demo", target_task_id="T-1", body="during grace", message_id="m-grace-hit")
+    assert runner.run_once()["results"][0]["outcome"] == "hook_only"
+    starter.join(timeout=2)
+    assert len(sleep_calls) >= 1
+    assert len((home.parent / "calls").read_text().splitlines()) == 2  # queue NOT called!
+
+    # 4. Recently completed human turn + user does NOT reply -> wakes automatically once grace expires.
+    sleep_calls.clear()
+    _write_rich_turn(home, THREAD, 5, "completed", completed_at=time.time(), user_text="walked away", item_id="item-h2")
+    t0 = time.monotonic()
+    app.coordination.send_message("demo", target_task_id="T-1", body="after grace", message_id="m-grace-miss")
+    assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
+    assert sum(sleep_calls) >= 0.20 and time.monotonic() - t0 >= 0.20
+    assert len((home.parent / "calls").read_text().splitlines()) == 3
+
+    # 5. Rollout fallback (without thread_history DB) ignores bootstrap AGENTS.md and classifies real user prompt.
+    (home / "thread_history_1.sqlite").unlink()
+    rollout = next(builtins._session_files(THREAD))
+    now = time.time()
+    rollout.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (
+                {"timestamp": now - 2, "payload": {"type": "task_started"}},
+                {"timestamp": now - 1.5, "payload": {"type": "message", "role": "user", "content": [{"type": "text", "text": "# AGENTS.md instructions for /repo"}]}},
+                {"timestamp": now - 1.2, "payload": {"type": "message", "role": "user", "content": [{"type": "text", "text": dcp_prompt}]}},
+                {"timestamp": now - 0.5, "payload": {"type": "task_complete"}},
+            )
+        )
+        + "\n"
+    )
+    is_active, completed_at, is_human = codex_coord._rollout_turn_state(THREAD, builtins._session_files, builtins._new_steps)
+    assert is_active is False and completed_at is not None and is_human is False
+
+
+def test_queue_coalescing_and_per_session_single_flight(desktop, monkeypatch):
+    import threading
+
+    app, _, home = desktop
+    history(home, "completed")
+
+    # A human-queued item must NOT suppress DCP wake coalescing.
+    _write_queue_item(home, "q-human", THREAD, "please also check lint")
+    assert codex_coord.has_queued_item(home, THREAD, dcp_notice_only=True) is False
+
+    # Fake codex binary writes real DCP rows to queue_1.sqlite and sleeps briefly to expose concurrency races.
+    binary = home.parent / "codex"
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sqlite3, sys, time\n"
+        "from pathlib import Path\n"
+        "thread = sys.argv[3]\n"
+        "msg = sys.argv[5]\n"
+        "time.sleep(0.05)\n"
+        "qid = f'q-{time.time_ns()}'\n"
+        "home = Path(os.environ['HOME']) / '.codex'\n"
+        "db = sqlite3.connect(home / 'queue_1.sqlite')\n"
+        "db.execute('CREATE TABLE IF NOT EXISTS queued_items(id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT, queue_order INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)')\n"
+        "payload = json.dumps({'UserInput': {'content': [{'type': 'text', 'text': msg, 'text_elements': []}]}})\n"
+        "db.execute('INSERT INTO queued_items VALUES(?, ?, ?, 0, 0, 0)', (qid, thread, payload))\n"
+        "db.commit()\n"
+        "db.close()\n"
+        "with (Path(os.environ['HOME']) / 'calls').open('a') as f:\n"
+        "    f.write(qid + '\\n')\n"
+        "print(f'Queued message {qid} for thread {thread}.')\n"
+    )
+    binary.chmod(0o700)
+
+    # Burst of 3 messages to the SAME idle session -> single-flight + coalescing queues ONLY 1 wake!
+    for idx in range(3):
+        app.coordination.send_message("demo", target_task_id="T-1", body=f"burst {idx}", message_id=f"m-burst-{idx}")
+    runner = CoordRelayRunner(_LocalAppClient(app), max_workers=4, observe_wait_seconds=0)
+    outcomes = [r["outcome"] for r in runner.run_once()["results"]]
+    assert outcomes.count("start_unconfirmed") == 1
+    assert outcomes.count("hook_only") == 2
+    assert len((home.parent / "calls").read_text().splitlines()) == 1
+
+    # Distinct Codex threads still execute deliver_wake concurrently without blocking one another.
+    entered = threading.Barrier(2)
+    parallel_ok = []
+    real_route = codex_coord.route_delivery
+
+    def barrier_route(home_arg, thread_arg, *args, **kwargs):
+        entered.wait(timeout=2.0)
+        parallel_ok.append(thread_arg)
+        return "parallel hook route"
+
+    monkeypatch.setattr(codex_coord, "route_delivery", barrier_route)
+    folder = home / "sessions" / datetime.now().strftime("%Y/%m/%d")
+    (folder / f"rollout-{OTHER}.jsonl").write_text(
+        json.dumps({"timestamp": time.time(), "payload": {"type": "task_started"}}) + "\n"
+    )
+    app.tasks.add_task("demo", TaskSpec(task_id="T-2", title="other session"))
+    app.tasks.claim_task("demo", "T-2", owner_thread=OTHER, harness="codex")
+    app.coordination.send_message("demo", target_task_id="T-1", body="p1", message_id="m-par-1")
+    app.coordination.send_message("demo", target_task_id="T-2", body="p2", message_id="m-par-2")
+    par_runner = CoordRelayRunner(_LocalAppClient(app), max_workers=2, observe_wait_seconds=0)
+    par_results = par_runner.run_once()["results"]
+    assert len(par_results) == 2 and all(r["outcome"] == "hook_only" for r in par_results)
+    assert set(parallel_ok) == {THREAD, OTHER}
+    assert real_route is not None

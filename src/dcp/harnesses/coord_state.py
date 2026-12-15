@@ -109,12 +109,20 @@ def hook_already_emitted(project: str, host: str, thread: str, message_id: str) 
     return bool(_retry_locked(path, check))
 
 
-def record_relay_delivery(project: str, host: str, thread: str, message_id: str) -> bool:
+def record_relay_delivery(
+    project: str,
+    host: str,
+    thread: str,
+    message_id: str,
+    *,
+    external_ref: str | None = None,
+) -> bool:
     """Mark a message as delivered by Relay without advancing Pre/Stop watermarks."""
     if not (project and host and thread and message_id):
         return False
     path = watch_state_dir()
     name = watch_cache_name(project, host, thread)
+    ref_value = external_ref.strip() if isinstance(external_ref, str) and external_ref.strip() else None
 
     def update(directory: int) -> bool:
         state = _read_json(directory, name, cache=True)
@@ -127,7 +135,24 @@ def record_relay_delivery(project: str, host: str, thread: str, message_id: str)
         if "relay" not in flags:
             flags = [*flags, "relay"]
         seen[message_id] = flags
-        state["seen"] = dict(list(seen.items())[-CACHE_LIMIT:])
+        pruned_seen = dict(list(seen.items())[-CACHE_LIMIT:])
+        state["seen"] = pruned_seen
+        raw_refs = state.get("relay_refs")
+        relay_refs = (
+            {
+                mid: val
+                for mid, val in raw_refs.items()
+                if mid in pruned_seen and isinstance(val, str) and val.strip()
+            }
+            if isinstance(raw_refs, dict)
+            else {}
+        )
+        if ref_value is not None:
+            relay_refs[message_id] = ref_value
+        if relay_refs:
+            state["relay_refs"] = relay_refs
+        else:
+            state.pop("relay_refs", None)
         _write_json(directory, name, state)
         return True
 
@@ -145,18 +170,28 @@ def clear_relay_delivery(project: str, host: str, thread: str, message_id: str) 
 
     def update(directory: int) -> bool:
         state = _read_json(directory, name, cache=True)
+        changed = False
         seen = state.get("seen")
-        if not isinstance(seen, dict) or message_id not in seen:
+        if isinstance(seen, dict) and message_id in seen:
+            flags = seen.get(message_id)
+            if isinstance(flags, list) and "relay" in flags:
+                remaining = [phase for phase in flags if phase != "relay"]
+                if remaining:
+                    seen[message_id] = remaining
+                else:
+                    seen.pop(message_id, None)
+                state["seen"] = seen
+                changed = True
+        relay_refs = state.get("relay_refs")
+        if isinstance(relay_refs, dict) and message_id in relay_refs:
+            relay_refs.pop(message_id, None)
+            if relay_refs:
+                state["relay_refs"] = relay_refs
+            else:
+                state.pop("relay_refs", None)
+            changed = True
+        if not changed:
             return False
-        flags = seen.get(message_id)
-        if not isinstance(flags, list) or "relay" not in flags:
-            return False
-        remaining = [phase for phase in flags if phase != "relay"]
-        if remaining:
-            seen[message_id] = remaining
-        else:
-            seen.pop(message_id, None)
-        state["seen"] = seen
         _write_json(directory, name, state)
         return True
 

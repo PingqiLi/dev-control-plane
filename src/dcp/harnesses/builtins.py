@@ -505,56 +505,80 @@ class CodexAdapter:
         timeout_seconds: float = 15.0,
         allow_headless_resume: bool = False,
     ) -> WakeAttemptResult:
-        from .codex_coord import active_turn, hook_route, hooks_ready
+        from .codex_coord import hooks_ready, route_delivery, thread_delivery_lock
         from .coord_state import record_relay_delivery
 
         thread = _uuid(target_thread)
         if not thread or thread != ref.target_owner_thread:
             return WakeAttemptResult("failed", "Invalid target UUID", capability=self.capability)
         prompt = format_fixed_wake_prompt(ref)
-        idle = _writer_idle(thread)
-        active = (not idle and hooks_ready(self)
-                  and active_turn(_codex_home(), thread, _session_files, _new_steps))
-        reason = hook_route(ref, active)
-        if reason:
-            return WakeAttemptResult("hook_only", reason)
-        binary = resolve_codex_binary()
-        if not binary:
-            return WakeAttemptResult("failed", "Missing codex", capability=self.capability)
-        if allow_headless_resume and idle:
-            # A resume already carries the prompt. Queueing it first would deliver twice.
+        with thread_delivery_lock(thread):
+            idle = _writer_idle(thread)
+            reason = route_delivery(
+                _codex_home(),
+                thread,
+                ref,
+                _session_files,
+                _new_steps,
+                desktop_loaded=not idle,
+                hooks_installed=hooks_ready(self),
+                allow_headless_resume=allow_headless_resume,
+            )
+            if reason:
+                return WakeAttemptResult("hook_only", reason)
+            binary = resolve_codex_binary()
+            if not binary:
+                return WakeAttemptResult("failed", "Missing codex", capability=self.capability)
+            if allow_headless_resume and idle:
+                # A resume already carries the prompt. Queueing it first would deliver twice.
+                result, stdout = _invoke(
+                    [binary, "exec", "resume", "--json", thread, prompt], timeout_seconds
+                )
+                if result.outcome != "wake_enqueued":
+                    return result
+                for line in stdout.splitlines():
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "turn.started":
+                        record_relay_delivery(ref.project_id, self.name, thread, ref.message_id)
+                        return WakeAttemptResult(
+                            "turn_started", "Observed turn.started", capability=self.capability
+                        )
+                return WakeAttemptResult(
+                    "start_unconfirmed", "No turn.started event", capability=self.capability
+                )
             result, stdout = _invoke(
-                [binary, "exec", "resume", "--json", thread, prompt], timeout_seconds
+                [binary, "queue", "--thread", thread, "--message", prompt], timeout_seconds
             )
             if result.outcome != "wake_enqueued":
                 return result
-            for line in stdout.splitlines():
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(event, dict) and event.get("type") == "turn.started":
-                    record_relay_delivery(ref.project_id, self.name, thread, ref.message_id)
-                    return WakeAttemptResult(
-                        "turn_started", "Observed turn.started", capability=self.capability
-                    )
-            return WakeAttemptResult(
-                "start_unconfirmed", "No turn.started event", capability=self.capability
+            receipt = re.search(
+                rf"Queued message ([\w-]{{1,512}}) for thread {thread}\.(?:\s|$)", stdout, re.I
             )
-        result, stdout = _invoke(
-            [binary, "queue", "--thread", thread, "--message", prompt], timeout_seconds
-        )
-        if result.outcome != "wake_enqueued":
-            return result
-        receipt = re.search(
-            rf"Queued message ([\w-]{{1,512}}) for thread {thread}\.(?:\s|$)", stdout, re.I
-        )
-        if not receipt:
-            return WakeAttemptResult(
-                "uncertain", "Missing queue receipt for target thread", capability=self.capability
+            if not receipt:
+                return WakeAttemptResult(
+                    "uncertain", "Missing queue receipt for target thread", capability=self.capability
+                )
+            record_relay_delivery(
+                ref.project_id, self.name, thread, ref.message_id, external_ref=receipt[1]
             )
-        record_relay_delivery(ref.project_id, self.name, thread, ref.message_id)
-        return WakeAttemptResult(result.outcome, result.detail, receipt[1], self.capability)
+            return WakeAttemptResult(result.outcome, result.detail, receipt[1], self.capability)
+
+    def wake_still_pending(
+        self,
+        target_thread: str,
+        *,
+        external_ref: str | None = None,
+        msg_id: str | None = None,
+    ) -> bool:
+        from .codex_coord import has_queued_item
+
+        thread = _uuid(target_thread)
+        if not thread or not external_ref:
+            return False
+        return has_queued_item(_codex_home(), thread, item_id=external_ref)
 
     def observe_turn_started(self, target_thread: str, *, after_ts: float, msg_id: str) -> bool:
         if not msg_id:
