@@ -24,8 +24,8 @@ Before creating, changing, claiming or delivering a TaskBoard task, run `dcp gui
 ## Local checkout discipline
 
 - Keep the primary `main` checkout clean so an editable local `dcp` installation always tracks verified commits; never edit code directly in the primary checkout.
-- Implement and debug changes inside a short-lived Git worktree (via `dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree` or `git worktree add`). Run tests and unreleased CLI code inside the worktree with `PYTHONPATH=src` rather than overwriting the global CLI.
-- After a candidate lands on `main`, fast-forward the primary checkout (`git pull --ff-only`) to refresh the editable CLI and remove the temporary worktree (`dcp worktree gc --apply` or `git worktree remove`).
+- Implement and debug changes inside a short-lived Git worktree (via `dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree --author-model <MODEL>` or `git worktree add`). Run tests and unreleased CLI code inside the worktree with `PYTHONPATH=src` rather than overwriting the global CLI.
+- After a candidate lands on `main`, fast-forward the primary checkout (`git pull --ff-only`) to refresh the editable CLI and remove the temporary worktree (`dcp worktree gc --project <PROJECT_ID> --apply` or `git worktree remove`).
 
 ## Architecture rules
 

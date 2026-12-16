@@ -51,7 +51,7 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
      ```
 ````
 
-You can also open the **Worker 指令** button in the TaskBoard sidebar footer to copy a ready-to-paste single-task prompt tailored to the active project (with an optional Task ID field to dispatch a specific task).
+You can also open the **Worker 指令** button in the TaskBoard sidebar footer to switch between two project-aware prompt modes: **常规并行 Worker** (auto-claim up to 4 ready tasks in parallel or target a specific Task ID) and **目标闭环 Goal Prompt** (closed-loop multi-agent controller targeting a Milestone / Goal anchor or custom Task IDs until verified `done`).
 
 ## 2. Harness identity and owner matrix
 
@@ -74,10 +74,10 @@ export DCP_THREAD_ID="cursor-session-01"
 
 ## 3. Optional session hooks & cross-agent wakeups
 
-DCP can guard agent sessions against stale checkouts and wake idle sessions when peer messages or operator decisions arrive:
+DCP can guard agent sessions against stale checkouts (including compaction-resilient 5-event guard re-injection across `SessionStart`, `SubagentStart`, `PostCompact`, `UserPromptSubmit` and `PreToolUse` on `codex` and `claude-code`) and wake idle sessions when peer messages or operator decisions arrive:
 
 ```sh
-dcp hook install --hosts antigravity,codex
+dcp hook install --hosts antigravity,codex,claude-code
 dcp hook status
 dcp coord doctor
 dcp coord install-hooks

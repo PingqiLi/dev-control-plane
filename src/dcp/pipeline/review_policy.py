@@ -160,22 +160,29 @@ class PreLandCI:
         return app.skip_direct_done and (profile == "artifact_integrity" or app.skip_auto_split)
 
 
-def pre_land_config(spec: ProjectSpec) -> dict[str, Any]:
+def pre_land_config(spec: ProjectSpec, *, allow_metadata_only: bool = False) -> dict[str, Any]:
     cfg = resolve_pre_land(spec.config)
     candidate = candidate_reviewer_config(spec.config)
     review = review_post_land_cfg(candidate)
     if review.get("default_reviewers") or review.get("fallback_reviewers"):
-        validate_reviewer_references(review, resolve_reviewer_profiles(candidate), section="review.pre_land")
+        validate_reviewer_references(
+            review,
+            resolve_reviewer_profiles(candidate, allow_metadata_only=allow_metadata_only),
+            section="review.pre_land",
+        )
     if cfg.get("reviewer_timeout_seconds") is not None and "timeout_seconds" in cfg:
-        _validate_serial_review_budget(candidate, cfg["reviewer_timeout_seconds"], cfg["timeout_seconds"])
+        _validate_serial_review_budget(
+            candidate, cfg["reviewer_timeout_seconds"], cfg["timeout_seconds"],
+            allow_metadata_only=allow_metadata_only,
+        )
     return cfg
 
 
-def _validate_serial_review_budget(config, per_reviewer, total):
+def _validate_serial_review_budget(config, per_reviewer, total, *, allow_metadata_only: bool = False):
     """Budget explicitly configured serial reviewer stages within one worker claim."""
     review = review_post_land_cfg(config)
     policy = acceptance_batch_policy(config)
-    profiles = resolve_reviewer_profiles(config)
+    profiles = resolve_reviewer_profiles(config, allow_metadata_only=allow_metadata_only)
     disabled = policy["disabled_reviewers"]
     serial_policy = policy["execution_mode"] == "escalating" or any(
         k in review for k in ("enable_failover", "max_failover_attempts", "fallback_reviewers")

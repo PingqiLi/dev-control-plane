@@ -1,6 +1,8 @@
 ---
 id: dcp-ac-signoff-hash
 status: active
+title: "评审快照与人工签收必须对全部两类验收条件计算一致摘要"
+plain_summary: "评审冻结验收合同时包含了常规与探索性两类验收条件，人工签收校验时也必须把两类条件一并纳入摘要计算。否则只要任务带有探索性验收条件，即便内容完全未改动也会被误判为条件变更而退回待验收，陷入反复重审循环。"
 mechanism: Review hashed both acceptance lists, but approve_accept hashed only acceptance. Unchanged exploratory criteria therefore looked stale at signoff.
 check: Use acceptance_contract_sha256(task.acceptance, task.exploratory_acceptance) at both snapshot and signoff. Verify approval succeeds unchanged and returns 409 after editing either list.
 applies_to_paths:

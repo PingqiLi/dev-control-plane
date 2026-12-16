@@ -72,7 +72,7 @@ git pull --ff-only dcp-local <DEFAULT_BRANCH>
 dcp worktree gc --project <PROJECT_ID> --apply
 ```
 
-Project-scoped `dcp worktree gc --project <PROJECT_ID> --apply` leaves other registered mirrors untouched and only prunes clean, eligible worktrees (recently squash-merged worktrees may remain until eligible).
+Project-scoped `dcp worktree gc --project <PROJECT_ID> --apply` leaves other registered mirrors untouched and prunes clean, eligible worktrees. Successful `dcp land` records the exact landed commit SHA in the worktree's Git admin directory (`dcp-landed.json`), so clean squash-merged worktrees are automatically recognized and pruned after a short grace window (default 10 minutes, configurable via `DCP_WORKTREE_LANDED_GRACE_SECONDS`) without waiting for commit-ancestry or stale-commit thresholds; any new commit or uncommitted edit revokes eligibility.
 
 ## Handle a scope change or external blocker
 

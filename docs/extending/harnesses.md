@@ -48,7 +48,7 @@ Check the CLI version and supported flags before enabling reviews. Gemini CLI ne
 
 ## Choose headless permissions
 
-Use `dcp harness run --harness agy --permission workspace_dev --prompt "Run pytest and fix failing tests"` for a local development turn. Direct runs default to `readonly`. Worker dispatch defaults to `workspace_dev`. Both use the same [machine-local ceiling](../reference/configuration.md#machine-local-harness-permissions).
+Use `dcp harness run --harness agy --permission workspace_dev --prompt "Run pytest and fix failing tests"` for a local development turn. Direct `harness run` invocations and queued CLI `coord dispatch` requests default to `readonly`, whereas programmatic / TaskBoard `dispatch_workers` launches default to `workspace_dev`. All of them enforce the same [machine-local ceiling](../reference/configuration.md#machine-local-harness-permissions).
 
 | Harness | `readonly` | `workspace_dev` | `workspace_full` |
 | --- | --- | --- | --- |

@@ -13,7 +13,7 @@ A new claim invalidates the old notification. An unavailable mailbox leaves the
 task discoverable in the ready queue and records `task.dependency_wake_failed`
 in the audit log.
 
-1. Read the note with `dcp msg read --id <MESSAGE_ID>`. The current status in
+1. Read and acknowledge the note with `dcp msg read --id <MESSAGE_ID> --ack`. The current status in
    `message.metadata` is `recheck`, `contract_changed`, `stale` or `expired`.
    Recheck the task in the queue even after a timeout.
 2. Refresh `dcp guide` and check the live task with `dcp task show --id <TASK_ID>`.
@@ -46,7 +46,7 @@ receive the fixed read command through its existing hooks. Without hooks,
 the relay can queue the command. A conflict never requests a second
 headless writer. An unconfirmed wake needs inspection before another attempt.
 
-1. Read the note with `dcp msg read --id <MESSAGE_ID>`. If its status is
+1. Read and acknowledge the note with `dcp msg read --id <MESSAGE_ID> --ack`. If its status is
    `stale` or `expired`, check live ownership before taking any action.
    Acknowledgment only clears the note.
 2. In the original worktree, run `dcp task context --id <TASK_ID>` and

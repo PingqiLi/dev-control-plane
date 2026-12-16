@@ -194,7 +194,13 @@ The relay never edits a user's queue or launches a second writer for an active t
 
 ## Address a worker across hosts
 
-The durable mailbox works across Harness × Model combinations. A Codex author can send a request to a Claude Code reviewer, or to a declared CLI harness running another model. An Antigravity sidecar is one way to host the relay. On macOS and Linux, `coord install-service` can install a per-user launchd or systemd service. Select the backend with `--backend` and remove it with `--uninstall`.
+The durable mailbox works across Harness × Model combinations. A Codex author can send a request to a Claude Code reviewer, or to a declared CLI harness running another model. An Antigravity sidecar is one way to host the unified local relay: use `dcp coord setup-sidecar` to install and enable it (accepting `--poll-seconds`, default `3.0`, optional `--harness <HARNESS>` to filter to one harness instead of relaying all local harnesses, and `--no-enable` to write the definition without enabling it immediately):
+
+```sh
+dcp coord setup-sidecar --poll-seconds 3
+```
+
+On macOS and Linux, `coord install-service` can also install a per-user launchd or systemd service (or `antigravity-sidecar`). Select the backend with `--backend` and remove it with `--uninstall`.
 
 Send to a task to address its current owner generation, or use `--to-thread` and `--to-harness` for a session address. Live registrations in `coord_endpoints` associate project, harness and session with a host until their TTL expires. An explicit `--to-host` routes to the named host. Use `--to-model` for a headless model subscription and `--from-model` to identify the author. A sender can attest its identity with the active `--from-task` claim token. With `--strict-sender`, Core rejects messages without a matching token or active owner session.
 

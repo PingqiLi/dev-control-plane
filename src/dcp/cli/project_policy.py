@@ -35,7 +35,7 @@ def add_arguments(sub):
 
 def _load(path):
     spec = ProjectSpec.from_file(path)
-    pre_land_config(spec)
+    pre_land_config(spec, allow_metadata_only=True)
     default_registry().get(spec.adapter)
     return spec
 

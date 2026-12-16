@@ -73,6 +73,7 @@ class ReviewerProfile:
         spec: dict[str, Any],
         *,
         registry: ReviewerHarnessRegistry | None = None,
+        allow_metadata_only: bool = False,
     ) -> ReviewerProfile | None:
         if not isinstance(spec, dict):
             return None
@@ -82,7 +83,7 @@ class ReviewerProfile:
         if not cli or not model or not reg.has(cli):
             return None
         host = reg.resolve(cli)
-        if getattr(host.headless_run, "reviewer", True) is None:
+        if not allow_metadata_only and getattr(host.headless_run, "reviewer", True) is None:
             return None
         cli = host.name
         rid = str(spec.get("id") or profile_id).strip() or str(profile_id).strip()
@@ -104,6 +105,7 @@ def resolve_reviewer_profiles(
     project_config: dict[str, Any] | None,
     *,
     registry: ReviewerHarnessRegistry | None = None,
+    allow_metadata_only: bool = False,
 ) -> dict[str, ReviewerProfile]:
     """Load declared reviewer profiles from project config, falling back to high-capability defaults."""
     acc_cfg = review_post_land_cfg(project_config)
@@ -113,7 +115,9 @@ def resolve_reviewer_profiles(
     for pid, spec in merged.items():
         if not isinstance(spec, dict):
             continue
-        prof = ReviewerProfile.from_dict(str(pid), spec, registry=reg)
+        prof = ReviewerProfile.from_dict(
+            str(pid), spec, registry=reg, allow_metadata_only=allow_metadata_only,
+        )
         if prof is not None:
             out[prof.profile_id] = prof
     return out

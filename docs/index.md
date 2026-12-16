@@ -16,16 +16,24 @@ In v1.0.0, browse 4-column Kanban, dense List and interactive DAG views (with a 
 - [Tasks, dependencies and leases](concepts/tasks-and-leases.md)
 - [Delivery and settlement](concepts/delivery-and-settlement.md)
 - [Review and acceptance](concepts/acceptance.md)
+- [Rework policy and repair budgets](concepts/rework.md)
 - [Storage and retention](concepts/storage.md)
 
 ## Guides
 
 - [Claim and deliver work](guides/worker-workflow.md)
+- [Choose paths for each stage of a task](guides/path-coordination.md)
+- [Verify parallel delivery](guides/parallel-delivery.md)
+- [Resume work and resolve conflicts](guides/task-resumption.md)
 - [Read the TaskBoard](guides/taskboard.md)
 - [Connect GitHub](guides/github.md)
 - [Coordinate workers](guides/coordination.md)
 - [Find current bottlenecks with Patrol](guides/patrol.md)
 - [Distill evidence with Compound](guides/compound.md)
+- [Resolve development ownership from paths (Domain Map)](guides/domain-map.md)
+- [Verify domain matching during a release](guides/compound-domain-rollout.md)
+- [Measure rework timing and quality](guides/rework-metrics.md)
+- [Prevent repeat fixes and measure the result](guides/rework-prevention.md)
 
 ## Reference
 
@@ -38,6 +46,7 @@ In v1.0.0, browse 4-column Kanban, dense List and interactive DAG views (with a 
 - [Self-host Core](operations/self-hosting.md)
 - [Back up and restore](operations/backup-and-restore.md)
 - [Upgrade and recover](operations/upgrades-and-recovery.md)
+- [Independent TaskBoard releases](operations/ui-releases.md)
 
 ## Extending
 

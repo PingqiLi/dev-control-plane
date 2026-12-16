@@ -28,7 +28,12 @@ To receive real-time GitHub issue, PR and check events without waiting for polli
 POST https://<your-dcp-host>/v1/projects/<PROJECT_ID>/webhooks/github
 ```
 
-Configure the same shared secret on GitHub and Core's webhook secret environment variable; DCP verifies `X-Hub-Signature-256` (HMAC-SHA256) before enqueueing any event.
+Configure the same shared secret on GitHub and on `dcp serve` using either of two mechanisms:
+
+- **Config file (CLI flag)**: pass `--webhook-secrets-config <PATH>` to `dcp serve`, pointing to a JSON or TOML file mapping `<project_id> -> <secret>` (either top-level `{"my-project": "<shared-secret>"}` or nested `{"projects": {"my-project": "<shared-secret>"}}`).
+- **Environment variable**: set `DCP_WEBHOOK_SECRETS_JSON` to a JSON object mapping `<project_id> -> <secret>`, for example `DCP_WEBHOOK_SECRETS_JSON='{"my-project":"<shared-secret>"}'`.
+
+When both are configured, `--webhook-secrets-config` overrides `DCP_WEBHOOK_SECRETS_JSON` for matching project IDs. Once configured, DCP verifies the `X-Hub-Signature-256` (HMAC-SHA256) signature on `POST /v1/projects/<PROJECT_ID>/webhooks/github` before enqueueing any event, and rejects requests for projects without a configured secret.
 
 ## Delivery and backup commands
 

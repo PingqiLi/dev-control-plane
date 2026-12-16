@@ -32,7 +32,7 @@ dcp status
    git pull --ff-only dcp-local <DEFAULT_BRANCH>
    dcp worktree gc --project <PROJECT_ID> --apply
    ```
-   `dcp worktree gc` only prunes clean, eligible worktrees (merged by commit ancestry or past the stale-commit threshold); recently squash-merged worktrees may remain until eligible.
+   Successful `dcp land` records the exact landed commit SHA in the worktree's Git admin directory (`dcp-landed.json`), so `dcp worktree gc` automatically recognizes clean squash-merged worktrees after a short grace window (default 10 minutes, configurable via `DCP_WORKTREE_LANDED_GRACE_SECONDS`) without relying on old commit-ancestry checks; new commits or uncommitted edits revoke eligibility.
 
 To connect Codex, Claude Code, Antigravity, Cursor, Gemini CLI or custom coding agents to this repository, follow [Connect coding agents](agent-setup.md) and the [worker workflow](../guides/worker-workflow.md).
 
@@ -65,7 +65,7 @@ For a new project already backed by a canonical repository, use `dcp project reg
 | **`dcp doctor` fails `git_merge_tree_write_tree`** | Atomic worktree-free landing requires **Git 2.38+**. Upgrade Git (e.g. `brew install git` on macOS or the Git PPA on Ubuntu 22.04). |
 | **How do I stop the background Core started by `dcp up`?** | `dcp up` prints the server PID and logs to `~/.local/state/dcp/up.log`. Send `kill <PID>` (SIGTERM) for a graceful shutdown. |
 | **Port 8780 is already in use (or bound to another database)** | Start on a different loopback port with `dcp up --port 8781` (or point to the matching `--db <DB_PATH>`). |
-| **`dcp up` / `dcp init` exits with code 2 when a remote `client.toml` exists** | Local-database commands refuse to run against a remote `DCP_CONFIG` profile. Temporarily run `unset DCP_CONFIG` or pass `--db ~/.local/state/dcp/state.sqlite3`. |
+| **`dcp up` / `dcp init` exits with code 2 when a remote `client.toml` exists** | Local-database commands refuse to run against a remote target. If `~/.config/dcp/client.toml` exists, `unset DCP_CONFIG` alone is not enough because the CLI still reads the default client profile. Pass the global `--db <PATH>` option **before** the subcommand to force direct local SQLite access, for example `dcp --db ~/.local/state/dcp/state.sqlite3 up`, `dcp --db ~/.local/state/dcp/state.sqlite3 init`, `dcp --db <DB_PATH> backup snapshots/today`, or `dcp --db <DB_PATH> recover expire-leases`. |
 | **`dcp task claim --id T-1 --harness human` asks for `--owner`** | `human` auto-falls back to your OS user / `git user.name` only when `--worktree` is passed. Either add `--worktree` or pass `--owner alice`. |
 | **Primary checkout does not show newly landed commits** | Local `dcp init` delivers to the canonical bare repository (`dcp-local`). Run `git pull --ff-only dcp-local <DEFAULT_BRANCH>` (using `default_branch` from the `dcp init` receipt) in your primary checkout (or configure `dcp mirror sync`). |
-| **Docker verification fails or produces root-owned artifacts** | Confirm `docker info` succeeds and required images are pulled; pass `--verify-container-user` (or set `docker_user` in `[verify]`) if your host needs UID:GID mapping. See [Docker & PostgreSQL example](../../examples/docker-postgres/README.md). |
+| **Docker verification fails or produces root-owned artifacts** | Confirm `docker info` succeeds and required images are pulled; pass `--verify-container-user <UID:GID>` when starting `dcp serve` (a server startup option, not a `[verify]` key in `project.toml`) if your host needs UID:GID mapping. See [Docker & PostgreSQL example](../../examples/docker-postgres/README.md). |

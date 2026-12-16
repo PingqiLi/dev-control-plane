@@ -1,6 +1,8 @@
 ---
 id: dcp-escalation-metadata-hygiene
 status: active
+title: "人工裁决与仲裁元数据清理必须在同一事务内原子提交"
+plain_summary: "处理任务升级的批准并解除阻塞时，任务状态变更、裁决历史记录以及旧仲裁和返工元数据的清理必须在同一次事务中完成。切勿拆成两次独立提交，否则并发写入方会在窗口期内读到过期信息，或导致新一轮升级数据被后续清理误抹。"
 mechanism: A second context write after decision settlement could expose stale arbitration metadata and then erase a newer escalation.
 check: Settle approve_and_unblock with extra_context_updates in submit_decision. Verify another writer sees the cleared arbitration metadata immediately and its replacement survives the router response.
 applies_to_paths:
