@@ -12,6 +12,7 @@ Fixes all v2 adversarial findings:
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import threading
@@ -30,8 +31,11 @@ from ..core.errors import ConflictError, ValidationError
 from ..core.projects import ProjectSpec
 from .verification_summary import pack_summary, unpack_summary
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
+from ..core.test_failures import ingest_verification_result, load_step_event_payloads
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
+
+_LOG = logging.getLogger(__name__)
 
 
 # Existing rows predate modes and remain eligible. Filter before ORDER BY/LIMIT
@@ -93,6 +97,12 @@ class PreparedExternalResult:
     timestamp: float
     summary_json: str
     publication_digests: tuple[str, ...] = ()
+    step_payloads: dict[str, dict[str, Any]] | None = None
+    task_id: str | None = None
+    operation_id: str | None = None
+    base_sha: str | None = None
+    integration_tree_sha: str | None = None
+    docker_image: str | None = None
 
 
 class _InflightRun:
@@ -217,6 +227,10 @@ class VerificationService:
         cancel_event: threading.Event | None = None,
         review_prefix: _ReviewPrefix | None = None,
         base: str | None = None,
+        task_id: str | None = None,
+        operation_id: str | None = None,
+        base_sha: str | None = None,
+        integration_tree_sha: str | None = None,
         now: float | None = None,
     ) -> VerificationResult:
         run_spec = self.build_run_spec(
@@ -236,6 +250,10 @@ class VerificationService:
             shared_venv_dir=shared_venv_dir,
             cancel_event=cancel_event,
             mode=mode,
+            task_id=task_id,
+            operation_id=operation_id,
+            base_sha=base_sha or base,
+            integration_tree_sha=integration_tree_sha,
             now=now,
         )
 
@@ -406,6 +424,10 @@ class VerificationService:
         mode: str | None = None,
         _review_prefix: _ReviewPrefix | None = None,
         _base: str | None = None,
+        task_id: str | None = None,
+        operation_id: str | None = None,
+        base_sha: str | None = None,
+        integration_tree_sha: str | None = None,
         now: float | None = None,
     ) -> VerificationResult:
         resolved_spec = self.resolve_run_spec(spec, run_spec)
@@ -547,6 +569,7 @@ class VerificationService:
                 }
                 writer = self.db.cas.with_publication_pin(lambda d: self._pin_attempt(spec.project_id, run_id, [d]))
                 final_json, _ = pack_summary(summary, writer)
+                step_payloads = load_step_event_payloads(self.db.cas, result)
                 with self.db.write() as conn:
                     settled = conn.execute(
                         "UPDATE verification_runs SET status = ?, summary_json = ?, "
@@ -572,6 +595,20 @@ class VerificationService:
                         now=done_ts,
                     )
                     self._release_attempt(conn, spec.project_id, run_id)
+                    try:
+                        ingest_verification_result(
+                            conn,
+                            result,
+                            step_payloads=step_payloads,
+                            task_id=task_id,
+                            operation_id=operation_id,
+                            base_sha=base_sha or _base,
+                            integration_tree_sha=integration_tree_sha,
+                            docker_image=resolved_spec.docker_image,
+                            now=done_ts,
+                        )
+                    except Exception:
+                        _LOG.warning("failed to ingest test failures for run %s", run_id, exc_info=True)
                 reserved_run_id = None
             except Exception as exc:
                 if reserved_run_id is not None:
@@ -767,7 +804,18 @@ class VerificationService:
 
             summary_json, parts = pack_summary(summary, writer)
             staged = parts if central_existing_ev else (*parts, evidence_sha)
-            return PreparedExternalResult(result, effective_outcome, owner_id, ts, summary_json, staged)
+            step_payloads = load_step_event_payloads(self.db.cas, result)
+            return PreparedExternalResult(
+                result,
+                effective_outcome,
+                owner_id,
+                ts,
+                summary_json,
+                staged,
+                step_payloads=step_payloads,
+                operation_id=operation_id,
+                docker_image=run_spec.docker_image,
+            )
 
     @contextmanager
     def staged_external_result(self, run_spec, **kwargs):
@@ -794,6 +842,20 @@ class VerificationService:
             conn, "verification_run", f"{result.project_id}:{result.run_id}",
             result.all_cas_digests(), now=prepared.timestamp,
         )
+        try:
+            ingest_verification_result(
+                conn,
+                result,
+                step_payloads=prepared.step_payloads,
+                task_id=prepared.task_id,
+                operation_id=prepared.operation_id,
+                base_sha=prepared.base_sha,
+                integration_tree_sha=prepared.integration_tree_sha,
+                docker_image=prepared.docker_image,
+                now=prepared.timestamp,
+            )
+        except Exception:
+            _LOG.warning("failed to ingest external test failures for run %s", result.run_id, exc_info=True)
 
     def record_external_result(
         self,

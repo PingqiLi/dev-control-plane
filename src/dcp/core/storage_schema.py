@@ -24,3 +24,6 @@ def add_storage_governance_indexes(conn: sqlite3.Connection) -> None:
         " kind TEXT NOT NULL,payload_json TEXT NOT NULL, PRIMARY KEY(project_id,schedule_id,due_at))",
     ):
         conn.execute(statement)
+    from .test_failures import ensure_test_failures_schema
+
+    ensure_test_failures_schema(conn)

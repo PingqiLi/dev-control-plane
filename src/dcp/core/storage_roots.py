@@ -13,8 +13,14 @@ from .errors import NotFoundError, ValidationError
 from .schema import loads_strict_json
 
 _DIGEST = re.compile("[0-9a-f]{64}")
-_TEXT = {"stdout_cas_sha256", "stderr_cas_sha256", "description_cas_sha256", "issue_body_cas_sha256"}
-_RUNNER_LOCAL = {"stdout_cas_sha256", "stderr_cas_sha256", "evidence_cas_sha256"}
+_TEXT = {
+    "stdout_cas_sha256",
+    "stderr_cas_sha256",
+    "test_events_cas_sha256",
+    "description_cas_sha256",
+    "issue_body_cas_sha256",
+}
+_RUNNER_LOCAL = {"stdout_cas_sha256", "stderr_cas_sha256", "test_events_cas_sha256", "evidence_cas_sha256"}
 
 
 # Only document expansions are shared. Each mark reads the current SQLite roots.

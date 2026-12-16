@@ -1180,6 +1180,9 @@ def _execute_operation(
                 mode=verify_mode,
                 allow_reuse=bool(payload.get("allow_reuse", True)),
                 cancel_event=cancel_event,
+                task_id=payload.get("task_id"),
+                operation_id=op.operation_id,
+                base_sha=payload.get("authoritative_base_sha") or payload.get("expected_base_sha"),
             )
         except VerificationSkipped as exc:
             return "succeeded", {"status": "skipped", "reason": str(exc), "commit_sha": commit_sha}, None

@@ -117,7 +117,9 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
             return _stop(payload, base, "requires_rebase", "integration tree requires CI on an updated candidate")
         with app.lifecycle.cancellation(cancel):
             result = app.verifier.execute_spec(
-                spec, plan, allow_reuse=False, cancel_event=cancel, mode=mode)
+                spec, plan, allow_reuse=False, cancel_event=cancel, mode=mode,
+                task_id=payload.get("task_id"), operation_id=op.operation_id,
+                base_sha=base, integration_tree_sha=tree)
     except VerificationSkipped as exc:
         return _stop(payload, base, "integration_check_unavailable", str(exc))
     proof.update(basis="integration_tree", verified_commit=candidate, run_id=result.run_id,
