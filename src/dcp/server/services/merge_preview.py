@@ -10,6 +10,7 @@ from ...core.contracts import WakeSignal
 from ...core.errors import ConflictError, ValidationError
 from ...core.schema import check_git_sha
 from ...core.verify_policy import VerificationSkipped
+from ...executors.workspace import git_diff_paths
 from ...pipeline.merge import (
     GitMergeTreeUnsupported, GitRefMissing, MergeConflict, is_commit_ancestor,
     projected_pr_tree, task_delivery_path_changes,
@@ -85,6 +86,10 @@ def preview(app, spec, op, pr, observations, *, strategy=None):
     return None
 
 
+def _verify_mode(payload):
+    return "full" if payload.get("mode") == "full" else "targeted"
+
+
 def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
     """An extra verification of the integration tree never substitutes for exact-head CI."""
     payload = op.payload
@@ -96,26 +101,27 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
         proof["basis"] = "candidate_tree"
         return None
     repo = Path(spec.config["verify"]["repo_path"])
-    paths, _ = task_delivery_path_changes(repo, base, tree)
     # Create only an unreferenced object. Git's ordinary pruning can reclaim
     # it after verification. Its first parent defines the actual change set.
     parents = ["-p", base] + (["-p", head] if proof["strategy"] == "merge" else [])
     candidate = _git(repo, "-c", "user.name=DCP", "-c", "user.email=dcp@localhost",
                      "commit-tree", tree, *parents, "-m", f"Verify integration of {head} on {base}")
+    changed = git_diff_paths(repo, f"{base}..{candidate}")
+    mode = _verify_mode(payload)
     try:
         plan = app.verifier.build_run_spec(
             spec, plugin, aggregate_key=op.aggregate_key, commit_sha=candidate,
-            changed_files=paths, source_repo_path=str(repo), mode="full",
+            changed_files=changed, source_repo_path=str(repo), mode=mode,
         )
         if plan.executor not in ("local_sandbox", "docker_host") or plan.commit_sha != candidate:
             return _stop(payload, base, "requires_rebase", "integration tree requires CI on an updated candidate")
         with app.lifecycle.cancellation(cancel):
             result = app.verifier.execute_spec(
-                spec, plan, allow_reuse=False, cancel_event=cancel, mode="full")
+                spec, plan, allow_reuse=False, cancel_event=cancel, mode=mode)
     except VerificationSkipped as exc:
         return _stop(payload, base, "integration_check_unavailable", str(exc))
     proof.update(basis="integration_tree", verified_commit=candidate, run_id=result.run_id,
-                 verification_status=result.status, plan_digest=plan.plan_digest)
+                 verification_mode=mode, verification_status=result.status, plan_digest=plan.plan_digest)
     state, error = operation_outcome(result, cancel)
     if state != "succeeded" or result.commit_sha != candidate:
         _, receipt, _ = _stop(payload, base, "integration_check_failed", error,
