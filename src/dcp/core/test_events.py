@@ -338,7 +338,15 @@ def parse_pytest_events_dir(
                 saw_session_finish = True
 
     failures = sorted(
-        failures_by_key.values(),
+        (
+            f
+            for f in failures_by_key.values()
+            if not (
+                f["failure_kind"] == "test_failure"
+                and f["nodeid"] in crashed_nodeids
+                and "crashed while running" in (f["message"] + " " + f["traceback_excerpt"]).lower()
+            )
+        ),
         key=lambda f: (f["ts"], f["nodeid"], f["phase"], f["attempt"]),
     )
     failed_nodeids_set = {f["nodeid"] for f in failures}
