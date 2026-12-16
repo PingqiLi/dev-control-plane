@@ -1994,7 +1994,7 @@ def load_json_dict(path: Path) -> dict[str, Any]:
 
 def install_hooks(
     *,
-    hosts: list[str] | tuple[str, ...] = ("antigravity", "codex"),
+    hosts: list[str] | tuple[str, ...] = SUPPORTED_HOOK_HOSTS,
     dcp_bin: str | None = None,
     antigravity_config: Path | None = None,
     codex_hooks_config: Path | None = None,
@@ -2005,7 +2005,7 @@ def install_hooks(
                             codex_config=codex_toml_config)
 
 
-def uninstall_hooks(*, hosts=("antigravity", "codex"), antigravity_config=None, codex_hooks_config=None,
+def uninstall_hooks(*, hosts=SUPPORTED_HOOK_HOSTS, antigravity_config=None, codex_hooks_config=None,
                     claude_config=None):
     return _configure_hosts(hosts, None, antigravity_config, codex_hooks_config, claude_config, remove=True)
 

@@ -67,6 +67,7 @@ from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
 from .pre_land_worker import candidate_checkout, drain_pre_land_slots, maybe_compact_preland_workdir
 from .preview import local_preview_client
+from .serve_config import load_webhook_secrets
 from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, path_observation, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
 from .hints import CLI_HELP_EPILOG, ack_command, task_command
@@ -829,6 +830,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--port", type=int, default=8780)
     p_srv.add_argument("--auth-config", type=Path)
     p_srv.add_argument("--trusted-proxy-config", type=Path, help="Trusted proxy and portal JSON/TOML settings")
+    p_srv.add_argument("--webhook-secrets-config", type=Path, help="GitHub webhook secrets JSON/TOML (overrides DCP_WEBHOOK_SECRETS_JSON)")
     p_srv.add_argument("--workers", type=int, default=4, help="embedded worker threads (0..16)")
     _add_verify_capacity_args(p_srv)
     p_srv.add_argument(
@@ -972,7 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_mirror_gc_subcommand(p_mir_sub)
 
     # 12. hook
-    p_hook = sub.add_parser("hook", help="manage cross-host SessionStart workspace freshness guard hooks")
+    p_hook = sub.add_parser("hook", help="manage cross-host 5-event compaction-guard and task-watch hooks")
     p_hook_sub = p_hook.add_subparsers(dest="action", required=True)
     h_ss = p_hook_sub.add_parser("session-start", help="read-only SessionStart/SubagentStart guard (reads host JSON from stdin)")
     h_ss.add_argument("--host", default=None, help="host contract (auto-detected if omitted)")
@@ -989,20 +991,16 @@ def build_parser() -> argparse.ArgumentParser:
     for action in ("task-watch", "coord-watch"):
         add_watch_options(p_hook_sub.add_parser(action, help=f"run the {action} hook"), action)
 
-    h_inst = p_hook_sub.add_parser("install", help="idempotently install SessionStart and task-watch hooks into agent host configs")
-    h_inst.add_argument(
-        "--hosts",
-        default="antigravity,codex",
-        help="comma-separated registered hook hosts (default: antigravity,codex)",
-    )
+    h_inst = p_hook_sub.add_parser("install", help="idempotently install 5-event compaction-guard and task-watch hooks (antigravity, codex, claude-code)")
+    h_inst.add_argument("--hosts", default="antigravity,codex,claude-code", help="comma-separated registered hook hosts (default: antigravity,codex,claude-code)")
     h_inst.add_argument("--dcp-bin", default=None, help="explicit path to dcp executable")
     h_inst.add_argument("--antigravity-config", type=Path, default=None, help="override Antigravity hooks.json path")
     h_inst.add_argument("--codex-hooks-config", type=Path, default=None, help="override Codex hooks.json path")
     h_inst.add_argument("--codex-toml-config", type=Path, default=None, help="override Codex config.toml path (read-only)")
     h_inst.add_argument("--claude-config", type=Path, default=None, help="override Claude settings.json path")
 
-    h_uninst = p_hook_sub.add_parser("uninstall", help="remove DCP SessionStart and task-watch hooks from agent host configs")
-    h_uninst.add_argument("--hosts", default="antigravity,codex", help="comma-separated hosts to remove from")
+    h_uninst = p_hook_sub.add_parser("uninstall", help="remove DCP 5-event compaction-guard and task-watch hooks from agent host configs")
+    h_uninst.add_argument("--hosts", default="antigravity,codex,claude-code", help="comma-separated hosts to remove from (default: antigravity,codex,claude-code)")
     h_uninst.add_argument("--antigravity-config", type=Path, default=None)
     h_uninst.add_argument("--codex-hooks-config", type=Path, default=None)
     h_uninst.add_argument("--claude-config", type=Path, default=None)
@@ -1246,11 +1244,10 @@ def _build_local_app(args: argparse.Namespace) -> ControlPlaneApp:
     proxy_access = TrustedProxyConfig.from_file(args.trusted_proxy_config) if getattr(args, "trusted_proxy_config", None) else None
     capacity_gate = (_capacity_gate(args, db.path.parent, db.path.parent / "workspaces")
                      if args.command in ("serve", "worker") else None)
+    webhook_secrets = (load_webhook_secrets(getattr(args, "webhook_secrets_config", None))
+                       if args.command == "serve" or getattr(args, "webhook_secrets_config", None) else None)
     return ControlPlaneApp(
-        db,
-        auth=auth,
-        proxy_access=proxy_access,
-        capacity_gate=capacity_gate,
+        db, auth=auth, proxy_access=proxy_access, webhook_secrets=webhook_secrets, capacity_gate=capacity_gate,
         docker_limits=DockerLimits(container_user=getattr(args, "verify_container_user", None)),
     )
 

@@ -16,8 +16,10 @@ from ..harnesses.protocol import Harness
 from ..server.proxy_access import is_loopback_host
 from .client import _find_git_toplevel, _LocalAppClient, _q, _read_project_from_local_config
 from .errors import BOUNDARY_ERRORS, emit_error
-from .workspace_guard import (resolve_canonical_remote, get_daemon_status, inspect_hooks, inspect_mirrors_health,
-                              read_local_dcp_file, resolve_primary_repo_root, _git_text, _task_watch_health)
+from .guard_session import collect_doctor_guard_warnings
+from .workspace_guard import (SUPPORTED_HOOK_HOSTS, resolve_canonical_remote, get_daemon_status, inspect_hooks,
+                              inspect_mirrors_health, read_local_dcp_file, resolve_primary_repo_root, _git_text,
+                              _task_watch_health)
 
 
 def _can_run(argv):
@@ -86,7 +88,27 @@ def _harness_checks(root, config, check):
         _reviewers(root, candidate_reviewer_config(config), check, registry=registry, reports=reports)
 
 
-def _project_checks(root, anchor, project, args, client, check):
+def _host_hooks_healthy(info: dict) -> bool:
+    if not isinstance(info, dict) or not info.get("installed") or not info.get("covers_compact", True):
+        return False
+    trust = info.get("codex_trust")
+    if isinstance(trust, dict) and not trust.get("trusted"):
+        return False
+    if not (info.get("task_watch") or {}).get("installed"):
+        return False
+    for key in ("task_watch", "subagent_start", "post_compact", "guard_watch"):
+        slot = info.get(key)
+        if not isinstance(slot, dict):
+            continue
+        if not slot.get("installed"):
+            return False
+        slot_trust = slot.get("codex_trust")
+        if isinstance(slot_trust, dict) and not slot_trust.get("trusted"):
+            return False
+    return True
+
+
+def _project_checks(root, anchor, project, args, client, check, *, mirrors=None, hooks=None):
     config = project["config"]
     verify = config.get("verify", {})
     repo_path = verify.get("repo_path")
@@ -115,17 +137,22 @@ def _project_checks(root, anchor, project, args, client, check):
     if anchor.get("workspace_guard", {}).get("auto_ff_mirror") is True:
         daemon = get_daemon_status()
         check("mirror_daemon", daemon.get("installed") and daemon.get("loaded") is not False, daemon)
-        mirror = next((m for m in inspect_mirrors_health() if m.get("project_id") == project["project_id"]), None)
+        mirror_list = inspect_mirrors_health(registry_path=getattr(args, "mirrors_file", None)) if mirrors is None else mirrors
+        mirror = next((m for m in mirror_list if m.get("project_id") == project["project_id"]), None)
         if mirror is not None and mirror.get("dirty_stall"):
             check("mirror_freshness", False, mirror)
     hosts = config.get("harnesses", {})
     if hosts:
-        hooks = inspect_hooks(config_path=args.config, core_url=args.core_url, token_env=args.token_env,
-                              antigravity_config=args.antigravity_config, codex_hooks_config=args.codex_hooks_config,
-                              codex_toml_config=args.codex_toml_config, claude_config=args.claude_config)
-        for host in hosts.keys() & hooks.keys():
-            ok = bool(hooks[host].get("installed")) and hooks[host].get("covers_compact", True)
-            check(f"hook:{host}", ok, hooks[host] if not ok else host)
+        hook_map = hooks if hooks is not None else inspect_hooks(
+            config_path=getattr(args, "config", None), core_url=getattr(args, "core_url", None),
+            token_env=getattr(args, "token_env", None), antigravity_config=getattr(args, "antigravity_config", None),
+            codex_hooks_config=getattr(args, "codex_hooks_config", None),
+            codex_toml_config=getattr(args, "codex_toml_config", None),
+            claude_config=getattr(args, "claude_config", None),
+        )
+        for host in sorted((hosts.keys() & hook_map.keys()) - {"task_watch"}):
+            ok = _host_hooks_healthy(hook_map[host])
+            check(f"hook:{host}", ok, hook_map[host] if not ok else host)
     if on_host:
         _harness_checks(root, config, check)
 
@@ -167,23 +194,37 @@ def run(args, client, emit):
                             ("git_user_email", ["config", "--get", "user.email"])]:
             res = _git_text(root, *words)
             check(name, res.returncode == 0 and res.stdout.strip(), (res.stderr or res.stdout).strip())
+    reg_path = getattr(args, "mirrors_file", None)
+    mirrors = inspect_mirrors_health(registry_path=reg_path)
+    hooks = inspect_hooks(
+        config_path=getattr(args, "config", None), core_url=getattr(args, "core_url", None),
+        token_env=getattr(args, "token_env", None), antigravity_config=getattr(args, "antigravity_config", None),
+        codex_hooks_config=getattr(args, "codex_hooks_config", None),
+        codex_toml_config=getattr(args, "codex_toml_config", None),
+        claude_config=getattr(args, "claude_config", None),
+    )
     if root and project:
         try:
-            _project_checks(root, anchor, project, args, client, check)
+            _project_checks(root, anchor, project, args, client, check, mirrors=mirrors, hooks=hooks)
         except (*BOUNDARY_ERRORS, subprocess.SubprocessError) as exc:
             check("project_delivery", False, str(exc))
     report = {"ok": all(c["ok"] for c in checks), "checks": checks, "target": target,
               "warnings": [c["detail"] for c in checks if not c["ok"]]}
     from .storage_health import inspect_local_storage
 
-    reg_path = getattr(args, "mirrors_file", None)
-    storage = inspect_local_storage(inspect_mirrors_health(registry_path=reg_path), registry_path=reg_path)
+    storage = inspect_local_storage(mirrors, registry_path=reg_path)
     report["local_storage"] = storage
-    if storage["warnings"]:
-        report["advisories"] = storage["warnings"]
-    watch = _task_watch_health(config_path=args.config, core_url=args.core_url, token_env=args.token_env)
+    report["hooks"] = {k: v for k, v in hooks.items() if k != "task_watch"}
+    guard_warnings = collect_doctor_guard_warnings(mirrors, hooks, SUPPORTED_HOOK_HOSTS)
+    watch = _task_watch_health(config_path=getattr(args, "config", None), core_url=getattr(args, "core_url", None),
+                               token_env=getattr(args, "token_env", None))
     if watch["bound"]:
         report["task_watch"] = watch
+        if not watch["config_resolved"] or watch["consecutive_failures"] or watch["stale"]:
+            guard_warnings.append("Current worktree task-watch binding needs attention. See task_watch diagnostics.")
+    advisories = list(dict.fromkeys([*storage["warnings"], *guard_warnings]))
+    if advisories:
+        report["advisories"] = advisories
     if not report["ok"]:
         return emit_error("delivery_unavailable", "Required delivery checks failed", details=report)
     return emit(report)

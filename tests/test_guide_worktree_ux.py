@@ -57,15 +57,16 @@ def test_guide_exposes_claim_worktree_and_updates_full_and_compact_markdown(tmp_
     compact = app.dispatch("GET", "/v1/projects/demo/guide", query={"compact": "true"}).body
     parser = build_parser()
 
-    expected_legacy_claim = "dcp task claim --project demo --id <TASK_ID> --harness codex --author-model <model>"
+    expected_legacy_claim = "dcp task claim --project demo --id <TASK_ID> --harness <HARNESS> --author-model <model>"
     expected_worktree_claim = (
         "dcp task claim --project demo --id <TASK_ID> --harness <HARNESS> --worktree --author-model <model>"
     )
 
     for guide in (full, compact):
         cmds = guide["commands"]
-        # Backward compatibility for existing callers/tests reading commands["claim"]
+        # Harness-neutral non-worktree claim command for backward-compatible callers
         assert cmds["claim"] == expected_legacy_claim
+        assert "--harness codex" not in cmds["claim"]
         # New harness-neutral worktree claim command
         assert cmds["claim_worktree"] == expected_worktree_claim
         assert "--harness <HARNESS> --worktree" in cmds["claim_worktree"]
@@ -90,10 +91,11 @@ def test_guide_exposes_claim_worktree_and_updates_full_and_compact_markdown(tmp_
     assert expected_worktree_claim in compact_bash
     assert expected_legacy_claim not in compact_bash
 
-    # Escalate command in guide is harness-neutral and includes --claim-token
+    # Escalate and block commands in guide are harness-neutral and include --claim-token
     assert "--harness codex" not in full["commands"]["escalate"]
     assert "--harness <HARNESS>" in full["commands"]["escalate"]
     assert "--claim-token <TOKEN>" in full["commands"]["escalate"]
+    assert "--claim-token <TOKEN>" in full["commands"]["block"]
     assert "CLAUDE_CODE_SESSION_ID" in full["markdown"]
     assert "DCP_THREAD_ID" in full["markdown"]
     assert "human --worktree" in full["markdown"]

@@ -132,6 +132,7 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     assert "dcp task claim --project demo --id <TASK_ID> --worktree" in prompt
     assert "dcp res" in prompt
     assert "dcp land --project demo --task <TASK_ID> --commit HEAD --wait" in prompt
+    assert "git push <remote> HEAD:refs/staging/<TASK_ID>" in prompt
     # 4. Constraints
     assert "dcp guide --project demo" in prompt
     assert "AGENTS.md" in prompt
@@ -160,13 +161,15 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     assert "- (a)" in prompt and "- (b)" in prompt and "- (c)" in prompt
     assert "禁止提前停止" in prompt
 
-    # Conditional sections stay absent when disabled; GitHub PR land syntax works
+    # Conditional sections stay absent when disabled; GitHub PR land syntax works and never pushes refs/staging
     plain_gh = build_goal_prompt(
         "gh-proj",
         anchor_task_ids=("REL-1",),
         delivery_mode="github_pr",
     )
-    assert "dcp land --project gh-proj --pr <PR_NUMBER> --task <TASK_ID> --commit HEAD --wait" in plain_gh
+    assert "dcp land --project gh-proj --pr <PR_NUMBER> --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>" in plain_gh
+    assert "refs/staging" not in plain_gh
+    assert "PR 分支" in plain_gh
     assert "compound_lessons" not in plain_gh
     assert "--catalog-governance-reason" not in plain_gh
     assert "预审返工" not in plain_gh

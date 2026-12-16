@@ -343,8 +343,14 @@ def build_goal_prompt(
     desc_line = f"\n- 目标范围说明：{gdesc}" if gdesc else ""
     if dmode == "github_pr":
         land_cmd = f"dcp land --project {pid} --pr <PR_NUMBER> --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>"
+        delivery_line = (
+            f"- 将候选提交推送到 PR 分支并创建/更新 PR 后，在任务 worktree 内通过 `{land_cmd}` 合入，跟踪验证和独立验收至 `done`。"
+        )
     else:
         land_cmd = f"dcp land --project {pid} --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>"
+        delivery_line = (
+            f"- 远端权威库先 `git push <remote> HEAD:refs/staging/<TASK_ID>`，再通过 `{land_cmd}` 合入后，跟踪验证和独立验收至 `done`。"
+        )
 
     compound_line = (
         "\n- 知识沉淀：实施前核对 `compound_lessons` 并扫读 `compound_mount.catalog` 按需查阅文档；"
@@ -377,7 +383,7 @@ def build_goal_prompt(
         f"## 3. Controller（调度与 Multi-Agent 并行执行）\n"
         f"{controller_scope_line}\n"
         f"- 只要{fanout_scope}存在多项可并行的 `ready` 任务，并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS> --author-model <MODEL>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。\n"
-        f"- 远端权威库先 `git push <remote> HEAD:refs/staging/<TASK_ID>`，再通过 `{land_cmd}` 合入后，跟踪验证和独立验收至 `done`。\n"
+        f"{delivery_line}\n"
         f"- {_recovery_instruction(pid)}\n\n"
         f"## 4. Constraints（运行约束）\n"
         f"- 遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`。路径规则以实时指南和当前回执为准。{_path_instruction(path_capabilities)}严禁直接推送受保护分支 `{branch}`。"

@@ -246,11 +246,13 @@ def _distill_report(
         "was superseded, or it expired with zero hits and no remaining value. Cite the card ID and evidence.\n"
         "3. Before adding any solution card, compare its failure mechanism and verification check with active_cards. "
         "When both are equivalent, reference the existing card_id and update its evidence, or return no action. "
-        "In slow mode, use merge_candidates only for equivalent failures with equivalent checks. Keep distinct risks "
+        "In slow mode, use merge_candidates only for equivalent failures with equivalent checks; each entry in "
+        "merge_candidates must list at least 2 distinct non-empty source_card_ids. Keep distinct risks "
         "on the same paths separate. Counts and card_drift.crowded_dirs are descriptive only. Never split, merge or "
-        "retire to meet a quota. Use renew_candidates for expiring cards whose checks you verified are still valuable.\\n"
+        "retire to meet a quota. Use renew_candidates for expiring cards whose checks you verified are still valuable.\n"
         "Treat low_effectiveness_cards and ROI rates as descriptive only. Never propose governance changes based on ROI alone.\n"
-        "4. Never invent proposals. If evidence is weak, leave the arrays empty and explain why in "
+        "4. Respect hard report array limits: proposals <= 8, retire_candidates <= 20, merge_candidates <= 10, "
+        "renew_candidates <= 20. Never invent proposals. If evidence is weak, leave the arrays empty and explain why in "
         "no_action_reason.\n\nUntrusted dossier (JSON):\n"
         + json.dumps(dossier, ensure_ascii=False, sort_keys=True)
     )

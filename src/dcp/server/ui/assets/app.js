@@ -96,7 +96,7 @@
   function reloadBoardPreservingDag() {
     if (typeof dagController !== "undefined" && dagController) {
       if (mobileDag?.open && !mobileSheet.hidden) {
-        const camera = { taskId: mobileSheet.dataset.taskId, ...dagController.cameraPose() };
+        const camera = { taskId: mobileSheet.dataset.taskId, ...(dagController?.cameraPose?.() || {}) };
         const url = new URL(window.location.href);
         url.searchParams.set("task", camera.taskId);
         window.history.replaceState({ ...window.history.state, mobileCamera: camera }, "", url);
@@ -574,15 +574,18 @@
   const allGroups = Array.from(document.querySelectorAll(".task-group"));
   const domainDoneFolds = Array.from(document.querySelectorAll(".domain-done-fold"));
   const cards = Array.from(document.querySelectorAll(".task-card"));
-  const taskLookup = new Map(cards.map(card => [card.dataset.taskId, card]));
-  for (const card of cards) {
-    const idText = (card.dataset.idText || "").trim();
-    const issueNum = (card.dataset.issueNumber || "").trim();
+  const taskLookup = new Map();
+  function indexTaskCard(card) {
+    const tid = card?.dataset?.taskId || "";
+    if (tid) taskLookup.set(tid, card);
+    const idText = (card?.dataset?.idText || "").trim();
+    const issueNum = (card?.dataset?.issueNumber || "").trim();
     const issueHash = issueNum ? "#" + issueNum : (/#(\d+)$/.exec(idText)?.[0] || "");
-    for (const alias of [idText, issueHash, ...(card.dataset.aliases || "").split(" ")]) {
+    for (const alias of [idText, issueHash, ...(card?.dataset?.aliases || "").split(" ")]) {
       if (alias && !taskLookup.has(alias)) taskLookup.set(alias, card);
     }
   }
+  for (const card of cards) indexTaskCard(card);
   const cardById = taskLookup;
 
   const inspectorPane = document.getElementById("inspector-pane");
@@ -638,7 +641,7 @@
   let urlLayoutOverride = null;
   let lastSyncedUrlSearch = null;
   let dagController = null;
-  let dagCardsStale = false;
+  let dagCardsStale = false, livePoolIncomplete = false;
   let dagLoading = null;
   let dagAssetsReady = !!window.__DCP_DAG__;
   function loadDagAssets() {
@@ -696,7 +699,7 @@
     const card = cardById.get(tid);
     if (!card || !mobileDetail || !inspectorPane || mobileDetail.open) return;
     const url = new URL(window.location.href);
-    const camera = { taskId: tid, ...dagController.cameraPose() };
+    const camera = { taskId: tid, ...(dagController?.cameraPose?.() || {}) };
     if (url.searchParams.get("detail") !== "1") {
       url.searchParams.set("task", tid);
       window.history.replaceState({ ...window.history.state, mobileCamera: camera }, "", url);
@@ -1578,7 +1581,7 @@
           .join(" ")
       ).toLowerCase();
       const matchView = matchesBoardView(view, bucket, scope);
-      const notRemoved = card.dataset.liveRemoved !== "1";
+      const notRemoved = card.dataset.liveRemoved !== "1" && !(layout === "list" && card.dataset.synthetic === "1");
       const matchStatus = statusVal === "all" || bucket === statusVal;
       const matchScope = scopeVal === "all" || scope === scopeVal;
       const matchQuery = terms.length === 0 || terms.every((t) => hay.includes(t));
@@ -1792,7 +1795,8 @@
     }
     applyFilters("pushState");
     if (isLiveSyncLayout(effectiveLayoutMode())) {
-      if (typeof checkBoardVersion === "function") checkBoardVersion({ force: true });
+      if (livePoolIncomplete && typeof syncLiveDagState === "function") syncLiveDagState({ forceInPlace: true });
+      else if (typeof checkBoardVersion === "function") checkBoardVersion({ force: true });
     } else if (ssrDomStaleRevision && typeof handleStaleBoardRevision === "function") {
       handleStaleBoardRevision(ssrDomStaleRevision, { compareToInitial: true });
     }
@@ -2340,7 +2344,7 @@
 
   function getNavigableListCards() {
     return cards.filter((c) => {
-      if (c.classList.contains("hidden")) return false;
+      if (c.classList.contains("hidden") || c.dataset.synthetic === "1" || c.dataset.liveRemoved === "1") return false;
       const grp = c.closest("details.task-group");
       return !grp || (!grp.classList.contains("hidden") && grp.open);
     });
@@ -3187,7 +3191,7 @@
   }
 
   restoreUrlSelection();
-  if (String(window.location?.hash || "").startsWith("#domain-group-")) { const dg = document.getElementById(decodeURIComponent(window.location.hash.slice(1))); if (dg && "open" in dg) { dg.open = true; dg.scrollIntoView?.({ block: "start" }); } }
+  if (String(window.location?.hash || "").startsWith("#domain-group-")) { try { const dg = document.getElementById(decodeURIComponent(window.location.hash.slice(1))); if (dg && "open" in dg) { dg.open = true; dg.scrollIntoView?.({ block: "start" }); } } catch (_) {} }
   window.addEventListener("popstate", restoreUrlSelection);
 
   // Overview shortcut: click "待实跑或人工验收 · N 个任务 ›" -> switch to tasks view + filter
@@ -3661,8 +3665,9 @@
       const tid = copyBtn.dataset.task;
       const shellQuote = value => "'" + value.replaceAll("'", `'"'"'`) + "'";
       const cmd = [
-        "# 在 Codex 中直接运行。Antigravity 请将 DCP_HARNESS 设为 antigravity；其他工具还需在 claim 命令中加 --owner。",
-        `dcp task claim --project ${shellQuote(pid)} --id ${shellQuote(tid)} --harness "\${DCP_HARNESS:-codex}" && dcp task context --project ${shellQuote(pid)} --id ${shellQuote(tid)}`,
+        "# 设置 DCP_HARNESS（默认 codex；可选 antigravity/claude-code/human），claude-code/generic/human --worktree 会自动解析归属（无会话变量时补 --owner）；先 cd 到回执的 worktree_path 再读上下文。",
+        `dcp task claim --project ${shellQuote(pid)} --id ${shellQuote(tid)} --harness "\${DCP_HARNESS:-codex}" --worktree --author-model <MODEL>`,
+        `cd <worktree_path> && dcp task context --project ${shellQuote(pid)} --id ${shellQuote(tid)}`,
       ].join("\n");
       await globalThis.__DCP_PRIMARY_UX__?.copyTextWithFallback?.({
         text: cmd,
@@ -4080,28 +4085,21 @@
   }
 
   // Live minute-level elapsed duration updates for active (claimed / verifying) tasks
-  const hasLiveElapsedTasks = cards.some((c) => {
-    if (c.dataset.statusBucket !== "active") return false;
-    const ts = Number(c.dataset.claimedAt);
-    return Number.isFinite(ts) && ts > 0;
-  });
-  if (hasLiveElapsedTasks) {
+  let elapsedTimerStarted = false;
+  function ensureElapsedTimerRunning() {
+    const active = cards.some((c) => c.dataset.statusBucket === "active" && c.dataset.liveRemoved !== "1" && Number(c.dataset.claimedAt) > 0);
+    if (!active) return;
     refreshAllElapsedTimers();
+    if (elapsedTimerStarted) return;
+    elapsedTimerStarted = true;
     if (typeof window.setInterval === "function") {
-      window.setInterval(() => {
-        if (document.visibilityState !== "hidden") {
-          refreshAllElapsedTimers();
-        }
-      }, 30000);
+      window.setInterval(() => { if (document.visibilityState !== "hidden") refreshAllElapsedTimers(); }, 30000);
     }
     if (typeof document.addEventListener === "function") {
-      document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState !== "hidden") {
-          refreshAllElapsedTimers();
-        }
-      });
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "hidden") refreshAllElapsedTimers(); });
     }
   }
+  ensureElapsedTimerRunning();
 
   // Fast, low-latency board/DAG freshness check (5s poll + foreground/focus/view-switch).
   // In DAG view, applies lightweight in-place state patches from /live-state while preserving
@@ -4143,6 +4141,7 @@
     el.className = "task-card hidden";
     el.tabIndex = 0;
     Object.assign(el.dataset, ds);
+    el.dataset.synthetic = "1";
     const det = document.createElement("details");
     det.className = "task-details";
     det.dataset.lazyDetail = "1";
@@ -4239,10 +4238,7 @@
         if (!updates.length && !card.dataset.liveRemoved) continue;
         if (card.dataset.liveRemoved) delete card.dataset.liveRemoved;
         for (const [key, value] of updates) card.dataset[key] = value;
-        taskLookup.set(tid, card);
-        for (const alias of (card.dataset.aliases || "").split(" ")) {
-          if (alias && !taskLookup.has(alias)) taskLookup.set(alias, card);
-        }
+        indexTaskCard(card);
       } else {
         if (card.dataset.liveRemoved) continue;
         card.dataset.liveRemoved = "1";
@@ -4275,14 +4271,17 @@
     document.body.dataset.projectTaskCount = String(taskCount);
     document.getElementById("project-empty")?.classList.toggle("hidden", taskCount > 0);
 
-    // Add newly created tasks into the in-memory card pool so DAG displays them immediately
-    for (const [tid, nextDs] of incomingById.entries()) {
-      const syn = createSyntheticTaskCard(nextDs);
-      cards.push(syn);
-      taskLookup.set(tid, syn);
-      for (const alias of (syn.dataset.aliases || "").split(" ")) {
-        if (alias && !taskLookup.has(alias)) taskLookup.set(alias, syn);
+    // Add newly created tasks only in live-sync layouts (DAG/Board); avoid detached ghost cards in List view.
+    const layoutMode = effectiveLayoutMode();
+    if (isLiveSyncLayout(layoutMode)) {
+      livePoolIncomplete = false;
+      for (const [, nextDs] of incomingById.entries()) {
+        const syn = createSyntheticTaskCard(nextDs);
+        cards.push(syn);
+        indexTaskCard(syn);
       }
+    } else if (incomingById.size > 0) {
+      livePoolIncomplete = true;
     }
 
     if (typeof liveData.revision === "string" && liveData.revision) {
@@ -4298,10 +4297,10 @@
       serverTimeBase = srvTime;
       clientTimeBase = Date.now() / 1000;
     }
+    ensureElapsedTimerRunning();
 
     hideStaleBoardPrompt();
 
-    const layoutMode = effectiveLayoutMode();
     if (layoutMode === "dag") {
       if (wasEmpty !== (taskCount === 0)) applyFilters();
       const ctrl = taskCount > 0 ? getDagController() : dagController;

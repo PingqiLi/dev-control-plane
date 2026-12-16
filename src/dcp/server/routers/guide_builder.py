@@ -119,11 +119,11 @@ def _build_guide_commands(
             if not gc_enabled
             else f'dcp task update --project {pid} --id <TASK_ID> --track <bug|roadmap|chore|post-gate|gate> --paths <path> --reason "<reason>"'
         ),
-        "claim": f"dcp task claim --project {pid} --id <TASK_ID> --harness codex --author-model <model>",
+        "claim": f"dcp task claim --project {pid} --id <TASK_ID> --harness <HARNESS> --author-model <model>",
         "claim_worktree": (
             f"dcp task claim --project {pid} --id <TASK_ID> --harness <HARNESS> --worktree --author-model <model>"
         ),
-        "block": f'dcp task block --project {pid} --id <TASK_ID> --kind external_wait --reason "<reason>"',
+        "block": f'dcp task block --project {pid} --id <TASK_ID> --claim-token <TOKEN> --kind external_wait --reason "<reason>"',
         "unblock": f'dcp task unblock --project {pid} --id <TASK_ID> --note "<note>"',
         "escalate": (
             f'dcp task escalate --project {pid} --id <TASK_ID> --harness <HARNESS> --claim-token <TOKEN> --reason "<decision needed>" '
