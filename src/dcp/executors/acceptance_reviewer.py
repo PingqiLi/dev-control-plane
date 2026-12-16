@@ -43,6 +43,14 @@ from ..harnesses.headless import (
 
 from ..core.reviewer_defaults import COMPLEMENTARY_FAMILIES, DEFAULT_BATCH_REVIEWERS, DEFAULT_REVIEWER_PROFILES
 from .review_delta import _delta_baseline_issue
+from .review_prompt_helpers import (
+    escape_prompt_xml_tags,
+    fenced_block,
+    is_ungrounded_severe_reject_finding,
+    render_scoped_checklist_prompt,
+    render_standard_acceptance_prompt,
+    resolve_configured_summary_language,
+)
 from .review_scope import finding_scope, review_file_scope
 from .rework_diagnosis import DIAGNOSIS_SCHEMA, with_diagnostic_role
 from .review_plan import DeadlineCancelEvent, FirstPassPlan, attempt_profile, merge_first_pass_findings
@@ -545,10 +553,10 @@ BATCH_VERDICT_SCHEMA: dict[str, Any] = {
                             "properties": {
                                 "diagnosis": DIAGNOSIS_SCHEMA,
                                 "finding_id": {"type": "string", "description": "Copy the frozen ID for the same defect. Use an empty string for a new finding."},
-                                "regression_cause": {"type": "string", "description": "For direct_regression name the delta path:line and explain the introduced or newly reachable failure, otherwise empty."},
+                                "regression_cause": {"type": "string", "description": "For direct_regression name the delta path:line (or old:path:line for deleted lines) and explain the introduced or newly reachable failure, otherwise empty."},
                                 "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
                                 "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                                "location": {"type": "string"},
+                                "location": {"type": "string", "description": "For code/regression findings start with [old:]path:line (e.g. src/app.py:42 or old:src/app.py:12)."},
                                 "evidence_quote": {"type": "string"},
                                 "detail": {"type": "string"},
                                 "scope": {
@@ -1934,7 +1942,7 @@ def run_per_task_reviewers_parallel(
     author_model_review_prompts: dict[str, str] | None = None,
     deadline_monotonic: float | None = None,
     per_attempt_timeout_cap_sec: float | None = None,
-    first_pass: FirstPassPlan | None = None, solution_catalog_lines: Sequence[str] | None = None,
+    first_pass: FirstPassPlan | None = None, solution_catalog_lines: Sequence[str] | None = None, summary_language: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run event-driven concurrent read-only reviews with optional smart cohort coalescing,
     checkpoint resume, zero-barrier immediate failover, in-run circuit breaker, transient retry,
@@ -2196,7 +2204,7 @@ def run_per_task_reviewers_parallel(
             mechanical_checks=mechanical_checks,
             semantic_bucket_prefixes=semantic_bucket_prefixes,
             author_model_review_prompts=author_model_review_prompts,
-            min_reject_confidence=min_reject_confidence, solution_catalog_lines=solution_catalog_lines,
+            min_reject_confidence=min_reject_confidence, solution_catalog_lines=solution_catalog_lines, summary_language=summary_language,
         )
         prompt_cache[key] = p
         return p
@@ -3034,29 +3042,15 @@ def merge_batch_verdicts(
     min_valid_reviewers: int = 1,
     expected_reviewers_by_task: dict[str, list[str]] | None = None,
     task_review_meta: dict[str, dict[str, Any]] | None = None,
-    scope_lock_single_reviewer_downgrade: bool = False,
+    scope_lock_single_reviewer_downgrade: bool = False, all_reviewers_in_cooldown: bool = False,
 ) -> dict[str, Any]:
     """Deterministic Python merger across 1..N reviewer JSON payloads (zero LLM).
 
-    Per-task settlement:
-    - Any grounded blocking `reject` (`blocker`/`major` with `confidence >= min_reject_confidence`
-      and concrete location/evidence) -> `reject` (veto wins; concatenates attributed findings).
-    - A frozen checklist or two prior rejects restrict vetoes to grounded checklist findings,
-      causal regressions, and evidenced AC/data-integrity blockers. Report other issues as P2.
-    - An ungrounded rejection goes to `needs_human`. Ordinary minor findings in structured
-      reports cannot veto or generate follow-ups.
-    - Zero valid verdicts (`len(entries) == 0`) -> ALWAYS fail-closed `needs_human` with isolated
-      per-task `infra_errors` and `infra_retryable` flag (clean Chinese summaries, never leaking
-      raw JSON stacks or cross-task stderr).
-    - In-batch hot-standby failover runs replace infra-failed primary slots seamlessly in quorum
-      calculation (without inflating required reviewer count) while preserving `infra_errors`,
-      `failover_events`, and `degraded_same_family` audit metadata.
-    - Partial reviewer failure (e.g. one model hits quota/timeout while `>= min_valid_reviewers`
-      other reviewer(s) succeeded): when `allow_partial_pass=True`, settles using the valid
-      verdict(s) and records a transparent degraded-pass audit note; when `False`, escalates.
-    - No `reject` & any reviewer `needs_human` -> `needs_human` (merges structured multi-question cards).
-    - All valid reviewers `pass` -> `pass`.
-    Out-of-scope proposals are collected as structured findings (server settlement decides P0/P1 auto-enqueue).
+    Per-task settlement: grounded blocking reject vetoes; scope-locked rounds restrict vetoes to
+    frozen checklist items, causal regressions, and evidenced AC/data-integrity blockers (demoting
+    out-of-scope defects to P2 while failing closed to needs_human on ungrounded severe blockers);
+    zero valid verdicts fail closed with isolated infra_errors/infra_retryable; partial pass and
+    failover runs preserve quorum audit metadata; all valid pass -> pass.
     """
     per_task_reviews: dict[str, list[tuple[str, dict[str, Any]]]] = {tid: [] for tid in task_ids}
     per_task_errors: dict[str, list[dict[str, Any]]] = {tid: [] for tid in task_ids}
@@ -3270,9 +3264,8 @@ def merge_batch_verdicts(
                     if not previous or _CHECK_STATUSES.index(status) > _CHECK_STATUSES.index(previous["status"]):
                         checks[fid] = {**check, "source": tag}
 
-            has_blocking = False
-            minor_only = bool(item.get("findings"))
-            demoted = 0
+            has_blocking, has_ungrounded_severe = False, False
+            minor_only, demoted = bool(item.get("findings")), 0
             use_single_downgrade = bool(scope_lock_single_reviewer_downgrade) and scope_lock_active and len(entries) == 1
             for f in item.get("findings") or []:
                 if not isinstance(f, dict) or not str(f.get("detail") or "").strip():
@@ -3315,15 +3308,21 @@ def merge_batch_verdicts(
                     has_blocking = True
                     blocking_ids.add(norm_f["finding_id"])
                 elif scope_lock_active and not (eligible and v == "needs_human"):
-                    demoted += 1
-                    downgraded_findings.append(norm_f)
-                    proposals.append(scope_lock_proposal(tid, norm_f))
-                    continue
+                    if is_ungrounded_severe_reject_finding(
+                        f, norm_f, verdict=v, min_reject_confidence=min_reject_confidence,
+                        retired_ids=tmeta.get("closed_finding_ids") or (),
+                    ):
+                        has_ungrounded_severe = True
+                    else:
+                        demoted += 1
+                        downgraded_findings.append(norm_f)
+                        proposals.append(scope_lock_proposal(tid, norm_f))
+                        continue
                 findings.append(norm_f)
             if demoted:
                 summaries.append(f"[DCP 合并器] 高轮次范围锁定降级：[{tag}] 的 {demoted} 项建议已列入 P2 报告")
             if v == "reject" and not has_blocking:
-                v = "pass" if demoted or minor_only else "needs_human"
+                v = "pass" if (demoted or minor_only) and not has_ungrounded_severe else "needs_human"
                 if v == "needs_human":
                     summaries.append(f"[DCP 合并器] [{tag}] 给出 reject 但缺少高置信度 blocker/major 证据")
             verdicts.append(v)
@@ -3405,7 +3404,7 @@ def merge_batch_verdicts(
                 f"[DCP 合并器] 异质裁判模型配额不足或不可用，已自动降级使用同质模型完成复审（degraded_same_family）：{', '.join(routed_same_profs)}"
             )
 
-        infra_retryable = False
+        infra_retryable, infra_reason = False, None
         if "reject" in verdicts:
             final_verdict = "reject"
         elif valid_count == 0 or ok_reviewer_count == 0:
@@ -3421,6 +3420,9 @@ def merge_batch_verdicts(
                     summaries.append(
                         f"[DCP 合并器] 全部裁判执行失败（0/{total_reviewers} 路有效，等待备用裁判重审）：{err_txt}"
                     )
+            elif all_reviewers_in_cooldown:
+                infra_retryable, infra_reason = True, "all_reviewers_in_cooldown"
+                summaries.append(f"[DCP 合并器] 全部可用裁判处于配额冷却期（0/{total_reviewers}），等待冷却恢复或触发 infra fail-open")
             else:
                 summaries.append(f"[DCP 合并器] 未收到任何有效裁决（0/{total_reviewers}），fail-closed 转人工确认")
         elif "needs_human" in verdicts:
@@ -3469,6 +3471,7 @@ def merge_batch_verdicts(
             "degraded_same_family": degraded_same_family,
             "failover_events": task_failovers,
             "infra_retryable": infra_retryable,
+            **({"infra_reason": infra_reason} if infra_reason else {}),
             "infra_errors": task_infra_errors,
             "summaries": summaries,
             "findings": findings,
@@ -3539,14 +3542,14 @@ def _first_pass_plan(config, packet, reviewers, policy):
                                        reviewers, policy["max_workers"])
 
 
-def _merge_candidate_runs(packet, policy, reviewers, runs, first_pass=None):
+def _merge_candidate_runs(packet, policy, reviewers, runs, first_pass=None, *, all_reviewers_in_cooldown=False):
     tid = packet["task_id"]
     expected = resolve_effective_expected_reviewers({tid: [p.profile_id for p in reviewers]}, runs)
     merged = merge_batch_verdicts(
         runs, task_ids=[tid], expected_reviewers_by_task=expected, task_review_meta={tid: packet},
         scope_lock_single_reviewer_downgrade=policy["scope_lock_single_reviewer_downgrade"],
         min_reject_confidence=policy["min_reject_confidence"], allow_partial_pass=policy["allow_partial_pass"],
-        min_valid_reviewers=policy["min_valid_reviewers"],
+        min_valid_reviewers=policy["min_valid_reviewers"], all_reviewers_in_cooldown=all_reviewers_in_cooldown,
     )
     result = merged["results"][tid]
     if first_pass:
@@ -3735,9 +3738,11 @@ def run_pre_land_candidate_review(
     if actual != [head_sha, candidate_tree_oid]:
         raise ValidationError("candidate checkout does not match pinned head and tree")
 
+    summary_lang = resolve_configured_summary_language(project_config)
     cooldown_profiles = review_post_land_cfg(project_config).get("cooldown_profiles") or ()
     project_config = candidate_reviewer_config(project_config)
-    policy = reviewer_policy_with_cooldowns(acceptance_batch_policy(project_config), cooldown_profiles)
+    base_policy = acceptance_batch_policy(project_config)
+    policy = reviewer_policy_with_cooldowns(base_policy, cooldown_profiles)
     mb = subprocess.run(
         ["git", "-C", str(workdir), "merge-base", base_sha, head_sha],
         capture_output=True, text=True, timeout=10, check=False,
@@ -3746,6 +3751,11 @@ def run_pre_land_candidate_review(
     routing_packet = _candidate_routing_packet(task_packet)
     available = resolve_reviewer_profiles(project_config)
     family, reviewers = configured_reviewers(routing_packet, policy, available)
+    all_in_cooldown = bool(
+        not reviewers
+        and policy.get("cooldown_profiles")
+        and configured_reviewers(routing_packet, {**base_policy, "cooldown_profiles": []}, available)[1]
+    )
     first_pass = _first_pass_plan(project_config, routing_packet, reviewers, policy)
     diff_budget = policy["precompute_diff_max_chars"] or 12000
     packet = {**routing_packet, "author_family": family, "commit_sha": head_sha, "candidate_base_sha": diff_base}
@@ -3787,12 +3797,12 @@ def run_pre_land_candidate_review(
         escalating_preferred_order=policy["escalating_preferred_order"],
         rubric_file_content=rubric_text, project_rubric_notes=policy["rubric_notes"],
         author_model_review_prompts=policy["author_model_review_prompts"],
-        solution_catalog_lines=solution_catalog_lines,
+        solution_catalog_lines=solution_catalog_lines, summary_language=summary_lang,
         max_transient_retries=policy["max_transient_retries"], transient_retry_delay_sec=policy["transient_retry_delay_sec"],
         deadline_monotonic=deadline, per_attempt_timeout_cap_sec=per_attempt_cap, precompute_diff_max_chars=diff_budget,
         **quorum,
     )
-    review = _merge_candidate_runs(packet, policy, reviewers, runs, first_pass)
+    review = _merge_candidate_runs(packet, policy, reviewers, runs, first_pass, all_reviewers_in_cooldown=all_in_cooldown)
     if review["verdict"] == "pass":
         try:
             _check_candidate_pass_runs(runs, routing_packet, policy, available, family, reviewers)
@@ -3863,11 +3873,11 @@ def _format_diff_scope(pkt: dict[str, Any], meta: dict[str, Any], head: str) -> 
         lines.append(f"- Re-review delta diff: inspect only `git diff {prior}..{head} -- <path>`.")
         patch = str(pkt.get("rereview_delta_diff") or "")
         if patch:
-            lines.extend(["```diff", patch[:6000], "```"])
+            lines.extend(fenced_block(patch[:6000], "diff"))
             if len(patch) > 6000:
                 lines.append("[TRUNCATED]")
         if not is_scope_locked(meta) and pkt.get("rereview_path_diff"):
-            lines.extend(["- File excerpt from the same delta:", "```diff", pkt["rereview_path_diff"], "```"])
+            lines.extend(["- File excerpt from the same delta:", *fenced_block(str(pkt["rereview_path_diff"]), "diff")])
     else:
         if rereview:
             lines.append(f"- Full audit fallback: {reason or 'missing prior review SHA or reviewed head'}.")
@@ -3878,10 +3888,10 @@ def _format_diff_scope(pkt: dict[str, Any], meta: dict[str, Any], head: str) -> 
         else:
             lines.append("- Full task scope: inspect the delivered changes for the listed requirements.")
         if pkt.get("bounded_diff"):
-            lines.extend(["- Bounded commit diff:", "```diff", pkt["bounded_diff"], "```"])
+            lines.extend(["- Bounded commit diff:", *fenced_block(str(pkt["bounded_diff"]), "diff")])
     if pkt.get("diff_stat") and not (delta and pkt.get("bounded_diff")):
-        lines.extend(["- Commit diff stat (selected scope):", "```",
-                      "\n".join(str(pkt["diff_stat"]).strip().splitlines()[:35]), "```"])
+        lines.extend(["- Commit diff stat (selected scope):",
+                      *fenced_block("\n".join(str(pkt["diff_stat"]).strip().splitlines()[:35]))])
     return lines
 
 
@@ -4051,11 +4061,10 @@ def _format_task_context_markdown(
             label = "STRICT SCOPE LOCK (DEEP LOCKED CHECKLIST)" if review_round == "R3+" else "STRICT SCOPE LOCK"
             lines.append(f"  - **{label}**: Eligible findings: {_LOCKED_RULE}; {_REGRESSION_RULE}.")
             lines.append("    Record substantive out-of-scope defects as P2 proposals.")
-            if review_round == "R3+":
-                exception = "a safety or data integrity blocker (scope data_integrity)"
-                if profile == "artifact_integrity":
-                    exception += " or a blocker invalidating the core conclusion (scope core_ac)"
-                lines.append(f"    Exception: {exception}. Quote decisive evidence. Never reopen settled work.")
+            exception = "a safety or data integrity blocker (scope data_integrity)"
+            if review_round == "R3+" and profile == "artifact_integrity":
+                exception += " or a blocker invalidating the core conclusion (scope core_ac)"
+            lines.append(f"    Exception: {exception}. Quote decisive evidence. Never reopen settled work.")
         else:
             lines.append("  - **Anti-Scope-Creep Boundary**: Verify prior defects and actual regressions. "
                          "Avoid speculative audits of unrelated work.")
@@ -4075,29 +4084,31 @@ def _format_task_context_markdown(
                      "location, verbatim evidence_quote and detail. Pass when the checklist has no eligible veto.")
         if scoped.get("non_blocking_outside_owned_paths", True):
             lines.append(_UPSTREAM_RULE)
-        return "\n".join(lines)
-    lines.append("<severity_and_verdict_rubric>")
+        return escape_prompt_xml_tags("\n".join(lines))
+    untrusted_prefix = escape_prompt_xml_tags("\n".join(lines))
+    rubric_lines = ["<severity_and_verdict_rubric>"]
     if review_round != "R1" and not rereview_meta["rereview_full_fallback_reason"] and rereview_meta["prior_review_sha"]:
         if profile == "artifact_integrity":
-            lines.append("Re-verify only the frozen findings and metrics directly affected by the revision "
-                         "within the selected diff scope, subject to the stated blocker exception.")
+            rubric_lines.append("Re-verify only the frozen findings and metrics directly affected by the revision "
+                                "within the selected diff scope, subject to the stated blocker exception.")
         else:
-            lines.append("Apply these checks only to the checklist and revision. A changed entrypoint can "
-                         "make a production P0/P1 newly reachable in otherwise unchanged code.")
-    lines.append(_REVIEW_RUBRICS.get(profile, _REVIEW_RUBRICS["code_strict"]))
+            rubric_lines.append("Apply these checks only to the checklist and revision. A changed entrypoint can "
+                                "make a production P0/P1 newly reachable in otherwise unchanged code.")
+    rubric_lines.append(_REVIEW_RUBRICS.get(profile, _REVIEW_RUBRICS["code_strict"]))
     if profile == "artifact_integrity":
-        lines.append(_UPSTREAM_RULE)
+        rubric_lines.append(_UPSTREAM_RULE)
     if profile == "code_strict" and model_custom_prompt:
-        indented_focus = "\n".join(f"  {ln}" if ln.strip() else "" for ln in model_custom_prompt.splitlines())
-        lines.append(f"- **Author-model review focus (`{matched_model_key}`)**:\n{indented_focus}")
-    lines.append("</severity_and_verdict_rubric>")
-    lines.append("- Stop after verifying the in-scope requirements and checklist. Return the task JSON result: "
-                 "pass when all in-scope AC and bound capability items are verified and no eligible defect remains, "
-                 "reject for a grounded in-scope blocker/major with clear fix "
-                 f"direction and explicit confidence >= {min_reject_confidence:.2f}, or needs_human for unresolved "
-                 "evidence or a binding decision. Include 1–3 questions with 2–3 options and one recommended "
-                 "choice for decisions. A clean pass can have an empty findings array.")
-    return "\n".join(lines)
+        safe_custom = escape_prompt_xml_tags(model_custom_prompt)
+        indented_focus = "\n".join(f"  {ln}" if ln.strip() else "" for ln in safe_custom.splitlines())
+        rubric_lines.append(f"- **Author-model review focus (`{matched_model_key}`)**:\n{indented_focus}")
+    rubric_lines.append("</severity_and_verdict_rubric>")
+    rubric_lines.append("- Stop after verifying the in-scope requirements and checklist. Return the task JSON result: "
+                        "pass when all in-scope AC and bound capability items are verified and no eligible defect remains, "
+                        "reject for a grounded in-scope blocker/major with clear fix "
+                        f"direction and explicit confidence >= {min_reject_confidence:.2f}, or needs_human for unresolved "
+                        "evidence or a binding decision. Include 1–3 questions with 2–3 options and one recommended "
+                        "choice for decisions. A clean pass can have an empty findings array.")
+    return untrusted_prefix + "\n" + "\n".join(rubric_lines)
 
 
 def build_batch_acceptance_prompt(
@@ -4112,6 +4123,7 @@ def build_batch_acceptance_prompt(
     author_model_review_prompts: dict[str, str] | None = None,
     min_reject_confidence: float = 0.75,
     solution_catalog_lines: Sequence[str] | None = None,
+    summary_language: str | None = None,
 ) -> str:
     """Build a high-signal, community-calibrated read-only acceptance prompt (zero project hardcoding).
 
@@ -4146,7 +4158,7 @@ def build_batch_acceptance_prompt(
             else:
                 title = " ".join(str(p.get("title") or "").splitlines())
                 siblings.append(f"- `{tid}`: {title} (commit `{_landed_commit_sha(p) or 'unknown'}`)")
-        sib_md = "\n\n".join(siblings)
+        sib_md = escape_prompt_xml_tags("\n\n".join(siblings))
         batch_context_xml = (
             f"\n<batch_context>\n"
             f"The following sibling tasks are part of the SAME acceptance batch (for cross-task context ONLY — "
@@ -4156,11 +4168,8 @@ def build_batch_acceptance_prompt(
         )
 
     if task_packets and all(_scoped_spec(extract_task_rereview_meta(pkt)) for pkt in task_packets):
-        return (
-            f"Review the declared checklists for project `{project_id}` in read-only mode. "
-            "Inspect the delivered evidence directly for the listed checks. Do not delegate or start background work.\n"
-            f"{batch_context_xml}\n<tasks_under_review>\n{tasks_md}\n</tasks_under_review>\n"
-            "Return only schema-valid JSON with one result per task under review."
+        return render_scoped_checklist_prompt(
+            project_id, batch_context_xml, tasks_md, summary_language=summary_language,
         )
 
     rubric_sections: list[str] = []
@@ -4170,12 +4179,12 @@ def build_batch_acceptance_prompt(
         rubric_sections.append(rubric_file_content.strip()[:4000])
     project_rubric_xml = ""
     if rubric_sections:
-        joined = "\n\n".join(rubric_sections)
+        joined = escape_prompt_xml_tags("\n\n".join(rubric_sections))
         project_rubric_xml = f"\n<project_rubric>\n{joined}\n</project_rubric>\n"
     solution_catalog_xml = ""
     catalog_entries = [str(line).strip() for line in (solution_catalog_lines or ()) if str(line).strip()]
     if catalog_entries:
-        catalog_body = "\n".join(f"- {entry}" for entry in catalog_entries)
+        catalog_body = escape_prompt_xml_tags("\n".join(f"- {entry}" for entry in catalog_entries))
         solution_catalog_xml = (
             "\n<solution_catalog>\n"
             "Active verified solution cards (past pitfalls). Scan this index against the actual diff and its callers; "
@@ -4187,48 +4196,20 @@ def build_batch_acceptance_prompt(
 
     mechanical_checks_xml = ""
     if mechanical_checks:
-        checks_json = json.dumps(list(mechanical_checks), ensure_ascii=False, sort_keys=True)
+        checks_json = escape_prompt_xml_tags(json.dumps(list(mechanical_checks), ensure_ascii=False, sort_keys=True))
         mechanical_checks_xml = f"\n<mechanical_checks>\n{checks_json}\n</mechanical_checks>\n"
     prefixes_xml = ""
     if semantic_bucket_prefixes:
-        prefixes_json = json.dumps(list(semantic_bucket_prefixes), ensure_ascii=False)
+        prefixes_json = escape_prompt_xml_tags(json.dumps(list(semantic_bucket_prefixes), ensure_ascii=False))
         prefixes_xml = f"\n<semantic_bucket_prefixes>\n{prefixes_json}\n</semantic_bucket_prefixes>\n"
 
-    return (
-        f"<role>\n"
-        f"You are an independent, high-signal Production Acceptance Judge for project `{project_id}`.\n"
-        f"You operate strictly in READ-ONLY mode against the local git checkout in the current working directory.\n"
-        f"Your mission is to keep the acceptance gate BOTH honest (zero rubber-stamping of hollow/broken work)\n"
-        f"AND fast (zero nitpicking or speculative false alarms that stall engineering velocity).\n"
-        f"</role>\n\n"
-        f"<verification_protocol>\n"
-        f"**Direct, bounded single-pass audit**: Inspect the selected diff and evidence yourself in read-only mode. "
-        f"NEVER spawn subagents, timers, schedules, workflows or background tasks. Follow each task's profile and "
-        f"round. Use targeted reads for missing evidence. Never trust summaries or commit messages alone.\n"
-        f"**Self-falsify every candidate finding**: Check applicable guards, invariants, source evidence and "
-        f"sibling changes in <batch_context> for a counterexample to your own claim before reporting it.\n"
-        f"</verification_protocol>\n\n"
-        f"<anti_false_positive_rules>\n"
-        f"- **Zero findings is valid and encouraged**: Never invent hypothetical failures, style/formatting complaints, naming preferences, or out-of-scope refactors to fill the array.\n"
-        f"- **Quote-first grounding**: Every finding MUST cite exact `location` (path and line, row or field) "
-        f"and verbatim `evidence_quote`. For missing wiring or evidence, quote the inspected caller, schema or "
-        f"targeted negative search result. Give the trigger condition, violated AC/contract, concrete impact "
-        f"and fix direction in `detail`.\n"
-        f"- **Respect prior operator decisions**: If `<tasks_under_review>` lists binding operator decisions, accept those trade-offs as settled policy.\n"
-        f"- **Isolate out-of-scope issues**: If you spot a real bug in an unrelated module outside the tasks below, record it in `out_of_scope_proposals` (read-only) — NEVER reject an unrelated task for it.\n"
-        f"- Populate `files` on every proposal with the affected repo-relative paths. Use an empty array if no path applies.\n"
-        f"</anti_false_positive_rules>\n"
-        f"{project_rubric_xml}"
-        f"{solution_catalog_xml}"
-        f"{mechanical_checks_xml}"
-        f"{prefixes_xml}"
-        f"{batch_context_xml}\n"
-        f"<tasks_under_review>\n"
-        f"{tasks_md}\n"
-        f"</tasks_under_review>\n\n"
-        f"<output_contract>\n"
-        f"Return ONLY valid JSON matching the provided JSON Schema (no markdown fences, no extra prose).\n"
-        f"Include exactly one entry in `results` for every `task_id` listed in `<tasks_under_review>`.\n"
-        f"Keep `summary` concise (1–2 sentences in Chinese when natural, citing verified evidence or concrete blocker).\n"
-        f"</output_contract>\n"
+    return render_standard_acceptance_prompt(
+        project_id,
+        tasks_md=tasks_md,
+        batch_context_xml=batch_context_xml,
+        project_rubric_xml=project_rubric_xml,
+        solution_catalog_xml=solution_catalog_xml,
+        mechanical_checks_xml=mechanical_checks_xml,
+        prefixes_xml=prefixes_xml,
+        summary_language=summary_language,
     )

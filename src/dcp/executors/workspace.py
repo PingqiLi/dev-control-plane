@@ -335,8 +335,9 @@ class WorkspaceManager:
                 return _run_git(["--git-dir", str(mirror), "rev-parse", f"{commit_sha}^{{tree}}"])
             entries: list[str] = []
             for p in sorted(set(check_safe_relpath(x, "input_path") for x in input_paths)):
+                rev = f"{commit_sha}^{{tree}}" if p == "." else f"{commit_sha}:{p}"
                 proc = subprocess.run(
-                    ["git", "--git-dir", str(mirror), "rev-parse", f"{commit_sha}:{p}"],
+                    ["git", "--git-dir", str(mirror), "rev-parse", rev],
                     capture_output=True,
                     text=True,
                     check=False,

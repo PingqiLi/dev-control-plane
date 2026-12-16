@@ -252,9 +252,22 @@ def record_git_backup_status(
 ) -> dict[str, Any]:
     cfg = resolve_git_backup_config(spec)
     prev = load_git_backup_status(db, spec.project_id)
-    prev_pushed = prev.get("last_pushed_sha") if isinstance(prev.get("last_pushed_sha"), str) else None
-    prev_success_at = prev.get("last_success_at") if isinstance(prev.get("last_success_at"), (int, float)) else None
-    prev_failures = int(prev.get("consecutive_failures") or 0)
+    same_target = (
+        prev.get("remote_url") == result.remote_url
+        and prev.get("remote_branch") == result.remote_branch
+    )
+    prev_pushed = (
+        prev.get("last_pushed_sha")
+        if same_target and isinstance(prev.get("last_pushed_sha"), str)
+        else None
+    )
+    prev_remote_head = prev.get("remote_head_sha") if same_target else None
+    prev_success_at = (
+        prev.get("last_success_at")
+        if same_target and isinstance(prev.get("last_success_at"), (int, float))
+        else None
+    )
+    prev_failures = int(prev.get("consecutive_failures") or 0) if same_target else 0
 
     if result.ok:
         last_pushed_sha = result.pushed_sha or prev_pushed
@@ -282,7 +295,7 @@ def record_git_backup_status(
         "retry_backoff_seconds": cfg["retry_backoff_seconds"],
         "local_head_sha": result.local_head_sha,
         "last_pushed_sha": last_pushed_sha,
-        "remote_head_sha": result.remote_head_sha if result.remote_head_sha is not None else prev.get("remote_head_sha"),
+        "remote_head_sha": result.remote_head_sha if result.remote_head_sha is not None else prev_remote_head,
         "in_sync": in_sync,
         "last_status": result.status,
         "last_reason": result.reason,

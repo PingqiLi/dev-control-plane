@@ -1581,6 +1581,7 @@ def _execute_operation(
                         proj.spec,
                         merged_commit_sha=merged_sha,
                         changed_files=paths,
+                        base_sha=_resolve_git_ref(Path(str(repo_path)), f"refs/heads/{merge_target_branch}"),
                     )
                     added = task_delivery_added_paths(Path(str(repo_path)), f"refs/heads/{merge_target_branch}", merged_sha) if paths else ()
                     if task_id:

@@ -702,7 +702,7 @@ def _run_single_acceptance_batch(
             workdir=workdir,
             profiles_by_task=profiles_by_task,
             project_rubric_notes=rubric_notes or None,
-            rubric_file_content=rubric_file_content, solution_catalog_lines=load_reviewer_solution_catalog(status, workdir),
+            rubric_file_content=rubric_file_content, solution_catalog_lines=load_reviewer_solution_catalog(status, workdir), summary_language=status.get("summary_language"),
             max_workers=max_workers,
             available_profiles=all_profiles,
             standby_profiles=standby_profiles,

@@ -397,21 +397,21 @@ def test_merger_high_round_downgrades_untagged_single_reviewer_major_not_matchin
     assert len(merged["out_of_scope_proposals"]) == 1
 
 
-@pytest.mark.parametrize(("changes", "blocks"), [
-    ({"finding_id": "locked-1", "detail": "Same defect, moved during repair"}, True),
-    ({"detail": "  Race ON   release ", "location": "./src/service.py:90"}, True),
-    ({"finding_id": "different", "detail": "Race on release"}, False),
-    ({"scope": "previous_finding"}, False),
-    ({"scope": "core_ac"}, False),
-    ({"scope": "direct_regression"}, False),
-    ({"scope": "direct_regression", "regression_cause": "The new early return skips release()."}, True),
+@pytest.mark.parametrize(("changes", "blocks", "expected_verdict"), [
+    ({"finding_id": "locked-1", "detail": "Same defect, moved during repair"}, True, "reject"),
+    ({"detail": "  Race ON   release ", "location": "./src/service.py:90"}, True, "reject"),
+    ({"finding_id": "different", "detail": "Race on release"}, False, "pass"),
+    ({"scope": "previous_finding"}, False, "pass"),
+    ({"scope": "core_ac"}, False, "pass"),
+    ({"scope": "direct_regression"}, False, "pass"),
+    ({"scope": "direct_regression", "regression_cause": "The new early return skips release()."}, True, "reject"),
     ({"scope": "direct_regression", "regression_cause": "The changed return skips release().",
-      "evidence_quote": ""}, False),
-    ({"scope": "core_ac", "severity": "blocker"}, True),
-    ({"scope": "data_integrity", "severity": "blocker"}, True),
-    ({"scope": "data_integrity", "severity": "blocker", "evidence_quote": ""}, False),
+      "evidence_quote": ""}, False, "pass"),
+    ({"scope": "core_ac", "severity": "blocker"}, True, "reject"),
+    ({"scope": "data_integrity", "severity": "blocker"}, True, "reject"),
+    ({"scope": "data_integrity", "severity": "blocker", "evidence_quote": ""}, False, "needs_human"),
 ])
-def test_first_rejection_lock_applies_same_veto_in_escalating_and_merger(changes, blocks):
+def test_first_rejection_lock_applies_same_veto_in_escalating_and_merger(changes, blocks, expected_verdict):
     pkt = {"task_id": "T", "review_reject_count": 1, "locked_rework_findings": [
         {"finding_id": "locked-1", "location": "src/service.py:8", "detail": "Race on release"},
         {"detail": "src/service.py is mentioned only in the description"},
@@ -420,8 +420,9 @@ def test_first_rejection_lock_applies_same_veto_in_escalating_and_merger(changes
     run = _make_reviewer_run(profile_id="r", model="m", task_id="T", verdict="reject", findings=[finding])
     assert _has_blocking_reject(run["payload"]["results"], pkt, 0.75) is blocks
     merged = merge_batch_verdicts([run], task_ids=["T"], task_review_meta={"T": pkt})
+    assert merged["results"]["T"]["verdict"] == expected_verdict
     assert (merged["results"]["T"]["verdict"] == "reject") is blocks
-    assert len(merged["out_of_scope_proposals"]) == int(not blocks)
+    assert len(merged["out_of_scope_proposals"]) == (1 if expected_verdict == "pass" else 0)
     prompt = build_batch_acceptance_prompt("demo", [pkt])
     assert all(word in prompt for word in ("STRICT SCOPE LOCK", "exact finding_id", "regression_cause", "data_integrity"))
 

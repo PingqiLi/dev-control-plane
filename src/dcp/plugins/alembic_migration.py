@@ -22,15 +22,26 @@ class AlembicChainCheck:
     heads: tuple[str, ...]
     multiple_heads: bool
     broken_links: tuple[str, ...]
+    duplicate_revisions: tuple[str, ...] = ()
+    has_cycle: bool = False
 
     @property
     def ok(self) -> bool:
-        return len(self.heads) <= 1 and not self.multiple_heads and not self.broken_links
+        return (
+            len(self.heads) <= 1
+            and not self.multiple_heads
+            and not self.broken_links
+            and not self.duplicate_revisions
+            and not self.has_cycle
+        )
 
 
 def parse_alembic_revision_source(source: str) -> tuple[str | None, tuple[str, ...]]:
     """Safely parse `revision` and `down_revision` from an Alembic migration file via AST."""
-    tree = ast.parse(source)
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError) as exc:
+        raise ConflictError(f"alembic_migration_syntax_error: {exc}") from exc
     revision: str | None = None
     down_revs: list[str] = []
     for node in tree.body:
@@ -54,6 +65,34 @@ def parse_alembic_revision_source(source: str) -> tuple[str | None, tuple[str, .
     return revision, tuple(down_revs)
 
 
+def _has_revision_cycle(revs: dict[str, tuple[str, ...]]) -> bool:
+    """Return True if the revision parent graph contains any directed cycle."""
+    state: dict[str, int] = {}  # 1 = visiting, 2 = visited
+    for start in revs:
+        if state.get(start, 0) != 0:
+            continue
+        stack: list[tuple[str, int]] = [(start, 0)]
+        state[start] = 1
+        while stack:
+            node, idx = stack[-1]
+            parents = revs.get(node, ())
+            if idx < len(parents):
+                stack[-1] = (node, idx + 1)
+                nxt = parents[idx]
+                if nxt not in revs:
+                    continue
+                st = state.get(nxt, 0)
+                if st == 1:
+                    return True
+                if st == 0:
+                    state[nxt] = 1
+                    stack.append((nxt, 0))
+            else:
+                state[node] = 2
+                stack.pop()
+    return False
+
+
 def inspect_alembic_chain_in_git(
     repo_path: Path, commit_sha: str, *, versions_dir: str | tuple[str, ...] = "alembic/versions"
 ) -> AlembicChainCheck:
@@ -69,6 +108,7 @@ def inspect_alembic_chain_in_git(
         raise ConflictError(f"cannot inspect migration tree at {commit_sha}: {os.fsdecode(ls.stderr).strip()}")
 
     revs: dict[str, tuple[str, ...]] = {}
+    duplicates: set[str] = set()
     referenced: set[str] = set()
     for raw_path in ls.stdout.split(b"\0"):
         rel_path = os.fsdecode(raw_path)
@@ -85,12 +125,23 @@ def inspect_alembic_chain_in_git(
             raise ConflictError(f"cannot inspect migration file {rel_path} at {commit_sha}")
         rev, downs = parse_alembic_revision_source(blob.stdout)
         if rev:
-            revs[rev] = downs
+            if rev in revs:
+                duplicates.add(rev)
+                revs[rev] = tuple(dict.fromkeys((*revs[rev], *downs)))
+            else:
+                revs[rev] = downs
             referenced.update(downs)
 
     broken = tuple(sorted(d for d in referenced if d not in revs))
     heads = tuple(sorted(r for r in revs if r not in referenced))
-    return AlembicChainCheck(heads=heads, multiple_heads=len(heads) > 1, broken_links=broken)
+    has_cycle = (bool(revs) and not heads) or _has_revision_cycle(revs)
+    return AlembicChainCheck(
+        heads=heads,
+        multiple_heads=len(heads) > 1,
+        broken_links=broken,
+        duplicate_revisions=tuple(sorted(duplicates)),
+        has_cycle=has_cycle,
+    )
 
 
 def resolve_migration_prefixes(
@@ -139,7 +190,12 @@ def _chain_conflict(repo: Path, commit: str, touched: list[str], multichain: boo
         chain = inspect_alembic_chain_in_git(repo, commit, versions_dir=prefix)
         if not chain.ok:
             scope = f"{prefix}:" if multichain else ""
-            return f"alembic_chain_conflict:{scope}heads={len(chain.heads)},broken={len(chain.broken_links)}"
+            details = [f"heads={len(chain.heads)}", f"broken={len(chain.broken_links)}"]
+            if chain.duplicate_revisions:
+                details.append(f"duplicates={len(chain.duplicate_revisions)}")
+            if chain.has_cycle:
+                details.append("cycle=1")
+            return f"alembic_chain_conflict:{scope}{','.join(details)}"
     return None
 
 

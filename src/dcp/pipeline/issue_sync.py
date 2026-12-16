@@ -1766,16 +1766,9 @@ def _create_and_bind_issue(
 
             gh_policy = resolve_github_sync_policy(proj.spec)
             if not gh_policy["enabled"]:
-                warn = (
-                    f"task '{task.task_id}' was created locally; skipped GitHub Issue creation because "
-                    f"GitHub sync is disabled for project '{project_id}'."
-                )
-                return {
-                    "synced": False,
-                    "reason": "non_github_provider" if proj.spec.provider != "github" else "github_sync_disabled",
-                    "task_id": task.task_id,
-                    "warnings": [warn],
-                }
+                warn = f"task '{task.task_id}' was created locally; skipped GitHub Issue creation because GitHub sync is disabled for project '{project_id}'."
+                reason = "non_github_provider" if proj.spec.provider != "github" else "github_sync_disabled"
+                return {"synced": False, "reason": reason, "task_id": task.task_id, "warnings": [warn]}
 
             previous = task.context.get("issue_create_claim") or {}
             if previous.get("expires_at", 0) > ts:
@@ -1792,13 +1785,14 @@ def _create_and_bind_issue(
                 "local_edit_drift": drift,
             }, now=ts, conn=conn)
         desc_info = tasks.read_task_text(project_id, task_id, "description")
+        if desc_info.get("status") == "missing_cas":
+            err = f"description CAS blob missing for task '{task.task_id}'; refusing to publish blank GitHub Issue"
+            tasks.mark_github_create_drift(project_id, task_id, error=err, actor=clean_actor,
+                                           retryable=False, claim_token=token, now=now)
+            return {"synced": False, "error": err, "warnings": [err]}
         sent_snapshot = github_create_snapshot(task)
         sent_snapshot["description"] = desc_info.get("cas_sha256") if desc_info.get("text") else None
-        issue_body = _format_issue_body_from_task(
-            project_id,
-            task,
-            description=str(desc_info.get("text") or ""),
-        )
+        issue_body = _format_issue_body_from_task(project_id, task, description=str(desc_info.get("text") or ""))
         labels = tuple(_normalize_task_labels(task.context.get("labels")))
 
         # Idempotent create-then-bind crash recovery: before creating a new GitHub Issue,

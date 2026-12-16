@@ -189,14 +189,18 @@ def _merge_wiring_guard(spec):
 
 
 def enforce_merge_wiring_guard(
-    spec: ProjectSpec, *, merged_commit_sha: str, changed_files: tuple[str, ...],
+    spec: ProjectSpec,
+    *,
+    merged_commit_sha: str,
+    changed_files: tuple[str, ...],
+    base_sha: str | None = None,
 ) -> None:
     guard = _merge_wiring_guard(spec)
     if guard:
         repo = _wiring_repo(spec)
         if repo is None:
             return
-        result = inspect_python_wiring_in_git(repo, merged_commit_sha, changed_files, guard)
+        result = inspect_python_wiring_in_git(repo, merged_commit_sha, changed_files, guard, base_sha=base_sha)
         if not result["ok"]:
             raise ValidationError(f"Python wiring guard: {_wiring_summary(result)}")
 
@@ -208,7 +212,13 @@ class DeclarativeAcceptanceVerifier(AcceptanceVerifier):
         return bool(set(goal_item_ids) & signoff_set)
 
     def build_mechanical_checks(
-        self, spec: ProjectSpec, *, task_ids: tuple[str, ...], head_sha: str,
+        self,
+        spec: ProjectSpec,
+        *,
+        task_ids: tuple[str, ...],
+        head_sha: str,
+        base_sha: str | None = None,
+        changed_files: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         cfg = review_post_land_cfg(spec.config)
         checks = [dict(item) for item in (cfg.get("mechanical_checks") or ())]
@@ -223,7 +233,15 @@ class DeclarativeAcceptanceVerifier(AcceptanceVerifier):
             capture_output=True,
         )
         if commit.returncode == 0:
-            result = inspect_python_wiring_in_git(repo, head_sha, (), guard)
+            effective_base = base_sha
+            if effective_base:
+                base_chk = subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{effective_base}^{{commit}}"],
+                    capture_output=True,
+                )
+                if base_chk.returncode != 0:
+                    effective_base = None
+            result = inspect_python_wiring_in_git(repo, head_sha, changed_files, guard, base_sha=effective_base)
             checks.append({"name": "python-wiring-probe", "summary": _wiring_summary(result)})
         return checks
 
@@ -273,6 +291,7 @@ class DeclarativeMergePolicy:
         *,
         merged_commit_sha: str,
         changed_files: tuple[str, ...],
+        base_sha: str | None = None,
     ) -> None:
         if self._uses_alembic(spec):
             self._alembic.validate_merged_commit(
@@ -280,7 +299,12 @@ class DeclarativeMergePolicy:
                 merged_commit_sha=merged_commit_sha,
                 changed_files=changed_files,
             )
-        enforce_merge_wiring_guard(spec, merged_commit_sha=merged_commit_sha, changed_files=changed_files)
+        enforce_merge_wiring_guard(
+            spec,
+            merged_commit_sha=merged_commit_sha,
+            changed_files=changed_files,
+            base_sha=base_sha,
+        )
 
     def plan_merge(
         self,

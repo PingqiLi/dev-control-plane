@@ -81,19 +81,31 @@ def _read_lines(repo, oid, path):
     result = subprocess.run(_git(repo, "cat-file", "blob", target), capture_output=True, timeout=2, check=True)
     if b"\0" in result.stdout:
         raise ValueError("binary_object")
-    return result.stdout.decode("utf-8").split("\n")
+    return [line.rstrip("\r") for line in result.stdout.decode("utf-8", errors="replace").split("\n")]
 
 
 def _verify_one(finding, changes, lines):
     cause = str(finding.get("regression_cause") or "").strip()
-    anchor = _ANCHOR.search(cause)
-    if not anchor or not re.search(r"\w", cause[:anchor.start()] + cause[anchor.end():]):
+    anchors = list(_ANCHOR.finditer(cause))
+    if not anchors or not re.search(r"\w", _ANCHOR.sub("", cause)):
         return "insufficient", "missing_anchor"
-    path = check_safe_relpath(anchor["path"])
-    if not any(int(anchor["line"]) in span for span in changes.get((path, bool(anchor["old"])), ())):
+    matched_delta = False
+    valid_anchors = 0
+    for anchor in anchors:
+        try:
+            path = check_safe_relpath(anchor["path"])
+        except ValidationError:
+            continue
+        valid_anchors += 1
+        if any(int(anchor["line"]) in span for span in changes.get((path, bool(anchor["old"])), ())):
+            matched_delta = True
+            break
+    if not valid_anchors:
+        raise ValidationError("no safe relative path anchor in regression_cause")
+    if not matched_delta:
         return "unrelated", "not_in_delta"
     location = _ANCHOR.match(str(finding.get("location") or "").strip().strip("`"))
-    quote = str(finding.get("evidence_quote") or finding.get("evidence") or "").strip()
+    quote = str(finding.get("evidence_quote") or finding.get("evidence") or "").replace("\r\n", "\n").strip()
     if not location or not quote:
         return "insufficient", "missing_trigger"
     source = lines(location["path"], bool(location["old"]))

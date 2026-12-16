@@ -514,47 +514,39 @@ class DockerHostExecutor:
             "-c",
             f"max_connections={pg_max_connections}",
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"failed to start private PG sidecar: {proc.stderr.strip()[:300]}")
-        deadline = time.monotonic() + 25.0
-        while time.monotonic() < deadline:
-            ready = subprocess.run(
-                [self.docker_bin, "exec", pg_name, "pg_isready", "-U", "dcp_test", "-d", "test_db"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if ready.returncode == 0:
-                default_url = "postgresql://dcp_test:dcp_test@127.0.0.1:5432/test_db"
-                env = {
-                    "DATABASE_URL": default_url,
-                    "DCP_TEST_PG_URL": default_url,
-                }
-                if service is not None:
-                    scheme = service.url_scheme or "postgresql"
-                    target_env = service.url_env or "DATABASE_URL"
-                    env[target_env] = f"{scheme}://dcp_test:dcp_test@127.0.0.1:5432/test_db"
-                return env
-            # Fail fast if PG already exited/OOMKilled before becoming ready
-            oom = self._inspect_oom_killed(pg_name)
-            if oom is True:
-                self._remove_container_verified(pg_name)
-                raise _SidecarStartError(
-                    f"private PG sidecar '{pg_name}' was OOMKilled before ready",
-                    oom_killed=True,
-                    service_kind="postgres",
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed to start private PG sidecar: {proc.stderr.strip()[:300]}")
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                ready = subprocess.run(
+                    [self.docker_bin, "exec", pg_name, "pg_isready", "-U", "dcp_test", "-d", "test_db"],
+                    capture_output=True, text=True, timeout=5, check=False,
                 )
-            time.sleep(0.25)
-        oom = self._inspect_oom_killed(pg_name)
-        self._remove_container_verified(pg_name)
-        raise _SidecarStartError(
-            f"private PG sidecar '{pg_name}' failed to become ready within 25s"
-            + (" (OOMKilled)" if oom is True else ""),
-            oom_killed=oom,
-            service_kind="postgres",
-        )
+                if ready.returncode == 0:
+                    default_url = "postgresql://dcp_test:dcp_test@127.0.0.1:5432/test_db"
+                    env = {"DATABASE_URL": default_url, "DCP_TEST_PG_URL": default_url}
+                    if service is not None:
+                        scheme = service.url_scheme or "postgresql"
+                        env[service.url_env or "DATABASE_URL"] = f"{scheme}://dcp_test:dcp_test@127.0.0.1:5432/test_db"
+                    return env
+                # Fail fast if PG already exited/OOMKilled before becoming ready
+                if self._inspect_oom_killed(pg_name) is True:
+                    raise _SidecarStartError(
+                        f"private PG sidecar '{pg_name}' was OOMKilled before ready",
+                        oom_killed=True, service_kind="postgres",
+                    )
+                time.sleep(0.25)
+            oom = self._inspect_oom_killed(pg_name)
+            raise _SidecarStartError(
+                f"private PG sidecar '{pg_name}' failed to become ready within 25s"
+                + (" (OOMKilled)" if oom is True else ""),
+                oom_killed=oom, service_kind="postgres",
+            )
+        except BaseException:
+            self._remove_container_verified(pg_name)
+            raise
 
     def build_docker_argv(
         self,
@@ -961,6 +953,8 @@ class DockerHostExecutor:
             for svc_idx, (svc, _provider) in enumerate(sidecar_services):
                 sname = self._sidecar_container_name(svc.kind, run_id, idx, exec_tok, svc_idx)
                 net_mode = "none" if primary_sidecar_name is None else f"container:{primary_sidecar_name}"
+                # Register before starting so timeouts/errors still verify container cleanup and capacity release.
+                created_targets.append(sname)
                 try:
                     s_env = self._start_service_sidecar(
                         svc,
@@ -993,7 +987,6 @@ class DockerHostExecutor:
                 if primary_sidecar_name is None:
                     primary_sidecar_name = sname
                 started_sidecars.append((svc.kind, sname))
-                created_targets.append(sname)
                 merged_service_env.update(s_env)
 
             docker_argv = self.build_docker_argv(

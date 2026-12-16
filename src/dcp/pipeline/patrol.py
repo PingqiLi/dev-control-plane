@@ -221,7 +221,7 @@ def _path_contention(spec, tasks, leases, resolved, now):
     for task in tasks.values():
         if not _holds_claim(task) or _releasable_expired_claim(task, now):
             continue
-        exclusive = leases.get(task.task_id, set())
+        exclusive = {p.rstrip("/") or "." for p in leases.get(task.task_id, ())}
         for path in exclusive.union(remaining_claim_paths(task.owned_paths, task.context)):
             path = path.rstrip("/") or "."
             holders[path].append((task.task_id, path not in exclusive and shared(path)))

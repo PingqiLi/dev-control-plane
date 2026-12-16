@@ -62,7 +62,11 @@ def _pending_proposal(state: dict, proposal_id: str) -> dict:
 def _mark_proposal(state: dict, proposal: dict, status: str, **details: Any) -> None:
     proposal.update(status=status, **details)
     key = f"{status}_proposal_ids"
-    state[key] = (state[key] + [proposal["proposal_id"]])[-200:]
+    ids = [proposal["proposal_id"]]
+    computed = compute_proposal_id(proposal)
+    if computed != proposal["proposal_id"]:
+        ids.append(computed)
+    state[key] = (state[key] + ids)[-200:]
 
 
 def _persist(db, conn, pid, version, state, action, entity_id, actor, ts, diff):
@@ -470,7 +474,12 @@ def drain_pending_compound_governance(
             return None
         version, state = load_compound_state(db, spec.project_id)
         pending = _pending_by_age(state)
-        version = _dismiss_removed_targets(db, spec, repo_dir, version, state, pending, actor, ts)
+        while pending:
+            prev_ver = version
+            version = _dismiss_removed_targets(db, spec, repo_dir, version, state, pending, actor, ts)
+            pending = _pending_by_age(state)
+            if version == prev_ver:
+                break
         pending = [
             p for p in pending
             if p["status"] == "pending" and (cfg["allow_guard_test_proposals"] or p.get("kind") != "guard_test")
@@ -601,14 +610,18 @@ def record_compound_distill_run(
              "retire_candidates": report["retire_candidates"], "governance_budget_available": remaining > 0}
         ])[-12:]
         seen = set(state["adopted_proposal_ids"] + state["dismissed_proposal_ids"])
-        seen.update(p["proposal_id"] for p in state["pending_proposals"])
+        for p in state["pending_proposals"]:
+            seen.add(p["proposal_id"])
+            seen.add(compute_proposal_id(p))
         for proposal in accepted_proposals:
-            proposal_id = compute_proposal_id(proposal)
-            if proposal_id not in seen and not archived(db, conn, pid, proposal_id):
+            computed_id = compute_proposal_id(proposal)
+            proposal_id = proposal.get("proposal_id") or computed_id
+            if proposal_id not in seen and computed_id not in seen and not archived(db, conn, pid, proposal_id):
                 state["pending_proposals"].append({**proposal, "proposal_id": proposal_id, "status": "pending",
                                                    "adopted_task_id": None, "dismissed_reason": None, "run_id": run_id,
                                                    "recorded_at": ts, "governance_budget_available": remaining > 0})
                 seen.add(proposal_id)
+                seen.add(computed_id)
         version = _persist(db, conn, pid, version, state, "distill_recorded", run_id, actor, ts, receipt)
         if digest:
             db.kv_cas_put_in_tx(conn, pid, RUN_RECEIPTS, digest, receipt, expected_version=0, now=ts)
@@ -616,7 +629,7 @@ def record_compound_distill_run(
                                 [b for b in batches[1] if b["digest"] != digest], now=ts)
 
     if cfg["auto_create_governance_tasks"] and remaining:
-        run_ids = {compute_proposal_id(p) for p in accepted_proposals}
+        run_ids = {p.get("proposal_id") or compute_proposal_id(p) for p in accepted_proposals}
         queued = [p for p in _pending_by_age(state) if p.get("run_id") != run_id]
         try:
             version = _dismiss_removed_targets(db, spec, repo_dir, version, state, queued, actor, ts)

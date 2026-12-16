@@ -492,6 +492,7 @@ class VerificationService:
                 return existing
 
             tree_shas = None
+            reserved_run_id: str | None = None
             while True:
                 existing = lookup() if allow_reuse else None
                 if existing is None:
@@ -501,6 +502,7 @@ class VerificationService:
                         spec, resolved_spec, initial_summary, tree_shas, lookup if allow_reuse else None, now,
                     )
                     if existing is None:
+                        reserved_run_id = run_id
                         break
                 if existing.status != "running":
                     committed_result = existing
@@ -510,62 +512,83 @@ class VerificationService:
                 if cancel_event is None or cancel_event.wait(0.25):
                     return existing
 
-            if _review_prefix and mode != "precheck":
-                completed = _review_prefix.completed(resolved_spec, _base)
-                refs = [ref for step in completed.values()
-                        for ref in (step.stdout_cas_sha256, step.stderr_cas_sha256) if ref]
-                if completed and all(self.db.cas.exists(ref) for ref in refs):
-                    self._pin_attempt(spec.project_id, run_id, refs)
-                    cached_steps = {**cached_steps, **completed}
-            result = self._dispatch_executor(
-                spec,
-                run_id,
-                resolved_spec,
-                shared_venv_dir=shared_venv_dir,
-                cancel_event=cancel_event,
-                cached_steps=cached_steps,
-            )
+            try:
+                if _review_prefix and mode != "precheck":
+                    completed = _review_prefix.completed(resolved_spec, _base)
+                    refs = [ref for step in completed.values()
+                            for ref in (step.stdout_cas_sha256, step.stderr_cas_sha256) if ref]
+                    if completed and all(self.db.cas.exists(ref) for ref in refs):
+                        self._pin_attempt(spec.project_id, run_id, refs)
+                        cached_steps = {**cached_steps, **completed}
+                result = self._dispatch_executor(
+                    spec,
+                    run_id,
+                    resolved_spec,
+                    shared_venv_dir=shared_venv_dir,
+                    cancel_event=cancel_event,
+                    cached_steps=cached_steps,
+                )
 
-            done_ts = time.time() if now is None else now + result.duration_seconds
-            executed_names = {s.name for s in result.steps}
-            skipped_lanes = [c.name for c in resolved_spec.commands if c.name not in executed_names]
-            summary = {
-                **result.to_dict(),
-                "plan_digest": plan_digest,
-                "fail_fast": resolved_spec.fail_fast,
-                "mode": mode,
-                "skipped_lanes": skipped_lanes,
-                "reasons": list(resolved_spec.reasons),
-                "owner_id": owner_id,
-                "boot_epoch": boot_epoch,
-            }
-            writer = self.db.cas.with_publication_pin(lambda d: self._pin_attempt(spec.project_id, run_id, [d]))
-            final_json, _ = pack_summary(summary, writer)
-            with self.db.write() as conn:
-                settled = conn.execute(
-                    "UPDATE verification_runs SET status = ?, summary_json = ?, "
-                    "evidence_cas_sha256 = ?, updated_at = ? "
-                    "WHERE project_id = ? AND run_id = ? AND status = 'running'",
-                    (
-                        result.status,
-                        final_json,
-                        result.evidence_cas_sha256,
-                        done_ts,
-                        spec.project_id,
-                        run_id,
-                    ),
-                )
-                if not settled.rowcount:
-                    raise ConflictError(f"verification attempt {run_id} is no longer running")
-                # Pin evidence AND all step stdout/stderr logs in `cas_pins` so GC never dangles them!
-                self.db.pin_cas(
-                    conn,
-                    "verification_run",
-                    f"{spec.project_id}:{run_id}",
-                    result.all_cas_digests(),
-                    now=done_ts,
-                )
-                self._release_attempt(conn, spec.project_id, run_id)
+                done_ts = time.time() if now is None else now + result.duration_seconds
+                executed_names = {s.name for s in result.steps}
+                skipped_lanes = [c.name for c in resolved_spec.commands if c.name not in executed_names]
+                summary = {
+                    **result.to_dict(),
+                    "plan_digest": plan_digest,
+                    "fail_fast": resolved_spec.fail_fast,
+                    "mode": mode,
+                    "skipped_lanes": skipped_lanes,
+                    "reasons": list(resolved_spec.reasons),
+                    "owner_id": owner_id,
+                    "boot_epoch": boot_epoch,
+                }
+                writer = self.db.cas.with_publication_pin(lambda d: self._pin_attempt(spec.project_id, run_id, [d]))
+                final_json, _ = pack_summary(summary, writer)
+                with self.db.write() as conn:
+                    settled = conn.execute(
+                        "UPDATE verification_runs SET status = ?, summary_json = ?, "
+                        "evidence_cas_sha256 = ?, updated_at = ? "
+                        "WHERE project_id = ? AND run_id = ? AND status = 'running'",
+                        (
+                            result.status,
+                            final_json,
+                            result.evidence_cas_sha256,
+                            done_ts,
+                            spec.project_id,
+                            run_id,
+                        ),
+                    )
+                    if not settled.rowcount:
+                        raise ConflictError(f"verification attempt {run_id} is no longer running")
+                    # Pin evidence AND all step stdout/stderr logs in `cas_pins` so GC never dangles them!
+                    self.db.pin_cas(
+                        conn,
+                        "verification_run",
+                        f"{spec.project_id}:{run_id}",
+                        result.all_cas_digests(),
+                        now=done_ts,
+                    )
+                    self._release_attempt(conn, spec.project_id, run_id)
+                reserved_run_id = None
+            except Exception as exc:
+                if reserved_run_id is not None:
+                    try:
+                        fail_ts = time.time() if now is None else now
+                        fail_summary = {
+                            **initial_summary,
+                            "status": "failed",
+                            "error": f"{type(exc).__name__}: {exc}"[:500],
+                        }
+                        with self.db.write() as conn:
+                            conn.execute(
+                                "UPDATE verification_runs SET status = 'failed', summary_json = ?, updated_at = ? "
+                                "WHERE project_id = ? AND run_id = ? AND status = 'running'",
+                                (canonical_text(fail_summary), fail_ts, spec.project_id, reserved_run_id),
+                            )
+                            self._release_attempt(conn, spec.project_id, reserved_run_id)
+                    except Exception:
+                        pass
+                raise
 
             committed_result = result
             self._record_lane_cache(spec, resolved_spec, result, tree_shas, now=done_ts)

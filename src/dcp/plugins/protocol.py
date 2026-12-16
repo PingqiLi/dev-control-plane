@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import inspect
 from typing import Any, Protocol
 
 from ..core.errors import NotFoundError, ValidationError
@@ -116,15 +117,23 @@ def validate_post_merge(
     *,
     merged_commit_sha: str,
     changed_files: Sequence[str],
+    base_sha: str | None = None,
 ) -> None:
     """Invoke `MergePolicy.validate_merged_commit` with no-op fallback for legacy plugins."""
     validator = getattr(policy, "validate_merged_commit", None)
     if callable(validator):
-        validator(
-            spec,
-            merged_commit_sha=merged_commit_sha,
-            changed_files=tuple(changed_files),
-        )
+        kwargs: dict[str, Any] = {
+            "merged_commit_sha": merged_commit_sha,
+            "changed_files": tuple(changed_files),
+        }
+        if base_sha is not None:
+            try:
+                params = inspect.signature(validator).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "base_sha" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kwargs["base_sha"] = base_sha
+        validator(spec, **kwargs)
 
 
 class WakeNotifier(Protocol):

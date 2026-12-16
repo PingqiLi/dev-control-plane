@@ -34,6 +34,7 @@ from ..core.contracts import CheckCommand, RunSpec
 from ..core.errors import ValidationError
 from ..core.projects import ProjectSpec
 from ..core.verify_policy import require_selected_commands, select_commands, validate_verify, verify_executor
+from .python_wiring import _WIRING_ENTRYPOINT_GLOBS, _hollow_call_kwargs, inspect_python_wiring_in_git
 
 DEFAULT_WORKSPACE_ROOTS: tuple[str, ...] = ("packages", "domains", "apps")
 DEFAULT_LEGACY_SRC_ROOTS: tuple[str, ...] = ("src",)
@@ -287,115 +288,6 @@ def _git_output(repo_path: Path, args: list[str], *, timeout: float = 15.0) -> s
 def _git_paths(repo_path: Path, args: list[str]) -> list[str]:
     output = _git_output(repo_path, [args[0], "-z", *args[1:]])
     return (output or "").split("\0")[:-1]
-
-
-_WIRING_ENTRYPOINT_GLOBS = (
-    "**/__init__.py", "**/__main__.py", "**/main.py", "**/cli.py", "**/app.py",
-    "**/conftest.py", "**/wsgi.py", "**/asgi.py", "**/migrations/**", "**/*versions*/**",
-)
-
-
-def _hollow_call_kwargs(source: bytes, path: str, forbidden: tuple[str, ...]) -> list[dict[str, Any]]:
-    try:
-        tree = ast.parse(source, filename=path)
-    except SyntaxError as exc:
-        raise ValidationError(f"Cannot inspect Python wiring in {path}: {exc}") from exc
-
-    findings = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        for kw in node.keywords:
-            value = kw.value
-            if kw.arg in forbidden and (
-                (isinstance(value, ast.List) and not value.elts)
-                or (isinstance(value, ast.Dict) and not value.keys)
-            ):
-                findings.append({"file": path, "line": kw.lineno, "kwarg": kw.arg})
-    return findings
-
-
-def inspect_python_wiring_in_git(
-    repo_path: Path,
-    commit_sha: str,
-    changed_files: Sequence[str] = (),
-    config: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Check module references and configured call arguments against a committed tree."""
-    cfg = config or {}
-    git = ["git", "-C", str(repo_path)]
-
-    def prefixes(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
-        directories = (p.strip().removeprefix("./").strip("/") for p in _tuple_override(cfg, key, default))
-        return tuple(p + "/" for p in directories if p)
-
-    production = prefixes("production_prefixes", ("src/", "apps/", "domains/", "packages/", "services/"))
-    excluded = prefixes("test_prefixes", ("tests/", "test/", "docs/", "scripts/"))
-    hollow_paths = prefixes("hollow_kwarg_path_prefixes", production)
-    exempt = _tuple_override(cfg, "entrypoint_exempt_globs", _WIRING_ENTRYPOINT_GLOBS)
-    forbidden = tuple(str(x).strip() for x in (cfg.get("forbid_empty_literal_kwargs") or ()) if str(x).strip())
-
-    def non_test(path: str) -> bool:
-        return not (
-            path.startswith(excluded) or "/tests/" in path or "/test_" in path or path.endswith("_test.py")
-        )
-
-    def diff_paths(diff_filter: str) -> set[str]:
-        # --root includes the initial tree; a merge introduces only the delta from its first parent.
-        output = subprocess.check_output([
-            *git, "diff-tree", "--root", "--no-commit-id", "--name-only", "-z", "-r", "-m",
-            "--first-parent", "--diff-merges=first-parent", f"--diff-filter={diff_filter}",
-            "--end-of-options", commit_sha, "--",
-        ])
-        return set(os.fsdecode(output).split("\0")[:-1])
-
-    touched = set(changed_files)
-    checked = 0
-    orphan_modules = []
-    if bool(cfg.get("check_new_module_importers", True)):
-        added = diff_paths("A")
-        for path in sorted(added & touched if touched else added):
-            if not (path.endswith(".py") and path.startswith(production) and non_test(path)):
-                continue
-            if any(fnmatch.fnmatchcase(path, pattern) for pattern in exempt):
-                continue
-            checked += 1
-            stem = PurePosixPath(path).stem
-            matches = subprocess.run(
-                [*git, "grep", "-z", "-l", "-F", "-e", stem, "--end-of-options", commit_sha, "--"],
-                stdout=subprocess.PIPE,
-            )
-            if matches.returncode != 1:  # git grep returns 1 for no matches.
-                matches.check_returncode()
-            callers = (hit.split(":", 1)[1] for hit in os.fsdecode(matches.stdout).split("\0") if hit)
-            if not any(caller != path and non_test(caller) for caller in callers):
-                orphan_modules.append({
-                    "file": path, "module_stem": stem,
-                    "reason": "newly added production module has zero non-test references",
-                })
-
-    hollow_kwargs = []
-    if forbidden:
-        for path in sorted(touched or diff_paths("d")):
-            if not (path.endswith(".py") and path.startswith(hollow_paths) and non_test(path)):
-                continue
-            blob = subprocess.run([*git, "show", "--end-of-options", f"{commit_sha}:{path}"], capture_output=True)
-            if blob.returncode:
-                # A supplied change list can include paths deleted in the resulting tree.
-                if not subprocess.check_output([
-                    *git, "--literal-pathspecs", "ls-tree", "--end-of-options", commit_sha, "--", path,
-                ]):
-                    continue
-                blob.check_returncode()
-            hollow_kwargs.extend(_hollow_call_kwargs(blob.stdout, path, forbidden))
-
-    return {
-        "ok": not orphan_modules and not hollow_kwargs,
-        "commit_sha": commit_sha,
-        "checked_new_modules": checked,
-        "orphan_modules": orphan_modules,
-        "hollow_kwargs": hollow_kwargs,
-    }
 
 
 @dataclass(frozen=True)
@@ -1550,6 +1442,51 @@ def _derive_governance_inputs(preset: PythonMonorepoPreset) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
+def _compute_lane_inputs(
+    eff: PythonMonorepoPreset,
+    plan: SelectionPlan,
+    layout: _WorkspaceLayout,
+    changed_files: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    """Compute deterministic per-lane cache input paths for full and targeted runs."""
+    mig_input_roots = _derive_migration_input_roots(eff)
+    top_src_inputs = tuple(r.rstrip("/") for r in eff.legacy_src_roots if r and "/" not in r)
+    src_inputs = tuple(dict.fromkeys((*(r.rstrip("/") for r in eff.legacy_src_roots if r), "src")))
+    targeted_shared = (*src_inputs, "tests/conftest.py", "tests/unit/conftest.py", "pyproject.toml", "uv.lock")
+    fast_inputs: tuple[str, ...] = (
+        _derive_fast_full_inputs(eff)
+        if plan.full_suite
+        else tuple(sorted(set(changed_files) | set(plan.targeted_tests) | set(targeted_shared)))
+    )
+    integ_inputs: tuple[str, ...] = (
+        tuple(
+            dict.fromkeys(
+                (*top_src_inputs, *mig_input_roots, *eff.legacy_integration_roots, "pyproject.toml", "uv.lock")
+            )
+        )
+        if plan.full_suite
+        else tuple(
+            sorted(
+                set(changed_files)
+                | set(plan.targeted_integration_tests)
+                | set(mig_input_roots)
+                | set(targeted_shared)
+                | {"tests/integration/conftest.py"}
+            )
+        )
+    )
+    gov_inputs: tuple[str, ...] = _derive_governance_inputs(eff)
+    fe_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.frontend_prefixes if p))
+    wf_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.workflow_prefixes if p))
+    return {
+        "fast": tuple(dict.fromkeys((*fast_inputs, *layout.shared_inputs))),
+        "integration": tuple(dict.fromkeys((*integ_inputs, *layout.shared_inputs))),
+        "frontend": fe_inputs,
+        "governance": tuple(dict.fromkeys((*gov_inputs, *layout.shared_inputs))),
+        "workflow": wf_inputs,
+    }
+
+
 class PythonMonorepoVerifyProvider:
     """Generic Python monorepo VerifyProvider parameterized by `PythonMonorepoPreset` + `[verify]` config."""
     default_executor = "docker_host"
@@ -1756,39 +1693,7 @@ class PythonMonorepoVerifyProvider:
         )
 
         # Input paths for Git tree-SHA `lane_cache` reuse!
-        mig_input_roots = _derive_migration_input_roots(eff)
-        top_src_inputs = tuple(r.rstrip("/") for r in eff.legacy_src_roots if r and "/" not in r)
-        fast_inputs: tuple[str, ...] = (
-            _derive_fast_full_inputs(eff)
-            if plan.full_suite
-            else tuple(sorted(set(changed_files) | set(plan.targeted_tests) | {"pyproject.toml"}))
-        )
-        integ_inputs: tuple[str, ...] = (
-            tuple(
-                dict.fromkeys(
-                    (*top_src_inputs, *mig_input_roots, *eff.legacy_integration_roots, "pyproject.toml", "uv.lock")
-                )
-            )
-            if plan.full_suite
-            else tuple(
-                sorted(
-                    set(changed_files)
-                    | set(plan.targeted_integration_tests)
-                    | set(mig_input_roots)
-                    | {"pyproject.toml"}
-                )
-            )
-        )
-        gov_inputs: tuple[str, ...] = _derive_governance_inputs(eff)
-        fe_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.frontend_prefixes if p))
-        wf_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.workflow_prefixes if p))
-        lane_inputs: dict[str, tuple[str, ...]] = {
-            "fast": (*fast_inputs, *layout.shared_inputs),
-            "integration": (*integ_inputs, *layout.shared_inputs),
-            "frontend": fe_inputs,
-            "governance": (*gov_inputs, *layout.shared_inputs),
-            "workflow": wf_inputs,
-        }
+        lane_inputs = _compute_lane_inputs(eff, plan, layout, changed_files)
 
         lanes = list(plan.lanes)
         domain_inputs = (

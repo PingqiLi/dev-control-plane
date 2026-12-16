@@ -82,7 +82,9 @@ class GitHubActionsExecutor:
                 continue
             wf_name = str(r.get("name", "workflow"))
             prev = latest.get(wf_name)
-            if prev is None or int(r.get("id", 0)) > int(prev.get("id", 0)):
+            r_key = (int(r.get("id") or 0), int(r.get("run_attempt") or 1))
+            p_key = (int(prev.get("id") or 0), int(prev.get("run_attempt") or 1)) if prev is not None else None
+            if p_key is None or r_key > p_key:
                 latest[wf_name] = r
 
         names = list(required_workflows) if required_workflows else sorted(latest.keys())
@@ -115,7 +117,7 @@ class GitHubActionsExecutor:
             if status != "completed":
                 any_pending = True
                 code = -1
-            elif conclusion == "success":
+            elif conclusion in ("success", "skipped", "neutral"):
                 code = 0
                 # Cache immutable terminal run metadata
                 self.cache.put_json(

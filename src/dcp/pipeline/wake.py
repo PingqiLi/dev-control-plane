@@ -217,7 +217,7 @@ class WakeOutbox:
                 (spec.project_id, ts, limit),
             ).fetchall()
 
-        counts = {"delivered": 0, "failed": 0, "uncertain": 0}
+        counts = {"delivered": 0, "pending": 0, "failed": 0, "uncertain": 0}
         for row in candidates:
             recovering = row["state"] == "delivering"
             token = uuid.uuid4().hex
@@ -262,8 +262,7 @@ class WakeOutbox:
                     (state, error, time.time() if now is None else now, row["seq"], token),
                 ).rowcount
             if settled:
-                counts["delivered" if state == "delivered" else "failed"] += 1
-                counts["uncertain"] += int(state == "uncertain")
+                counts[state if state in counts else "failed"] += 1
         return counts
 
     def list_signals(self, project_id: str, *, state: str | None = None) -> list[dict[str, Any]]:

@@ -256,34 +256,23 @@ query($owner: String!, $name: String!, $number: Int!) {
       headRefOid
       mergeCommit { oid }
       reviews(last: 50) {
-        nodes {
-          id state body submittedAt
-          author { login }
-          commit { oid }
-        }
+        pageInfo { hasPreviousPage hasNextPage }
+        totalCount
+        nodes { id state body submittedAt author { login } commit { oid } }
       }
       comments(last: 50) {
-        nodes {
-          id
-          body
-          createdAt
-          author { login }
-        }
+        pageInfo { hasPreviousPage hasNextPage }
+        totalCount
+        nodes { id body createdAt author { login } }
       }
       reviewThreads(first: 100) {
         pageInfo { hasNextPage }
         nodes {
-          id
-          isResolved
-          path
+          id isResolved path
           comments(first: 20) {
-            nodes {
-              id
-              body
-              createdAt
-              author { login }
-              commit { oid }
-            }
+            pageInfo { hasNextPage }
+            totalCount
+            nodes { id body createdAt author { login } commit { oid } }
           }
         }
       }
@@ -328,22 +317,19 @@ def _default_gh_exec(args: list[str], *, input_text: str | None = None, timeout:
     if proc.returncode != 0:
         err_text = proc.stderr.strip()[:300]
         low = err_text.lower()
-        if "rate limit" in low or "http 429" in low:
+        m_http = re.search(r"\bhttp\s+(\d{3})\b", low)
+        parsed_code = int(m_http.group(1)) if m_http else None
+        if "rate limit" in low or parsed_code == 429:
             kind, retryable, code = "rate_limit", True, 429
-        elif any(tok in low for tok in ("http 404", "not found", "http 410", "http 422", "http 401")):
-            kind, retryable, code = "client_permanent", False, 404
-        elif "http 403" in low:
+        elif parsed_code in (401, 404, 405, 409, 410, 422) or "not found" in low:
+            kind, retryable, code = "client_permanent", False, parsed_code or 404
+        elif parsed_code == 403:
             kind, retryable, code = "client_permanent", False, 403
-        elif any(tok in low for tok in ("http 500", "http 502", "http 503", "http 504")):
-            kind, retryable, code = "server_error", True, 503
+        elif parsed_code in (500, 502, 503, 504):
+            kind, retryable, code = "server_error", True, parsed_code
         else:
-            kind, retryable, code = "transient", True, None
-        raise UnavailableError(
-            f"gh api error ({proc.returncode}): {err_text}",
-            http_status_code=code,
-            error_kind=kind,
-            retryable=retryable,
-        )
+            kind, retryable, code = "transient", True, parsed_code
+        raise UnavailableError(f"gh api error ({proc.returncode}): {err_text}", http_status_code=code, error_kind=kind, retryable=retryable)
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
@@ -687,18 +673,30 @@ class GitHubProvider:
         head_sha = check_git_sha(pr.get("headRefOid"), "pr.headRefOid")
         base_sha = check_git_sha(pr.get("baseRefOid"), "pr.baseRefOid")
         threads_block = pr.get("reviewThreads") or {}
-        has_more_threads = bool((threads_block.get("pageInfo") or {}).get("hasNextPage", False))
+        thread_nodes = tuple(threads_block.get("nodes") or ())
+        reviews_block = pr.get("reviews") or {}
+        review_nodes = tuple(reviews_block.get("nodes") or ())
+        comments_block = pr.get("comments") or {}
+        comment_nodes = tuple(comments_block.get("nodes") or ())
+
+        def _conn_truncated(block: dict[str, Any], nodes: tuple[Any, ...]) -> bool:
+            pi = block.get("pageInfo") or {}
+            total = block.get("totalCount")
+            return bool(pi.get("hasNextPage") or pi.get("hasPreviousPage") or (isinstance(total, int) and total > len(nodes)))
+
+        has_more_threads = _conn_truncated(threads_block, thread_nodes)
+        has_more_reviews = _conn_truncated(reviews_block, review_nodes)
+        has_more_comments = _conn_truncated(comments_block, comment_nodes)
+        has_more_thread_comments = any(
+            _conn_truncated(tc, tuple(tc.get("nodes") or ()))
+            for t in thread_nodes if isinstance(t, dict) and isinstance(tc := t.get("comments"), dict)
+        )
 
         # Bounded REST pagination for changed files
         changed: list[str] = []
         files_complete = True
         for page in range(1, self.max_file_pages + 1):
-            rows = self.gh_exec(
-                [
-                    "api",
-                    f"repos/{spec.repository_slug}/pulls/{pr_number}/files?per_page=100&page={page}",
-                ]
-            )
+            rows = self.gh_exec(["api", f"repos/{spec.repository_slug}/pulls/{pr_number}/files?per_page=100&page={page}"])
             if not isinstance(rows, list):
                 files_complete = False
                 break
@@ -722,10 +720,10 @@ class GitHubProvider:
             merge_commit_sha=(pr.get("mergeCommit") or {}).get("oid"),
             author_login=(pr.get("author") or {}).get("login"),
             changed_files=tuple(sorted(set(changed))),
-            review_threads=tuple(threads_block.get("nodes") or ()),
-            reviews=tuple((pr.get("reviews") or {}).get("nodes") or ()),
-            comments=tuple((pr.get("comments") or {}).get("nodes") or ()),
-            complete=(not has_more_threads) and files_complete,
+            review_threads=thread_nodes,
+            reviews=review_nodes,
+            comments=comment_nodes,
+            complete=not (has_more_threads or has_more_reviews or has_more_comments or has_more_thread_comments) and files_complete,
         )
 
     def verify_commit_on_ref(self, spec: ProjectSpec, target_branch: str, commit_sha: str) -> bool:
@@ -764,19 +762,16 @@ class GitHubProvider:
             payload["commit_title"] = commit_title
         try:
             res = self.gh_exec(
-                [
-                    "api",
-                    "--method",
-                    "PUT",
-                    f"repos/{spec.repository_slug}/pulls/{pr_number}/merge",
-                    "--input",
-                    "-",
-                ],
+                ["api", "--method", "PUT", f"repos/{spec.repository_slug}/pulls/{pr_number}/merge", "--input", "-"],
                 input_text=json.dumps(payload),
             )
         except UnavailableError as exc:
             msg = str(exc)
-            if "409" in msg or "405" in msg or "Head branch was modified" in msg:
+            is_http_conflict = exc.http_status_code in (405, 409) or (
+                exc.http_status_code is None
+                and (re.search(r"\bhttp\s+(?:405|409)\b", msg, re.IGNORECASE) is not None or "Head branch was modified" in msg)
+            )
+            if is_http_conflict:
                 raise ConflictError(f"GitHub PR merge conflict: {msg}") from exc
             raise MergeOutcomeUnknown(f"GitHub PR merge outcome unknown: {msg}") from exc
 

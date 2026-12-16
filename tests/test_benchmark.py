@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
-import importlib.util
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
-BENCH_PATH = Path(__file__).resolve().parents[1] / "scripts" / "benchmark.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BENCH_PATH = REPO_ROOT / "scripts" / "benchmark.py"
 
 
 def test_honest_quantitative_efficiency_and_storage_redlines() -> None:
-    spec = importlib.util.spec_from_file_location("benchmark", BENCH_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    m = mod.run_benchmark()
+    # Run in an isolated child process so `ru_maxrss` reflects the benchmark itself
+    # rather than cumulative peak RSS across unrelated tests in the shared pytest runner.
+    env = dict(os.environ)
+    src_dir = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+    proc = subprocess.run(
+        [sys.executable, str(BENCH_PATH)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+        env=env,
+    )
+    m = json.loads(proc.stdout)
 
     assert m["event_burst_500_coalesced_to"] == 500
     assert m["event_burst_elapsed_sec"] < 5.0

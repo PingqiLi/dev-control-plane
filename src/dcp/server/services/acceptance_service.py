@@ -52,7 +52,7 @@ from dcp.server.services.task_notifications import enqueue_task_operator_notific
 def _review_infra_reason(review: dict[str, Any]) -> str | None:
     if review["verdict"] not in ("needs_human", "error"):
         return None
-    if review.get("infra_reason") in ("timeout", "quota_exhausted", "rate_limited"):
+    if review.get("infra_reason") in ("timeout", "quota_exhausted", "rate_limited", "all_reviewers_in_cooldown"):
         return review["infra_reason"]
     errors = review.get("infra_errors") or []
     if review.get("infra_retryable") is True or (errors and not review.get("reviewer_verdicts")):
@@ -341,6 +341,11 @@ def _worker_project_config(spec, cfg, *, cooldown_profiles=(), review_profile=No
         result["goal_catalog"] = {"repo_relpath": catalog["repo_relpath"]}
     if compound_cfg := compound_review_config(spec.config):
         result["compound"] = compound_cfg
+    for lang_key in ("summary_language", "language"):
+        raw_lang = spec.config.get(lang_key)
+        if isinstance(raw_lang, str) and raw_lang.strip():
+            result["summary_language"] = raw_lang.strip()
+            break
     return result
 
 

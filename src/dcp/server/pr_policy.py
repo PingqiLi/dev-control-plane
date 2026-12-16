@@ -111,7 +111,7 @@ def validate_pr_candidate(policy, spec, repo: Path, base, head, tree, paths, str
     if result.returncode:
         raise ConflictError(f"unable to materialize candidate tree: {result.stderr.strip()}")
     candidate = check_git_sha(result.stdout.strip(), "projected PR commit")
-    validate_post_merge(policy, spec, merged_commit_sha=candidate, changed_files=paths)
+    validate_post_merge(policy, spec, merged_commit_sha=candidate, changed_files=paths, base_sha=base)
 
 
 def confirm_pr_candidate(github, spec, merged_sha, tree):

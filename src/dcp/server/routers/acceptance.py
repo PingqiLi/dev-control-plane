@@ -685,9 +685,12 @@ class AcceptanceRouterMixin:
                     if not fixed:
                         # The batch worker otherwise picks an arbitrary standby when the fixed quorum is unavailable.
                         policy["disabled_reviewers"] = sorted(policy["profiles"])
+        raw_lang = proj.spec.config.get("summary_language") or proj.spec.config.get("language")
+        summary_lang = raw_lang.strip() if isinstance(raw_lang, str) and raw_lang.strip() else None
         return {
             "review": {"post_land": policy, "pre_land": {k: pre_cfg[k] for k in _ROUTING_FIELDS if k in pre_cfg}},
             **({"compound": compound_cfg} if (compound_cfg := compound_review_config(proj.spec.config)) else {}),
+            **({"summary_language": summary_lang} if summary_lang else {}),
             "active_cooldowns": cooldowns,
             "downstream_tasks": downstream,
             "trigger": trigger,

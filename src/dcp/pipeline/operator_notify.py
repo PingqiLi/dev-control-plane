@@ -392,44 +392,53 @@ class OperatorNotificationOutbox:
         self.recover_expired_leases(now=ts)
         claimed: list[dict[str, Any]] = []
         with self.db.write() as conn:
+            clauses = ["state = 'pending'", "available_at <= ?", "seq > ?"]
+            base_params: list[Any] = [ts]
             if project_ids is not None:
                 allowed = sorted(project_ids)
                 if not allowed:
                     return []
                 placeholders = ",".join("?" for _ in allowed)
-                rows = conn.execute(
-                    f"SELECT * FROM operator_notifications "
-                    f"WHERE state = 'pending' AND available_at <= ? AND project_id IN ({placeholders}) "
-                    f"ORDER BY seq ASC LIMIT ?",
-                    (ts, *allowed, eff_limit * 2),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM operator_notifications "
-                    "WHERE state = 'pending' AND available_at <= ? "
-                    "ORDER BY seq ASC LIMIT ?",
-                    (ts, eff_limit * 2),
-                ).fetchall()
-            for r in rows:
-                if len(claimed) >= eff_limit:
-                    break
-                payload = self.db.unpack_json(r["payload_inline"], r["payload_cas_sha256"])
-                row_transport = str((payload or {}).get("transport") or "pull_relay")
-                if transport and row_transport != transport:
-                    continue
-                token = f"ntk-{uuid.uuid4().hex[:16]}"
-                res = conn.execute(
-                    "UPDATE operator_notifications SET state = 'delivering', claim_token = ?, claimed_by = ?, "
-                    "lease_until = ?, attempts = attempts + 1, updated_at = ? "
-                    "WHERE seq = ? AND state = 'pending'",
-                    (token, clean_claimer, ts + eff_lease, ts, int(r["seq"])),
+                clauses.append(f"project_id IN ({placeholders})")
+                base_params.extend(allowed)
+            if transport:
+                clauses.append(
+                    "(payload_cas_sha256 IS NOT NULL OR COALESCE(json_extract(payload_inline, '$.transport'), 'pull_relay') = ?)"
                 )
-                if res.rowcount > 0:
-                    updated = conn.execute(
-                        "SELECT * FROM operator_notifications WHERE seq = ?",
-                        (int(r["seq"]),),
-                    ).fetchone()
-                    claimed.append(self._row_to_dict(updated, include_claim_token=True))
+                base_params.append(transport)
+            where_sql = " AND ".join(clauses)
+            page_size = max(eff_limit * 2, 50)
+            last_seq = 0
+            while len(claimed) < eff_limit:
+                rows = conn.execute(
+                    f"SELECT * FROM operator_notifications WHERE {where_sql} ORDER BY seq ASC LIMIT ?",
+                    (base_params[0], last_seq, *base_params[1:], page_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_seq = int(r["seq"])
+                    if len(claimed) >= eff_limit:
+                        break
+                    payload = self.db.unpack_json(r["payload_inline"], r["payload_cas_sha256"])
+                    row_transport = str((payload or {}).get("transport") or "pull_relay")
+                    if transport and row_transport != transport:
+                        continue
+                    token = f"ntk-{uuid.uuid4().hex[:16]}"
+                    res = conn.execute(
+                        "UPDATE operator_notifications SET state = 'delivering', claim_token = ?, claimed_by = ?, "
+                        "lease_until = ?, attempts = attempts + 1, updated_at = ? "
+                        "WHERE seq = ? AND state = 'pending'",
+                        (token, clean_claimer, ts + eff_lease, ts, int(r["seq"])),
+                    )
+                    if res.rowcount > 0:
+                        updated = conn.execute(
+                            "SELECT * FROM operator_notifications WHERE seq = ?",
+                            (int(r["seq"]),),
+                        ).fetchone()
+                        claimed.append(self._row_to_dict(updated, include_claim_token=True))
+                if len(rows) < page_size:
+                    break
         return claimed
 
     def list_uncertain_with_external_id(

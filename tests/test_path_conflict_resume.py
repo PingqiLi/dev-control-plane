@@ -1,6 +1,7 @@
 """A confirmed merge failure can notify the current writer, never start a replacement."""
 from dataclasses import replace
 import json
+import os
 import shlex
 import subprocess
 import time
@@ -102,7 +103,15 @@ def test_author_resolves_in_original_worktree_and_relands_once(tmp_path, capsys,
     combined = 'plugins = ["core", "csv", "pdf"]'
     (work / REGISTRY).write_text(combined + "\n")
     _git(work, "add", REGISTRY)
-    _git(work, "-c", "core.editor=true", "rebase", "--continue")
+    rebase_env = {**os.environ, "GIT_EDITOR": "true", "VISUAL": "true", "EDITOR": "true"}
+    subprocess.run(
+        ["git", "-C", str(work), "-c", "core.editor=true", "rebase", "--continue"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=rebase_env,
+    )
     _git(work, "push", "origin", "HEAD:refs/heads/resolved")
     resolved = _git(work, "rev-parse", "HEAD")
     assert resolved != pdf

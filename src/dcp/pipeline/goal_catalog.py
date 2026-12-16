@@ -768,11 +768,11 @@ def award_catalog_nodes_commit(
             matched_targets: set[str] = set()
             pending_nodes: list[tuple[dict[str, Any], str, str]] = []
             already_accepted_ids: list[str] = []
-            catalog_ids = {str(node.get("id")) for grp in raw.get("groups") or [] for node in grp.get("nodes") or []}
+            catalog_ids = {str(n.get("id")) for g in raw.get("groups") or [] for n in g.get("nodes") or [] if not n.get("retired")}
             code_targets = target_set - catalog_ids
             for grp in raw.get("groups") or []:
                 for node in grp.get("nodes") or []:
-                    if reviewed_targets is not None and (node.get("retired") or not str(grp.get("id") or "").strip()):
+                    if node.get("retired") or (reviewed_targets is not None and not str(grp.get("id") or "").strip()):
                         continue
                     nid = str(node.get("id") or "").strip()
                     ncode = str(node.get("code") or "")
@@ -899,7 +899,7 @@ def _load_configured_catalog(spec, cfg) -> GoalCatalog:
     ref = catalog_ref(spec)
 
     rev_proc = subprocess.run(
-        ["git", "--git-dir", repo_path_str, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        ["git", "-C", repo_path_str, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
         capture_output=True,
         text=True,
         timeout=5.0,
@@ -915,7 +915,7 @@ def _load_configured_catalog(spec, cfg) -> GoalCatalog:
             return _with_cfg_stage_labels(cached)
 
     show_proc = subprocess.run(
-        ["git", "--git-dir", repo_path_str, "show", f"{commit_sha}:{repo_relpath}"],
+        ["git", "-C", repo_path_str, "show", f"{commit_sha}:{repo_relpath}"],
         capture_output=True,
         text=True,
         timeout=5.0,
