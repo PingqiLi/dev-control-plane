@@ -39,8 +39,10 @@ from ...core.tasks import (
     normalize_escalation_kind,
     sanitize_public_task_context,
     normalize_acceptance_items,
+    normalize_dependency_links,
     normalize_depends_on,
     normalize_owned_paths,
+    normalize_standalone_reason,
     normalize_task_labels,
     parse_semantic_local_task_id,
     resolve_prefix_for_labels,
@@ -191,8 +193,8 @@ class TasksRouterMixin:
     _handle_path_observations = handle_path_observations
 
     _TASK_CONTENT_FIELDS = frozenset({
-        "title", "priority", "depends_on", "owned_paths", "acceptance", "exploratory_acceptance",
-        "max_auto_retries", "description", "labels",
+        "title", "priority", "depends_on", "dependency_links", "standalone_reason",
+        "owned_paths", "acceptance", "exploratory_acceptance", "max_auto_retries", "description", "labels",
     })
     _ALLOWED_TASK_ADD_KEYS = _TASK_CONTENT_FIELDS | {
         "task_id", "track", "context", "blocked_reason", "block_kind", "defer_until", "defer_seconds", "sync_github",
@@ -271,6 +273,8 @@ class TasksRouterMixin:
             owned_paths=normalize_owned_paths(body.get("owned_paths", ())),
             acceptance=normalize_acceptance_items(body.get("acceptance", ())),
             exploratory_acceptance=normalize_acceptance_items(raw_exp_ac, field_name="exploratory_acceptance"),
+            dependency_links=normalize_dependency_links(body.get("dependency_links")),
+            standalone_reason=normalize_standalone_reason(body.get("standalone_reason")),
             context=safe_ctx,
             max_auto_retries=validate_max_auto_retries(body.get("max_auto_retries", 3)),
             description=raw_desc,
@@ -703,33 +707,21 @@ class TasksRouterMixin:
                 labels = normalize_task_labels(requested)
                 board = TaskBoard(_TransactionDB(self.db, lambda: self._task_label_write(pid, tid, labels, require_operator)))
             rec, diff, audit_id = board.update_task(
-                pid,
-                tid,
+                pid, tid,
                 title=body["title"] if "title" in body else _UNSET,
                 priority=body["priority"] if "priority" in body else _UNSET,
                 depends_on=body["depends_on"] if "depends_on" in body else _UNSET,
+                dependency_links=body["dependency_links"] if "dependency_links" in body else _UNSET,
+                standalone_reason=body["standalone_reason"] if "standalone_reason" in body else _UNSET,
                 owned_paths=body["owned_paths"] if "owned_paths" in body else _UNSET,
                 acceptance=body["acceptance"] if "acceptance" in body else _UNSET,
-                exploratory_acceptance=(
-                    body["exploratory_acceptance"] if "exploratory_acceptance" in body else _UNSET
-                ),
+                exploratory_acceptance=body["exploratory_acceptance"] if "exploratory_acceptance" in body else _UNSET,
                 max_auto_retries=body["max_auto_retries"] if "max_auto_retries" in body else _UNSET,
                 description=body["description"] if "description" in body else _UNSET,
-                labels=upd_labels,
-                add_labels=upd_add_labels,
-                remove_labels=upd_remove_labels,
-                expected_description_cas_sha256=(
-                    body["expected_description_cas_sha256"]
-                    if "expected_description_cas_sha256" in body
-                    else _UNSET
-                ),
-                track_github_drift_fields=(
-                    GITHUB_SYNCED_TASK_FIELDS
-                    if proj.spec.provider == "github"
-                    else None
-                ),
-                actor=actor,
-                reason=reason,
+                labels=upd_labels, add_labels=upd_add_labels, remove_labels=upd_remove_labels,
+                expected_description_cas_sha256=body["expected_description_cas_sha256"] if "expected_description_cas_sha256" in body else _UNSET,
+                track_github_drift_fields=GITHUB_SYNCED_TASK_FIELDS if proj.spec.provider == "github" else None,
+                actor=actor, reason=reason,
             )
         elif want_sync_gh:
             if body.get("expected_description_cas_sha256") is not None and not isinstance(

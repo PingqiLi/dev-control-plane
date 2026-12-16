@@ -24,6 +24,7 @@ from ..errors import ValidationError
 from ..projects import ProjectRegistry, ProjectSpec
 from ..schema import check_text, require, sha256_json
 from .models import TaskRecord, acceptance_contract_sha256, get_task_spec_rev
+from .typed_dependencies import evaluate_completion_dependencies
 
 if TYPE_CHECKING:
     from .board import TaskBoard
@@ -43,6 +44,8 @@ class CompletionRequirements:
     consolidated: bool = False
     child_blockers: list[str] = field(default_factory=list)
     rule: dict[str, Any] = field(default_factory=dict)
+    unsatisfied_acceptance_deps: list[dict[str, Any]] = field(default_factory=list)
+    unsatisfied_conditional_deps: list[dict[str, Any]] = field(default_factory=list)
 
 
 CompletionResolver = Callable[[Connection, "TaskBoard", ProjectSpec, TaskRecord], CompletionRequirements]
@@ -95,6 +98,16 @@ class CompletionDecision:
             "awaiting_goal_items": self.requirements.unaccepted,
             "review_scope": self.review_scope,
             **({"acceptance_rule": self.requirements.rule} if self.requirements.rule.get("requires_acceptance") else {}),
+            **(
+                {"unsatisfied_acceptance_dependencies": self.requirements.unsatisfied_acceptance_deps}
+                if self.requirements.unsatisfied_acceptance_deps
+                else {}
+            ),
+            **(
+                {"unsatisfied_conditional_dependencies": self.requirements.unsatisfied_conditional_deps}
+                if self.requirements.unsatisfied_conditional_deps
+                else {}
+            ),
         }
 
 
@@ -168,6 +181,13 @@ def evaluate_task_completion(
     gated_land = source == "gated_land"
     arbitration_approved = source == "split_arbitration"
     blockers = task_completion_holds(task, decision_id=decision_id)
+    dep_eval = evaluate_completion_dependencies(conn, project_id, task)
+    facts.unsatisfied_acceptance_deps = dep_eval["unsatisfied_acceptance"]
+    facts.unsatisfied_conditional_deps = dep_eval["unsatisfied_conditional"]
+    if facts.unsatisfied_acceptance_deps and "acceptance_dependencies" not in blockers:
+        blockers.append("acceptance_dependencies")
+    if facts.unsatisfied_conditional_deps and "conditional_dependencies" not in blockers:
+        blockers.append("conditional_dependencies")
     if arbitration_approved and "requires_human_signoff" in blockers:
         blockers.remove("requires_human_signoff")
     blockers.extend(b for b in facts.child_blockers if b not in blockers)

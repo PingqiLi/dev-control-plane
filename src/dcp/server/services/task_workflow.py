@@ -184,6 +184,16 @@ def complete_task_impl(
             "awaiting_acceptance": True,
             **({"acceptance_rule": decision.requirements.rule} if decision.requirements.rule.get("requires_acceptance") else {}),
             **({"awaiting_goal_items": decision.requirements.unaccepted} if decision.requirements.unaccepted else {}),
+            **(
+                {"unsatisfied_acceptance_dependencies": decision.requirements.unsatisfied_acceptance_deps}
+                if decision.requirements.unsatisfied_acceptance_deps
+                else {}
+            ),
+            **(
+                {"unsatisfied_conditional_dependencies": decision.requirements.unsatisfied_conditional_deps}
+                if decision.requirements.unsatisfied_conditional_deps
+                else {}
+            ),
         }
     gh_sync = skipped
     if auto_sync and proj.spec.provider == "github":

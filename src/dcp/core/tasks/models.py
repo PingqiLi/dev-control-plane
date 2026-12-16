@@ -13,6 +13,12 @@ from ..review_policy import review_pre_land_cfg, review_signoff_cfg
 from ..errors import ValidationError
 from ..policy import resolve_protected_paths
 from ..schema import loads_strict_json, sha256_json, check_safe_relpath, check_text, require
+from .typed_dependencies import (
+    get_dependency_links,
+    get_standalone_reason,
+    normalize_dependency_links,
+    normalize_standalone_reason,
+)
 
 _UNSET: Any = object()
 
@@ -117,10 +123,21 @@ SERVER_RESERVED_CONTEXT_KEYS: frozenset[str] = frozenset(
         "escalation_kind",
         "escalation_meta",
         "exploratory_acceptance",
+        "dependency_links",
+        "standalone_reason",
     }
 )
 SPEC_BUMP_FIELDS: frozenset[str] = frozenset(
-    {"title", "priority", "depends_on", "owned_paths", "acceptance", "exploratory_acceptance", "description"}
+    {
+        "title",
+        "priority",
+        "depends_on",
+        "dependency_links",
+        "owned_paths",
+        "acceptance",
+        "exploratory_acceptance",
+        "description",
+    }
 )
 # Still used by the task lease decision settlement path.
 MAX_PATROL_GUIDANCE_ITEMS = 5
@@ -607,6 +624,8 @@ class TaskSpec:
     owned_paths: tuple[str, ...] = ()
     acceptance: tuple[str, ...] = ()
     exploratory_acceptance: tuple[str, ...] = ()
+    dependency_links: tuple[dict[str, Any], ...] = ()
+    standalone_reason: str | None = None
     context: dict[str, Any] = field(default_factory=dict)
     max_auto_retries: int = 3
     description: str = ""
@@ -719,6 +738,14 @@ class TaskRecord:
     def exploratory_acceptance(self) -> tuple[str, ...]:
         return get_exploratory_acceptance(self.context)
 
+    @property
+    def dependency_links(self) -> tuple[dict[str, Any], ...]:
+        return get_dependency_links(self.context)
+
+    @property
+    def standalone_reason(self) -> str | None:
+        return get_standalone_reason(self.context)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "project_id": self.project_id,
@@ -727,6 +754,8 @@ class TaskRecord:
             "priority": self.priority,
             "state": self.state,
             "depends_on": list(self.depends_on),
+            "dependency_links": list(self.dependency_links),
+            "standalone_reason": self.standalone_reason,
             "owned_paths": list(self.owned_paths),
             "delivery_scope": list(self.delivery_scope) if self.delivery_scope else None,
             "reserved_paths": list(self.reserved_paths),

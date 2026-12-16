@@ -62,6 +62,13 @@ from .models import (
     validate_task_id,
 )
 from .sync_state import TaskSyncStateMixin
+from .typed_dependencies import (
+    has_hard_dependency_cycle,
+    normalize_dependency_links,
+    normalize_standalone_reason,
+    resolve_dependency_link_aliases,
+    start_dependencies_satisfied,
+)
 
 
 @dataclass
@@ -394,6 +401,18 @@ class TaskBoard(
             ctx["exploratory_acceptance"] = list(norm_exp_ac)
         else:
             ctx.pop("exploratory_acceptance", None)
+        raw_links = spec.dependency_links if spec.dependency_links else ctx.get("dependency_links")
+        norm_links = normalize_dependency_links(raw_links, self_task_id=raw_tid or None) if raw_links else ()
+        if norm_links:
+            ctx["dependency_links"] = list(norm_links)
+        else:
+            ctx.pop("dependency_links", None)
+        raw_standalone = spec.standalone_reason if spec.standalone_reason is not None else ctx.get("standalone_reason")
+        norm_standalone = normalize_standalone_reason(raw_standalone)
+        if norm_standalone:
+            ctx["standalone_reason"] = norm_standalone
+        else:
+            ctx.pop("standalone_reason", None)
         merged_raw_labels: list[Any] = []
         if isinstance(ctx.get("labels"), (list, tuple)):
             merged_raw_labels.extend(ctx["labels"])
@@ -411,6 +430,7 @@ class TaskBoard(
         return TaskSpec(
             task_id=raw_tid, title=clean_title, priority=clean_priority, depends_on=norm_deps,
             owned_paths=norm_paths, acceptance=norm_ac, exploratory_acceptance=norm_exp_ac,
+            dependency_links=norm_links, standalone_reason=norm_standalone,
             context=ctx, max_auto_retries=clean_retries,
             description=clean_desc, labels=norm_labels,
         )
@@ -538,16 +558,21 @@ class TaskBoard(
         if self._split_reserves(conn, project_id, effective_tid, assigned_local_num):
             raise ConflictError(f"task ID or local number reserved for split: {effective_tid}")
         deps = self._resolve_dependencies(conn, project_id, effective_tid, spec.depends_on)
-        if deps and self._has_dependency_cycle(conn, project_id, effective_tid, deps):
+        links = resolve_dependency_link_aliases(
+            conn, project_id, effective_tid, spec.dependency_links, self._resolve_dependencies
+        )
+        if links:
+            ctx["dependency_links"] = list(links)
+        if (deps or links) and has_hard_dependency_cycle(conn, project_id, effective_tid, deps, links):
             raise ValidationError(f"dependency cycle detected while adding task {effective_tid}")
 
-        # Check if all dependencies are already done (or create directly in atomic blocked state)
+        # Check if all start dependencies are already satisfied (or create directly in atomic blocked state)
         if blocked_reason is not None:
             state = "blocked"
             ctx["block_kind"] = normalize_block_kind(block_kind, default=DEFAULT_BLOCK_KIND)
             ctx["blocked_since"] = ts
         else:
-            state = "ready" if self._deps_satisfied(conn, project_id, deps) else "pending"
+            state = "ready" if start_dependencies_satisfied(conn, project_id, deps, ctx) else "pending"
         conn.execute(
             "INSERT INTO tasks("
             "project_id, task_id, title, priority, state, depends_on_json, owned_paths_json, "
@@ -601,33 +626,9 @@ class TaskBoard(
         project_id: str,
         task_id: str,
         new_deps: tuple[str, ...],
+        new_links: tuple[dict[str, Any], ...] = (),
     ) -> bool:
-        if not new_deps:
-            return False
-        if task_id in new_deps:
-            return True
-        dep_map: dict[str, tuple[str, ...]] = {}
-        for r in conn.execute(
-            "SELECT task_id, depends_on_json FROM tasks WHERE project_id = ?",
-            (project_id,),
-        ).fetchall():
-            dep_map[str(r["task_id"])] = tuple(loads_strict_json(r["depends_on_json"]))
-        dep_map[task_id] = new_deps
-        stack = list(new_deps)
-        visited: set[str] = set()
-        while stack:
-            cur_id = stack.pop()
-            if cur_id == task_id:
-                return True
-            if cur_id in visited:
-                continue
-            visited.add(cur_id)
-            for nxt in dep_map.get(cur_id, ()):
-                if nxt == task_id:
-                    return True
-                if nxt not in visited:
-                    stack.append(nxt)
-        return False
+        return has_hard_dependency_cycle(conn, project_id, task_id, new_deps, new_links)
 
     def update_task(
         self,
@@ -637,6 +638,8 @@ class TaskBoard(
         title: Any = _UNSET,
         priority: Any = _UNSET,
         depends_on: Any = _UNSET,
+        dependency_links: Any = _UNSET,
+        standalone_reason: Any = _UNSET,
         owned_paths: Any = _UNSET,
         acceptance: Any = _UNSET,
         exploratory_acceptance: Any = _UNSET,
@@ -656,12 +659,12 @@ class TaskBoard(
         check_text(task_id, "task_id", allow_whitespace=False)
         if all(
             v is _UNSET
-            for v in (title, priority, depends_on, owned_paths, acceptance, exploratory_acceptance,
-                      max_auto_retries, description, labels, add_labels, remove_labels)
+            for v in (title, priority, depends_on, dependency_links, standalone_reason, owned_paths, acceptance,
+                      exploratory_acceptance, max_auto_retries, description, labels, add_labels, remove_labels)
         ):
             raise ValidationError(
-                "at least one updatable field (title, priority, depends_on, owned_paths, acceptance, "
-                "exploratory_acceptance, max_auto_retries, description, labels) is required"
+                "at least one updatable field (title, priority, depends_on, dependency_links, standalone_reason, "
+                "owned_paths, acceptance, exploratory_acceptance, max_auto_retries, description, labels) is required"
             )
 
         clean_actor = check_text(str(actor or "local").strip(), "actor", max_len=128)
@@ -678,13 +681,11 @@ class TaskBoard(
 
         new_priority = validate_priority(priority) if priority is not _UNSET else None
         new_deps = normalize_depends_on(depends_on, self_task_id=task_id) if depends_on is not _UNSET else None
+        new_links = normalize_dependency_links(dependency_links, self_task_id=task_id) if dependency_links is not _UNSET else None
+        new_standalone = normalize_standalone_reason(standalone_reason) if standalone_reason is not _UNSET else _UNSET
         new_paths = normalize_owned_paths(owned_paths) if owned_paths is not _UNSET else None
         new_ac = normalize_acceptance_items(acceptance) if acceptance is not _UNSET else None
-        new_exp_ac = (
-            normalize_acceptance_items(exploratory_acceptance, field_name="exploratory_acceptance")
-            if exploratory_acceptance is not _UNSET
-            else None
-        )
+        new_exp_ac = normalize_acceptance_items(exploratory_acceptance, field_name="exploratory_acceptance") if exploratory_acceptance is not _UNSET else None
         new_retries = validate_max_auto_retries(max_auto_retries) if max_auto_retries is not _UNSET else None
         incremental = add_labels is not _UNSET or remove_labels is not _UNSET
         if incremental and labels is not _UNSET:
@@ -749,28 +750,38 @@ class TaskBoard(
             if new_deps:
                 new_deps = self._resolve_dependencies(conn, project_id, task_id, new_deps)
             eff_deps = cur.depends_on if new_deps is None else new_deps
+            if new_links:
+                new_links = resolve_dependency_link_aliases(conn, project_id, task_id, new_links, self._resolve_dependencies)
+            eff_links = cur.dependency_links if new_links is None else new_links
+            eff_standalone = cur.standalone_reason if new_standalone is _UNSET else new_standalone
             eff_paths = cur.owned_paths if new_paths is None else new_paths
             eff_ac = cur.acceptance if new_ac is None else new_ac
             eff_exp_ac = cur.exploratory_acceptance if new_exp_ac is None else new_exp_ac
             eff_retries = cur.max_auto_retries if new_retries is None else new_retries
 
-            if new_deps is not None and eff_deps != cur.depends_on:
-                if self._has_dependency_cycle(conn, project_id, task_id, eff_deps):
+            if ((new_deps is not None and eff_deps != cur.depends_on)
+                    or (new_links is not None and eff_links != cur.dependency_links)):
+                if has_hard_dependency_cycle(conn, project_id, task_id, eff_deps, eff_links):
                     raise ValidationError(f"dependency cycle detected involving task '{task_id}'")
-
-            eff_state = cur.state
-            if new_deps is not None:
-                deps_ok = self._deps_satisfied(conn, project_id, eff_deps)
-                if cur.state == "pending" and deps_ok:
-                    eff_state = "ready"
-                elif cur.state == "ready" and not deps_ok:
-                    eff_state = "pending"
 
             cur_labels = [str(x) for x in (cur.context.get("labels") or ()) if isinstance(x, str) and x.strip()]
             cur_desc_sha = cur.context.get("description_cas_sha256") or None
             if incremental:
                 new_labels = normalize_task_labels([x for x in cur_labels if x not in removals] + list(additions))
             cur_desc_bytes = int(cur.context.get("description_bytes") or 0)
+
+            eff_state = cur.state
+            if new_deps is not None or new_links is not None or new_labels is not None:
+                preview_ctx = {
+                    **cur.context,
+                    **({"labels": list(new_labels)} if new_labels is not None else {}),
+                    **({"dependency_links": list(eff_links)} if eff_links else {"dependency_links": []}),
+                }
+                deps_ok = start_dependencies_satisfied(conn, project_id, eff_deps, preview_ctx)
+                if cur.state == "pending" and deps_ok:
+                    eff_state = "ready"
+                elif cur.state == "ready" and not deps_ok:
+                    eff_state = "pending"
 
             diff: dict[str, dict[str, Any]] = {}
             if eff_title != cur.title:
@@ -779,6 +790,10 @@ class TaskBoard(
                 diff["priority"] = {"before": cur.priority, "after": eff_priority}
             if eff_deps != cur.depends_on:
                 diff["depends_on"] = {"before": list(cur.depends_on), "after": list(eff_deps)}
+            if eff_links != cur.dependency_links:
+                diff["dependency_links"] = {"before": list(cur.dependency_links), "after": list(eff_links)}
+            if eff_standalone != cur.standalone_reason:
+                diff["standalone_reason"] = {"before": cur.standalone_reason, "after": eff_standalone}
             if eff_paths != cur.owned_paths:
                 diff["owned_paths"] = {"before": list(cur.owned_paths), "after": list(eff_paths)}
             if eff_ac != cur.acceptance:
@@ -828,6 +843,16 @@ class TaskBoard(
                     ctx["exploratory_acceptance"] = list(eff_exp_ac)
                 else:
                     ctx.pop("exploratory_acceptance", None)
+            if "dependency_links" in diff:
+                if eff_links:
+                    ctx["dependency_links"] = list(eff_links)
+                else:
+                    ctx.pop("dependency_links", None)
+            if "standalone_reason" in diff:
+                if eff_standalone:
+                    ctx["standalone_reason"] = eff_standalone
+                else:
+                    ctx.pop("standalone_reason", None)
             if new_desc_staged is not None and "description" in diff:
                 after_sha, after_bytes, after_excerpt = new_desc_staged
                 self._apply_text_slot_meta(ctx, "description", after_sha, after_bytes, after_excerpt)
@@ -843,40 +868,7 @@ class TaskBoard(
                     state=cur.state,
                 )
 
-            # Atomically record versioned `local_edit_drift` in the SAME write transaction
-            # using a monotonic per-task sequence (`local_edit_drift_seq`) that never resets on clear.
-            prev_drift = ctx.get("local_edit_drift")
-            if track_github_drift_fields and (
-                _linked_issue_num_for(task_id, ctx) or
-                (isinstance(prev_drift, dict) and prev_drift.get("pending_issue_create"))
-            ):
-                touched_gh = sorted(set(diff.keys()) & set(track_github_drift_fields))
-                if touched_gh:
-                    is_active_drift = isinstance(prev_drift, dict) and not prev_drift.get("synced_to_github")
-                    prev_drift_rev = int(prev_drift.get("revision") or 0) if isinstance(prev_drift, dict) else 0
-                    prev_seq = int(ctx.get("local_edit_drift_seq") or 0)
-                    new_rev = max(prev_seq, prev_drift_rev) + 1
-                    ctx["local_edit_drift_seq"] = new_rev
-                    field_revs: dict[str, int] = {}
-                    if is_active_drift:
-                        raw_fr = prev_drift.get("field_revisions")
-                        if isinstance(raw_fr, dict):
-                            for k, v in raw_fr.items():
-                                if isinstance(k, str) and isinstance(v, int):
-                                    field_revs[k] = v
-                        for old_f in prev_drift.get("fields") or ():
-                            if isinstance(old_f, str) and old_f in track_github_drift_fields and old_f not in field_revs:
-                                field_revs[old_f] = prev_drift_rev or (new_rev - 1)
-                    for f in touched_gh:
-                        field_revs[f] = new_rev
-                    ctx["local_edit_drift"] = {
-                        **(prev_drift if is_active_drift else {}),
-                        "fields": sorted(field_revs.keys()),
-                        "field_revisions": field_revs,
-                        "revision": new_rev,
-                        "at": ts,
-                        "synced_to_github": False,
-                    }
+            self._record_local_edit_drift(ctx, task_id, diff, track_github_drift_fields, ts)
 
             if "owned_paths" in diff:
                 self._replace_task_paths(conn, cur, eff_paths, ctx, ts)
@@ -1144,14 +1136,16 @@ class TaskBoard(
         from ..coordination import CoordinationStore
         unblocked: list[str] = []
         pending_rows = conn.execute(
-            "SELECT task_id, depends_on_json, IIF(json_type(context_json,'$.dependency_resume.notify')='object', "
+            "SELECT task_id, depends_on_json, context_json, "
+            "IIF(json_type(context_json,'$.dependency_resume.notify')='object', "
             "json_extract(context_json, '$.owner_gen'), NULL) AS prior_gen "
             "FROM tasks WHERE project_id=? AND state='pending' AND json_extract(context_json, '$.pending_split_settlement') IS NULL",
             (project_id,),
         ).fetchall()
         for prow in pending_rows:
             deps = tuple(loads_strict_json(prow["depends_on_json"]))
-            if self._deps_satisfied(conn, project_id, deps):
+            pctx = loads_strict_json(prow["context_json"])
+            if start_dependencies_satisfied(conn, project_id, deps, pctx):
                 self.transition_internal(project_id, prow["task_id"], "pending", "ready", conn=conn, now=ts)
                 if prow["prior_gen"] is not None:
                     CoordinationStore.notify_ready(self, conn, project_id, prow["task_id"], ts, prow["prior_gen"])
@@ -1159,17 +1153,18 @@ class TaskBoard(
         return unblocked
 
     def _demote_unsatisfied_ready_tasks(self, conn: Connection, project_id: str, ts: float) -> list[str]:
-        """Move any `ready` task with unsatisfied upstream dependencies back to `pending`."""
+        """Move any `ready` task with unsatisfied start dependencies back to `pending`."""
         demoted: list[str] = []
         ready_rows = conn.execute(
-            "SELECT task_id, depends_on_json FROM tasks WHERE project_id = ? AND state = 'ready' "
+            "SELECT task_id, depends_on_json, context_json FROM tasks WHERE project_id = ? AND state = 'ready' "
             "AND json_extract(context_json, '$.pending_split_settlement') IS NULL "
             "AND json_extract(context_json, '$.delivery_fence') IS NULL AND json_extract(context_json, '$.merged_pending_settlement') IS NULL",
             (project_id,),
         ).fetchall()
         for rrow in ready_rows:
             deps = tuple(loads_strict_json(rrow["depends_on_json"]))
-            if deps and not self._deps_satisfied(conn, project_id, deps):
+            rctx = loads_strict_json(rrow["context_json"])
+            if not start_dependencies_satisfied(conn, project_id, deps, rctx):
                 self.transition_internal(project_id, rrow["task_id"], "ready", "pending", conn=conn, now=ts)
                 demoted.append(str(rrow["task_id"]))
         return demoted
@@ -1184,15 +1179,7 @@ class TaskBoard(
 
     @staticmethod
     def _deps_satisfied(conn: Any, project_id: str, deps: tuple[str, ...]) -> bool:
-        if not deps:
-            return True
-        placeholders = ",".join("?" for _ in deps)
-        rows = conn.execute(
-            f"SELECT COUNT(*) FROM tasks WHERE project_id = ? AND task_id IN ({placeholders}) "
-            f"AND state = 'done'",
-            [project_id, *deps],
-        ).fetchone()
-        return int(rows[0]) == len(set(deps))
+        return start_dependencies_satisfied(conn, project_id, deps)
 
     @staticmethod
     def _row_to_task(row: Any) -> TaskRecord:

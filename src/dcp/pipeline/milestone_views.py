@@ -21,6 +21,7 @@ from typing import Any
 from ..core.review_policy import review_signoff_cfg
 from ..core import ProjectSpec, TaskRecord, ValidationError
 from ..core.tasks.models import paths_overlap
+from ..core.tasks.typed_dependencies import diagnose_goal_graph, effective_dependency_edges
 from .review_paths import signoff_scope
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
@@ -334,9 +335,21 @@ def build_dependency_graph(tasks: Sequence[TaskRecord | dict[str, Any]]) -> dict
         tid: sorted(dependents, key=lambda x: (nodes[x].priority, x))
         for tid, dependents in blocks_sets.items()
     }
+    typed_links_map: dict[str, list[dict[str, Any]]] = {}
+    for raw in tasks:
+        node = _extract_task_node(raw)
+        if node is None:
+            continue
+        non_start = [
+            edge for edge in effective_dependency_edges(raw)
+            if edge["kind"] != "start" and edge["task_id"] != node.task_id and edge["task_id"] in nodes
+        ]
+        if non_start:
+            typed_links_map[node.task_id] = non_start
     return {
         "depends_on": depends_on_map,
         "blocks": blocks_map,
+        **({"typed_links": typed_links_map} if typed_links_map else {}),
     }
 
 
@@ -365,44 +378,33 @@ def compute_milestone_views(
     default_view: dict[str, Any] | None = None
 
     for view in views_spec:
-        missing_anchor_ids = [aid for aid in view.anchor_tasks if aid not in nodes]
-        valid_anchors = [aid for aid in view.anchor_tasks if aid in nodes]
-
-        # Cycle-safe BFS upstream along `depends_on` to compute shortest distance from anchors.
-        raw_depth: dict[str, int] = {}
-        queue: deque[str] = deque()
-        for aid in valid_anchors:
-            if aid not in raw_depth:
-                raw_depth[aid] = 0
-                queue.append(aid)
-        while queue:
-            cur = queue.popleft()
-            cur_d = raw_depth[cur]
-            for dep_id in depends_on_map.get(cur, ()):
-                if dep_id not in raw_depth:
-                    raw_depth[dep_id] = cur_d + 1
-                    queue.append(dep_id)
-
-        raw_dag_ids = set(raw_depth.keys())
-
-        # Label-matched set: union of `include_labels` minus `exclude_labels`.
-        # NOTE: Tasks strictly in an anchor's `depends_on` closure are NEVER dropped by `exclude_labels`.
-        inc_cf = {lbl.casefold() for lbl in view.include_labels}
-        exc_cf = {lbl.casefold() for lbl in view.exclude_labels}
-        raw_label_ids: set[str] = set()
-        if inc_cf:
-            for tid, node in nodes.items():
-                if (node.labels_cf & inc_cf) and not (node.labels_cf & exc_cf):
-                    raw_label_ids.add(tid)
+        diag = diagnose_goal_graph(
+            tasks,
+            anchor_ids=view.anchor_tasks,
+            include_labels=view.include_labels,
+            exclude_labels=view.exclude_labels,
+        )
+        closure = diag["closure"]
+        missing_anchor_ids = closure["missing_anchor_ids"]
+        raw_depth = closure["hard_depth_by_task_id"]
+        raw_dag_ids = set(closure["hard_task_ids"])
+        raw_legacy_ids = set(closure["legacy_depends_on_ids"])
+        raw_optional_ids = set(closure["optional_task_ids"])
+        raw_label_ids = set(closure["label_only_task_ids"])
 
         if view.include_cancelled:
             dag_in_scope = set(raw_dag_ids)
+            legacy_in_scope = set(raw_legacy_ids)
+            optional_in_scope = set(raw_optional_ids)
             label_in_scope = set(raw_label_ids)
         else:
             dag_in_scope = {tid for tid in raw_dag_ids if nodes[tid].state != "cancelled"}
+            legacy_in_scope = {tid for tid in raw_legacy_ids if nodes[tid].state != "cancelled"}
+            optional_in_scope = {tid for tid in raw_optional_ids if nodes[tid].state != "cancelled"}
             label_in_scope = {tid for tid in raw_label_ids if nodes[tid].state != "cancelled"}
 
         in_scope_ids = dag_in_scope | label_in_scope
+        tracked_in_scope_ids = in_scope_ids | optional_in_scope
         depth_by_task_id = {tid: raw_depth[tid] for tid in sorted(dag_in_scope, key=lambda t: (raw_depth[t], nodes[t].priority, t))}
 
         dag_task_ids = sorted(dag_in_scope, key=lambda tid: (raw_depth[tid], nodes[tid].priority, tid))
@@ -411,8 +413,17 @@ def compute_milestone_views(
             in_scope_ids,
             key=lambda tid: (raw_depth.get(tid, 10**9), nodes[tid].priority, tid),
         )
+        optional_task_ids = _sort_by_priority(optional_in_scope - in_scope_ids)
+        tracked_task_ids = sorted(
+            tracked_in_scope_ids,
+            key=lambda tid: (closure["tracked_depth_by_task_id"].get(tid, 10**9), nodes[tid].priority, tid),
+        )
+        legacy_depends_on_task_ids = sorted(
+            legacy_in_scope,
+            key=lambda tid: (closure["legacy_depth_by_task_id"].get(tid, 10**9), nodes[tid].priority, tid),
+        )
 
-        # Counts across in_scope_ids
+        # Counts across hard in_scope_ids (optional/affiliated links never become hard gates)
         total = len(in_scope_ids)
         done = 0
         awaiting_acceptance = 0
@@ -454,7 +465,7 @@ def compute_milestone_views(
         landed_pct = round(((done + awaiting_acceptance) / total) * 100.0, 1) if total > 0 else 0.0
 
         outside_ids = _sort_by_priority(
-            [tid for tid, node in nodes.items() if tid not in in_scope_ids and node.state != "cancelled"]
+            [tid for tid, node in nodes.items() if tid not in tracked_in_scope_ids and node.state != "cancelled"]
         )
         outside_done = sum(1 for tid in outside_ids if nodes[tid].state == "done")
         outside_total = len(outside_ids)
@@ -482,12 +493,25 @@ def compute_milestone_views(
             "completion_pct": completion_pct,
             "landed_pct": landed_pct,
             "task_ids": task_ids,
+            "hard_task_ids": task_ids,
+            "optional_task_ids": optional_task_ids,
+            "tracked_task_ids": tracked_task_ids,
+            "legacy_depends_on_task_ids": legacy_depends_on_task_ids,
             "dag_task_ids": dag_task_ids,
             "label_only_task_ids": label_only_task_ids,
             "depth_by_task_id": depth_by_task_id,
             "ready_frontier_ids": _sort_by_priority(ready_frontier_set),
             "blocked_ids": _sort_by_priority(blocked_set),
             "awaiting_ids": _sort_by_priority(awaiting_set),
+            "diagnostics": {
+                "missing_links": diag["missing_links"],
+                "omitted_tasks": diag["omitted_tasks"],
+                "justified_standalone_tasks": diag["justified_standalone_tasks"],
+                "cycles": diag["cycles"],
+                "broken_dependencies": diag["broken_dependencies"],
+                "conditional_evaluations": diag["conditional_evaluations"],
+                "summary": diag["summary"],
+            },
             "outside": {
                 "total": outside_total,
                 "done": outside_done,

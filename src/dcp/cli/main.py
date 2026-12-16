@@ -62,7 +62,12 @@ from .compound import register_compound_subcommands, run_compound_command
 from .coord_cli import dispatch_coord_command, local_coord_command, register_coord_subcommands, register_wait, wait_for_task
 from .schedule_options import schedule_payload
 from .task_selection import register_selection, selection_query
-from .task_dependencies import add_dependency_handoff, register_dependency_handoff
+from .task_dependencies import (
+    add_dependency_handoff,
+    add_typed_dependency_fields,
+    register_dependency_handoff,
+    register_typed_dependency_args,
+)
 from .notify import register_notify_commands, run_notify_command
 from .patrol import run_patrol_command
 from .pre_land_worker import candidate_checkout, drain_pre_land_slots, maybe_compact_preland_workdir
@@ -520,6 +525,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="prerequisite task IDs that must finish before this task becomes ready (space or comma separated)",
     )
+    register_typed_dependency_args(t_add, is_update=False)
     t_add.add_argument(
         "--paths",
         action="extend",
@@ -583,6 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_upd.add_argument("--depends-on", action="extend", nargs="+", default=None, help="replace prerequisite task IDs (use --clear-depends-on to clear)")
     register_dependency_handoff(t_upd)
+    register_typed_dependency_args(t_upd, is_update=True)
     t_upd.add_argument("--clear-depends-on", action="store_true", help="remove all prerequisite dependencies")
     t_upd.add_argument(
         "--allow-orphan-gate",
@@ -1184,6 +1191,7 @@ def _build_task_update_payload(
     if raw_track is not None:
         payload["track"] = str(raw_track).strip().lower()
     want_sync = bool(getattr(args, "sync_github", False))
+    add_typed_dependency_fields(args, payload)
     add_dependency_handoff(args, payload)
     if not payload and not want_sync:
         raise UsageError(
@@ -1476,6 +1484,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
         }
         if getattr(args, "exploratory_ac", None):
             payload["exploratory_acceptance"] = list(args.exploratory_ac)
+        add_typed_dependency_fields(args, payload)
         if args.task_id:
             payload["task_id"] = args.task_id
         desc_val = _read_optional_description(args)

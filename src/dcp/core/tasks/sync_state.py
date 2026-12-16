@@ -997,3 +997,50 @@ class TaskSyncStateMixin:
                 out_meta["stale_snapshot_skipped"] = False
                 out_meta["warnings"] = meta_warnings
             return TaskRecord.from_row(row), action
+
+    @staticmethod
+    def _record_local_edit_drift(
+        ctx: dict[str, Any],
+        task_id: str,
+        diff: dict[str, dict[str, Any]],
+        track_github_drift_fields: frozenset[str] | None,
+        ts: float,
+    ) -> None:
+        """Record versioned `local_edit_drift` atomically using a monotonic per-task sequence."""
+        prev_drift = ctx.get("local_edit_drift")
+        if not (
+            track_github_drift_fields
+            and (
+                _linked_issue_num_for(task_id, ctx)
+                or (isinstance(prev_drift, dict) and prev_drift.get("pending_issue_create"))
+            )
+        ):
+            return
+        touched_gh = sorted(set(diff.keys()) & set(track_github_drift_fields))
+        if not touched_gh:
+            return
+        is_active_drift = isinstance(prev_drift, dict) and not prev_drift.get("synced_to_github")
+        prev_drift_rev = int(prev_drift.get("revision") or 0) if isinstance(prev_drift, dict) else 0
+        prev_seq = int(ctx.get("local_edit_drift_seq") or 0)
+        new_rev = max(prev_seq, prev_drift_rev) + 1
+        ctx["local_edit_drift_seq"] = new_rev
+        field_revs: dict[str, int] = {}
+        if is_active_drift:
+            raw_fr = prev_drift.get("field_revisions")
+            if isinstance(raw_fr, dict):
+                for k, v in raw_fr.items():
+                    if isinstance(k, str) and isinstance(v, int):
+                        field_revs[k] = v
+            for old_f in prev_drift.get("fields") or ():
+                if isinstance(old_f, str) and old_f in track_github_drift_fields and old_f not in field_revs:
+                    field_revs[old_f] = prev_drift_rev or (new_rev - 1)
+        for f in touched_gh:
+            field_revs[f] = new_rev
+        ctx["local_edit_drift"] = {
+            **(prev_drift if is_active_drift else {}),
+            "fields": sorted(field_revs.keys()),
+            "field_revisions": field_revs,
+            "revision": new_rev,
+            "at": ts,
+            "synced_to_github": False,
+        }
