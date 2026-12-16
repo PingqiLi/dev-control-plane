@@ -62,6 +62,25 @@ class HostBudget:
     min_free_scratch_mb: int = 2048
     scratch_dir: Path | None = None
     archive_dir: Path | None = None
+    backfill_aging_seconds: float = 60.0
+    max_backfill_passes: int = 4
+
+
+@dataclass
+class _Waiter:
+    cpu_cores: float
+    memory_mb: int
+    enqueued_at: float
+    backfill_passes: int = 0
+    reserved_seq: int | None = None
+
+
+@dataclass
+class _BackfillLease:
+    cpu_cores: float
+    memory_mb: int
+    admitted_seq: int
+    lease_until: float
 
 
 @dataclass(frozen=True)
@@ -95,10 +114,16 @@ class HostCapacityGate:
             or budget.max_memory_mb <= 0
         ):
             raise ValidationError("host budget max_cpu_cores must be finite > 0 and max_memory_mb > 0")
+        if not math.isfinite(budget.backfill_aging_seconds) or budget.backfill_aging_seconds < 0:
+            raise ValidationError("host budget backfill_aging_seconds must be finite >= 0")
+        if budget.max_backfill_passes < 0:
+            raise ValidationError("host budget max_backfill_passes must be >= 0")
         self.db_path = db_path
         self.budget = budget
         self._wait_cond = threading.Condition()
-        self._waiters: deque[object] = deque()
+        self._waiters: deque[_Waiter] = deque()
+        self._backfill_leases: dict[str, _BackfillLease] = {}
+        self._seq: int = 0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(
@@ -227,6 +252,7 @@ class HostCapacityGate:
                 conn.execute("ROLLBACK")
                 raise
         with self._wait_cond:
+            self._backfill_leases.pop(lease_id, None)
             self._wait_cond.notify_all()
 
     def renew(
@@ -248,10 +274,91 @@ class HostCapacityGate:
                     (new_until, lease_id),
                 )
                 conn.execute("COMMIT")
-                return res.rowcount > 0
+                updated = res.rowcount > 0
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        if updated:
+            with self._wait_cond:
+                rec = self._backfill_leases.get(lease_id)
+                if rec is not None:
+                    rec.lease_until = new_until
+        return updated
+
+    def _active_usage(self, *, now: float | None = None) -> tuple[float, int]:
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(cpu_cores), 0.0) AS used_cpu, "
+                "COALESCE(SUM(memory_mb), 0) AS used_mem "
+                "FROM host_leases WHERE host_id = ? AND released_at IS NULL AND lease_until > ?",
+                (self.budget.host_id, ts),
+            ).fetchone()
+        return float(row["used_cpu"]), int(row["used_mem"])
+
+    def _prune_backfill_leases(self, now_wall: float) -> None:
+        expired = [lid for lid, rec in self._backfill_leases.items() if rec.lease_until <= now_wall]
+        for lid in expired:
+            self._backfill_leases.pop(lid, None)
+
+    def _eligible_waiter(
+        self,
+        used_cpu: float,
+        used_mem: int,
+        now_mono: float,
+        now_wall: float,
+    ) -> tuple[int, _Waiter] | None:
+        """Select the first waiter in queue order that fits live budget without starving reserved heads."""
+        self._prune_backfill_leases(now_wall)
+        max_cpu = float(self.budget.max_cpu_cores)
+        max_mem = int(self.budget.max_memory_mb)
+        aging = float(self.budget.backfill_aging_seconds)
+        max_passes = int(self.budget.max_backfill_passes)
+
+        waiters = list(self._waiters)
+        for idx, waiter in enumerate(waiters):
+            if used_cpu + waiter.cpu_cores > max_cpu or used_mem + waiter.memory_mb > max_mem:
+                continue
+            if idx == 0:
+                return idx, waiter
+            allowed = True
+            for earlier in waiters[:idx]:
+                if earlier.reserved_seq is None and (
+                    (now_mono - earlier.enqueued_at) >= aging
+                    or earlier.backfill_passes >= max_passes
+                ):
+                    earlier.reserved_seq = self._seq
+                if earlier.reserved_seq is not None:
+                    bf_cpu = 0.0
+                    bf_mem = 0
+                    for rec in self._backfill_leases.values():
+                        if rec.admitted_seq > earlier.reserved_seq:
+                            bf_cpu += rec.cpu_cores
+                            bf_mem += rec.memory_mb
+                    if (
+                        bf_cpu + waiter.cpu_cores + earlier.cpu_cores > max_cpu
+                        or bf_mem + waiter.memory_mb + earlier.memory_mb > max_mem
+                    ):
+                        allowed = False
+                        break
+            if allowed:
+                return idx, waiter
+        return None
+
+    def _record_backfill(self, idx: int, lease: HostLease) -> None:
+        self._seq += 1
+        admitted_seq = self._seq
+        self._backfill_leases[lease.lease_id] = _BackfillLease(
+            cpu_cores=lease.cpu_cores,
+            memory_mb=lease.memory_mb,
+            admitted_seq=admitted_seq,
+            lease_until=lease.lease_until,
+        )
+        max_passes = int(self.budget.max_backfill_passes)
+        for earlier in list(self._waiters)[:idx]:
+            earlier.backfill_passes += 1
+            if earlier.reserved_seq is None and earlier.backfill_passes >= max_passes:
+                earlier.reserved_seq = admitted_seq
 
     def acquire_blocking(
         self,
@@ -264,7 +371,7 @@ class HostCapacityGate:
         cancel_event: threading.Event | None = None,
         poll_interval: float = 0.25,
     ) -> tuple[HostLease | None, float]:
-        """FIFO-ordered atomic admission wait (in-process under exclusive `service_lock`).
+        """Bounded-backfill atomic admission wait with anti-starvation head reservation.
 
         Rejects requests exceeding the host's total budget instead of silently granting an under-booked lease.
         """
@@ -281,14 +388,19 @@ class HostCapacityGate:
                 f"requested memory_mb ({req_mem}) exceeds host budget ({self.budget.max_memory_mb})"
             )
         t0 = time.monotonic()
-        ticket = object()
+        waiter = _Waiter(cpu_cores=req_cpu, memory_mb=req_mem, enqueued_at=t0)
         with self._wait_cond:
-            self._waiters.append(ticket)
+            self._waiters.append(waiter)
             try:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         return None, time.monotonic() - t0
-                    if self._waiters and self._waiters[0] is ticket:
+                    now_mono = time.monotonic()
+                    now_wall = time.time()
+                    used_cpu, used_mem = self._active_usage(now=now_wall)
+                    eligible = self._eligible_waiter(used_cpu, used_mem, now_mono, now_wall)
+                    if eligible is not None and eligible[1] is waiter:
+                        idx = eligible[0]
                         try:
                             lease = self.acquire(
                                 lease_id,
@@ -297,13 +409,16 @@ class HostCapacityGate:
                                 memory_mb=req_mem,
                                 lease_seconds=lease_seconds,
                             )
-                            return lease, time.monotonic() - t0
                         except ConflictError:
                             pass
+                        else:
+                            if idx > 0:
+                                self._record_backfill(idx, lease)
+                            return lease, time.monotonic() - t0
                     self._wait_cond.wait(timeout=max(0.05, poll_interval))
             finally:
                 try:
-                    self._waiters.remove(ticket)
+                    self._waiters.remove(waiter)
                 except ValueError:
                     pass
                 self._wait_cond.notify_all()
@@ -320,6 +435,7 @@ class HostCapacityGate:
         ts = time.time() if now is None else now
         keep = set(active_owners or ())
         removed = 0
+        removed_ids: list[str] = []
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -339,6 +455,7 @@ class HostCapacityGate:
                         "UPDATE host_leases SET released_at = ?, cleanup_verified = 0 WHERE lease_id = ?",
                         (ts, row["lease_id"]),
                     )
+                    removed_ids.append(str(row["lease_id"]))
                     removed += 1
                 conn.execute("COMMIT")
             except Exception:
@@ -346,6 +463,8 @@ class HostCapacityGate:
                 raise
         if removed:
             with self._wait_cond:
+                for lid in removed_ids:
+                    self._backfill_leases.pop(lid, None)
                 self._wait_cond.notify_all()
         return removed
 
