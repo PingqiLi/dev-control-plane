@@ -26,18 +26,19 @@ from ..core.cas import ContentStore
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
 from ._output import ProcessOutput
 from .capacity import CapacityRejected, CapacityUnavailable, parse_cpus, parse_memory_mb
+from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
 
 
 def _terminate_pg(pid: int) -> None:
     try:
         os.killpg(pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return
     time.sleep(0.15)
     try:
         os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -95,53 +96,65 @@ class LocalSandboxExecutor:
         cancelled = False
         stop_reason: str | None = None
 
-        proc = subprocess.Popen(
-            list(cmd.argv),
-            cwd=str(cwd),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        output = ProcessOutput(self.cas, proc)
+        with PytestEventCapture(cmd) as ev_cap:
+            ev_cap.apply_local_env(env)
+            proc = subprocess.Popen(
+                list(cmd.argv),
+                cwd=str(cwd),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            output = ProcessOutput(self.cas, proc)
 
-        try:
-            deadline = time.monotonic() + cmd.timeout_seconds
-            while proc.poll() is None:
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    stop_reason = "cancelled"
-                    _terminate_pg(proc.pid)
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    stop_reason = "timeout"
-                    _terminate_pg(proc.pid)
-                    break
-                time.sleep(0.05)
-            exit_code = proc.wait(timeout=5.0)
-            elapsed = time.monotonic() - t0
-        finally:
-            # Always clean up any orphaned child processes in the process group
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                deadline = time.monotonic() + cmd.timeout_seconds
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        stop_reason = "cancelled"
+                        _terminate_pg(proc.pid)
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        stop_reason = "timeout"
+                        _terminate_pg(proc.pid)
+                        break
+                    time.sleep(0.05)
+                exit_code = proc.wait(timeout=5.0)
+                elapsed = time.monotonic() - t0
+            finally:
+                # Always clean up any orphaned child processes in the process group
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
 
-        out_ref, err_ref, truncated, tail = output.finish()
-        if exit_code == 0 and cmd.argv[1:4] == ("-m", "unittest", "discover"):
-            counts = re.findall(r"^Ran (\d+) tests? in [\d.]+s$", tail, re.MULTILINE)
-            if counts and counts[-1] == "0":
-                exit_code = 5  # No tests collected, including on interpreters that exit zero.
-        bytes_written = (out_ref.stored_bytes if out_ref else 0) + (
-            err_ref.stored_bytes if err_ref else 0
+            out_ref, err_ref, truncated, tail = output.finish()
+            if exit_code == 0 and cmd.argv[1:4] == ("-m", "unittest", "discover"):
+                counts = re.findall(r"^Ran (\d+) tests? in [\d.]+s$", tail, re.MULTILINE)
+                if counts and counts[-1] == "0":
+                    exit_code = 5  # No tests collected, including on interpreters that exit zero.
+            stopped = timed_out or cancelled
+            final_exit_code = -9 if stopped and exit_code == 0 else exit_code
+            ev_sha, test_summary, ev_bytes = ev_cap.finalize(
+                self.cas,
+                exit_code=final_exit_code,
+                timed_out=timed_out,
+                cancelled=cancelled,
+                oom_killed=None,
+            )
+        bytes_written = (
+            (out_ref.stored_bytes if out_ref else 0)
+            + (err_ref.stored_bytes if err_ref else 0)
+            + ev_bytes
         )
-        stopped = timed_out or cancelled
         return (
             StepResult(
                 name=cmd.name,
                 argv=cmd.argv,
-                exit_code=-9 if stopped and exit_code == 0 else exit_code,
+                exit_code=final_exit_code,
                 duration_seconds=elapsed,
                 timed_out=timed_out,
                 cancelled=cancelled,
@@ -151,6 +164,8 @@ class LocalSandboxExecutor:
                 stdout_cas_sha256=out_ref.sha256 if out_ref else None,
                 stderr_cas_sha256=err_ref.sha256 if err_ref else None,
                 tail_excerpt=tail,
+                test_events_cas_sha256=ev_sha,
+                test_summary=test_summary,
             ),
             bytes_written,
         )

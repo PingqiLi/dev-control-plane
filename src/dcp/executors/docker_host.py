@@ -45,6 +45,7 @@ from ..core.errors import ValidationError
 from ..core.schema import check_docker_image, check_safe_relpath, check_slug
 from .capacity import CapacityRejected, CapacityUnavailable, HostCapacityGate, parse_cpus, parse_memory_mb
 from ._output import ProcessOutput
+from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
 
 _PYTHON_EXE_RE = re.compile(
@@ -562,6 +563,7 @@ class DockerHostExecutor:
         service_sidecar_name: str | None = None,
         service_env: dict[str, str] | None = None,
         limits: DockerLimits | None = None,
+        event_capture: PytestEventCapture | None = None,
     ) -> list[str]:
         safe_image = check_docker_image(image, "docker_image")
         safe_cwd = check_safe_relpath(cmd.cwd_rel, "cwd_rel")
@@ -674,6 +676,8 @@ class DockerHostExecutor:
                 argv.extend(["-e", f"{pg_service.url_env}={custom_url}"])
         for k, v in sorted(cmd.env.items()):
             argv.extend(["-e", f"{k}={v}"])
+        if event_capture is not None:
+            event_capture.extend_docker_argv(argv, cmd=cmd, profile=profile)
         argv.append(safe_image)
         if pg_service is not None and not sidecar_name:
             inner = " ".join(shlex.quote(a) for a in cmd.argv)
@@ -949,132 +953,138 @@ class DockerHostExecutor:
         merged_service_env: dict[str, str] = {}
         started_sidecars: list[tuple[str, str]] = []
         created_targets: list[str] = []
-        try:
-            for svc_idx, (svc, _provider) in enumerate(sidecar_services):
-                sname = self._sidecar_container_name(svc.kind, run_id, idx, exec_tok, svc_idx)
-                net_mode = "none" if primary_sidecar_name is None else f"container:{primary_sidecar_name}"
-                # Register before starting so timeouts/errors still verify container cleanup and capacity release.
-                created_targets.append(sname)
-                try:
-                    s_env = self._start_service_sidecar(
-                        svc,
-                        container_name=sname,
-                        run_id=run_id,
-                        limits=eff,
-                        lane=cmd.name,
-                        network_mode=net_mode,
-                    )
-                except _SidecarStartError as exc:
-                    if exc.oom_killed is True:
-                        return (
-                            StepResult(
-                                name=cmd.name,
-                                argv=cmd.argv,
-                                exit_code=137,
-                                duration_seconds=0.0,
-                                timed_out=False,
-                                cancelled=False,
-                                stop_reason=None,
-                                oom_killed=True,
-                                oom_target=self._service_oom_target(exc.service_kind or svc.kind),
-                                queue_wait_seconds=queue_wait_seconds,
-                                timeout_seconds=cmd.timeout_seconds,
-                                tail_excerpt=str(exc),
-                            ),
-                            0,
-                        )
-                    raise
-                if primary_sidecar_name is None:
-                    primary_sidecar_name = sname
-                started_sidecars.append((svc.kind, sname))
-                merged_service_env.update(s_env)
-
-            docker_argv = self.build_docker_argv(
-                image=cmd.docker_image or default_image,
-                source_dir=source_dir,
-                shared_cache_dir=shared_cache_dir,
-                cmd=cmd,
-                container_name=cname,
-                run_id=run_id,
-                pg_sidecar_name=primary_sidecar_name,
-                pg_env=merged_service_env or None,
-                limits=eff,
-            )
-            # Start execution budget strictly AFTER host capacity admission and service readiness!
-            t0 = time.monotonic()
-            last_renew = t0
-            timed_out = False
-            cancelled = False
-            stop_reason: str | None = None
-            proc = subprocess.Popen(docker_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            created_targets.append(cname)
-            output = ProcessOutput(self.cas, proc)
-
-            deadline = t0 + cmd.timeout_seconds
-            while proc.poll() is None:
-                now_m = time.monotonic()
-                if lease_id is not None and self.capacity_gate is not None and (now_m - last_renew) >= 60.0:
+        with PytestEventCapture(cmd) as ev_cap:
+            try:
+                for svc_idx, (svc, _provider) in enumerate(sidecar_services):
+                    sname = self._sidecar_container_name(svc.kind, run_id, idx, exec_tok, svc_idx)
+                    net_mode = "none" if primary_sidecar_name is None else f"container:{primary_sidecar_name}"
+                    # Register before starting so timeouts/errors still verify container cleanup and capacity release.
+                    created_targets.append(sname)
                     try:
-                        self.capacity_gate.renew(lease_id, lease_seconds=lease_ttl)
-                    except Exception:
-                        pass
-                    last_renew = now_m
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    stop_reason = "cancelled"
-                elif now_m >= deadline:
-                    timed_out = True
-                    stop_reason = "timeout"
-                if stop_reason:
-                    subprocess.run(
-                        [self.docker_bin, "kill", cname],
-                        capture_output=True,
-                        timeout=15,
-                        check=False,
-                    )
-                    proc.kill()
-                    break
-                time.sleep(0.05)
-            exit_code = proc.wait(timeout=10.0)
-            elapsed = time.monotonic() - t0
-            test_oom = self._inspect_oom_killed(cname)
-            sidecar_ooms = [
-                (skind, self._inspect_oom_killed(sname)) for skind, sname in started_sidecars
-            ]
-            oom_services = [skind for skind, soom in sidecar_ooms if soom is True]
-            if test_oom is True and oom_services:
-                oom_killed: bool | None = True
-                oom_target: str | None = "both"
-            elif test_oom is True:
-                oom_killed = True
-                oom_target = "container"
-            elif oom_services:
-                oom_killed = True
-                oom_target = self._service_oom_target(oom_services[0])
-            elif test_oom is False and all(soom is False for _, soom in sidecar_ooms):
-                oom_killed = False
-                oom_target = None
-            else:
-                oom_killed = None
-                oom_target = None
-        finally:
-            all_removed = True
-            for target in reversed(created_targets):
-                if not self._remove_container_verified(target):
-                    all_removed = False
-            if lease_id is not None and self.capacity_gate is not None:
-                if all_removed:
-                    self.capacity_gate.release(lease_id, cleanup_verified=True)
-                # If container removal could not be verified, keep capacity leased until TTL/reaper settles it!
+                        s_env = self._start_service_sidecar(
+                            svc,
+                            container_name=sname,
+                            run_id=run_id,
+                            limits=eff,
+                            lane=cmd.name,
+                            network_mode=net_mode,
+                        )
+                    except _SidecarStartError as exc:
+                        if exc.oom_killed is True:
+                            return (
+                                StepResult(
+                                    name=cmd.name,
+                                    argv=cmd.argv,
+                                    exit_code=137,
+                                    duration_seconds=0.0,
+                                    timed_out=False,
+                                    cancelled=False,
+                                    stop_reason=None,
+                                    oom_killed=True,
+                                    oom_target=self._service_oom_target(exc.service_kind or svc.kind),
+                                    queue_wait_seconds=queue_wait_seconds,
+                                    timeout_seconds=cmd.timeout_seconds,
+                                    tail_excerpt=str(exc),
+                                ),
+                                0,
+                            )
+                        raise
+                    if primary_sidecar_name is None:
+                        primary_sidecar_name = sname
+                    started_sidecars.append((svc.kind, sname))
+                    merged_service_env.update(s_env)
 
-        out_ref, err_ref, truncated, tail = output.finish()
-        bw = (out_ref.stored_bytes if out_ref else 0) + (err_ref.stored_bytes if err_ref else 0)
-        stopped = timed_out or cancelled
+                docker_argv = self.build_docker_argv(
+                    image=cmd.docker_image or default_image,
+                    source_dir=source_dir,
+                    shared_cache_dir=shared_cache_dir,
+                    cmd=cmd,
+                    container_name=cname,
+                    run_id=run_id,
+                    pg_sidecar_name=primary_sidecar_name,
+                    pg_env=merged_service_env or None,
+                    limits=eff,
+                    event_capture=ev_cap,
+                )
+                # Start execution budget strictly AFTER host capacity admission and service readiness!
+                t0 = time.monotonic()
+                last_renew = t0
+                timed_out = False
+                cancelled = False
+                stop_reason: str | None = None
+                proc = subprocess.Popen(docker_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                created_targets.append(cname)
+                output = ProcessOutput(self.cas, proc)
+
+                deadline = t0 + cmd.timeout_seconds
+                while proc.poll() is None:
+                    now_m = time.monotonic()
+                    if lease_id is not None and self.capacity_gate is not None and (now_m - last_renew) >= 60.0:
+                        try:
+                            self.capacity_gate.renew(lease_id, lease_seconds=lease_ttl)
+                        except Exception:
+                            pass
+                        last_renew = now_m
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        stop_reason = "cancelled"
+                    elif now_m >= deadline:
+                        timed_out = True
+                        stop_reason = "timeout"
+                    if stop_reason:
+                        subprocess.run(
+                            [self.docker_bin, "kill", cname],
+                            capture_output=True,
+                            timeout=15,
+                            check=False,
+                        )
+                        proc.kill()
+                        break
+                    time.sleep(0.05)
+                exit_code = proc.wait(timeout=10.0)
+                elapsed = time.monotonic() - t0
+                test_oom = self._inspect_oom_killed(cname)
+                sidecar_ooms = [
+                    (skind, self._inspect_oom_killed(sname)) for skind, sname in started_sidecars
+                ]
+                oom_services = [skind for skind, soom in sidecar_ooms if soom is True]
+                if test_oom is True and oom_services:
+                    oom_killed: bool | None = True
+                    oom_target: str | None = "both"
+                elif test_oom is True:
+                    oom_killed = True
+                    oom_target = "container"
+                elif oom_services:
+                    oom_killed = True
+                    oom_target = self._service_oom_target(oom_services[0])
+                elif test_oom is False and all(soom is False for _, soom in sidecar_ooms):
+                    oom_killed = False
+                    oom_target = None
+                else:
+                    oom_killed = None
+                    oom_target = None
+            finally:
+                all_removed = True
+                for target in reversed(created_targets):
+                    if not self._remove_container_verified(target):
+                        all_removed = False
+                if lease_id is not None and self.capacity_gate is not None:
+                    if all_removed:
+                        self.capacity_gate.release(lease_id, cleanup_verified=True)
+                    # If container removal could not be verified, keep capacity leased until TTL/reaper settles it!
+
+            out_ref, err_ref, truncated, tail = output.finish()
+            stopped = timed_out or cancelled
+            final_exit = -9 if stopped and exit_code == 0 else exit_code
+            ev_sha, test_summary, ev_bw = ev_cap.finalize(
+                self.cas, exit_code=final_exit, timed_out=timed_out, cancelled=cancelled, oom_killed=oom_killed
+            )
+        bw = (out_ref.stored_bytes if out_ref else 0) + (err_ref.stored_bytes if err_ref else 0) + ev_bw
         return (
             StepResult(
                 name=cmd.name,
                 argv=cmd.argv,
-                exit_code=-9 if stopped and exit_code == 0 else exit_code,
+                exit_code=final_exit,
                 duration_seconds=elapsed,
                 timed_out=timed_out,
                 cancelled=cancelled,
@@ -1087,6 +1097,8 @@ class DockerHostExecutor:
                 stdout_cas_sha256=out_ref.sha256 if out_ref else None,
                 stderr_cas_sha256=err_ref.sha256 if err_ref else None,
                 tail_excerpt=tail,
+                test_events_cas_sha256=ev_sha,
+                test_summary=test_summary,
             ),
             bw,
         )

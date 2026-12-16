@@ -507,6 +507,8 @@ class StepResult:
     oom_target: str | None = None  # "container" | "postgres" | "service:<kind>" | "both" | None
     queue_wait_seconds: float = 0.0
     timeout_seconds: float | None = None
+    test_events_cas_sha256: str | None = None
+    test_summary: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.oom_target is not None:
@@ -560,6 +562,10 @@ class StepResult:
         }
         if self.timeout_seconds is not None:
             out["timeout_seconds"] = round(self.timeout_seconds, 2)
+        if self.test_events_cas_sha256 is not None:
+            out["test_events_cas_sha256"] = self.test_events_cas_sha256
+        if self.test_summary is not None:
+            out["test_summary"] = self.test_summary
         return out
 
     @classmethod
@@ -591,6 +597,10 @@ class StepResult:
             oom_target=str(data["oom_target"]) if data.get("oom_target") is not None else None,
             queue_wait_seconds=float(data.get("queue_wait_seconds", 0.0)),
             timeout_seconds=float(data["timeout_seconds"]) if data.get("timeout_seconds") is not None else None,
+            test_events_cas_sha256=(
+                str(data["test_events_cas_sha256"]) if data.get("test_events_cas_sha256") is not None else None
+            ),
+            test_summary=dict(data["test_summary"]) if isinstance(data.get("test_summary"), dict) else None,
         )
 
 
@@ -618,6 +628,8 @@ class VerificationResult:
                 out.append(s.stdout_cas_sha256)
             if s.stderr_cas_sha256:
                 out.append(s.stderr_cas_sha256)
+            if s.test_events_cas_sha256:
+                out.append(s.test_events_cas_sha256)
         return out
 
     def to_dict(self) -> dict[str, Any]:

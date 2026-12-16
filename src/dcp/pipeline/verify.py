@@ -284,7 +284,7 @@ class VerificationService:
             ).fetchone()
             if row is not None:
                 raw = loads_strict_json(row["result_json"])
-                logs = [raw.get("stdout_cas_sha256"), raw.get("stderr_cas_sha256")]
+                logs = [raw.get("stdout_cas_sha256"), raw.get("stderr_cas_sha256"), raw.get("test_events_cas_sha256")]
                 if any(digest and not self.db.cas.exists(digest) for digest in logs):
                     continue
                 hits[cmd.name] = StepResult(
@@ -297,6 +297,8 @@ class VerificationService:
                     stdout_cas_sha256=raw.get("stdout_cas_sha256"),
                     stderr_cas_sha256=raw.get("stderr_cas_sha256"),
                     tail_excerpt=f"[cached lane hit tree={tsha[:12]}]",
+                    test_events_cas_sha256=raw.get("test_events_cas_sha256"),
+                    test_summary=raw.get("test_summary") if isinstance(raw.get("test_summary"), dict) else None,
                 )
                 self.db.pin_cas(conn, "verification_attempt", f"{spec.project_id}:{run_id}", logs, now=now)
         return hits
@@ -516,7 +518,8 @@ class VerificationService:
                 if _review_prefix and mode != "precheck":
                     completed = _review_prefix.completed(resolved_spec, _base)
                     refs = [ref for step in completed.values()
-                            for ref in (step.stdout_cas_sha256, step.stderr_cas_sha256) if ref]
+                            for ref in (step.stdout_cas_sha256, step.stderr_cas_sha256, step.test_events_cas_sha256)
+                            if ref]
                     if completed and all(self.db.cas.exists(ref) for ref in refs):
                         self._pin_attempt(spec.project_id, run_id, refs)
                         cached_steps = {**cached_steps, **completed}
@@ -640,6 +643,7 @@ class VerificationService:
                         tail_excerpt=parsed.tail_excerpt[-1200:],
                         stdout_cas_sha256=self._existing_central_cas_digest(parsed.stdout_cas_sha256),
                         stderr_cas_sha256=self._existing_central_cas_digest(parsed.stderr_cas_sha256),
+                        test_events_cas_sha256=self._existing_central_cas_digest(parsed.test_events_cas_sha256),
                     )
                 )
         sanitized_steps = tuple(sanitized_steps_list)
@@ -1093,6 +1097,8 @@ class VerificationService:
                 stdout_cas_sha256=s.get("stdout_cas_sha256"),
                 stderr_cas_sha256=s.get("stderr_cas_sha256"),
                 tail_excerpt=str(s.get("tail_excerpt", "")),
+                test_events_cas_sha256=s.get("test_events_cas_sha256"),
+                test_summary=dict(s["test_summary"]) if isinstance(s.get("test_summary"), dict) else None,
             )
             for s in summary.get("steps", [])
         )
