@@ -56,7 +56,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `compound` | Manage solution cards and distill project evidence | `status`, `cards`, `collect`, `toggle`, `distill`, `curate`, `adopt`, `dismiss`, `backfill-proposals` |
 | `deliver` | Low-level fenced delivery without task binding (prefer `land` for tasks) | — |
 | `land` | Submit a task or governance candidate for verified delivery (recommended) | — |
-| `task` | Multi-agent task dag & path-lease blackboard | `decision`, `add`, `show`, `update`, `list`, `consolidate`, `note`, `next`, `wait`, `context`, `claim`, `heartbeat`, `ack`, `release-paths`, `complete`, `cancel`, `requeue`, `block`, `unblock`, `escalate`, `evidence-wait`, `rebuttal`, `sync-github`, `progress` |
+| `task` | Multi-agent task dag & path-lease blackboard | `decision`, `add`, `show`, `update`, `list`, `consolidate`, `note`, `next`, `orchestrate`, `wait`, `context`, `claim`, `heartbeat`, `ack`, `release-paths`, `complete`, `cancel`, `requeue`, `block`, `unblock`, `escalate`, `evidence-wait`, `rebuttal`, `sync-github`, `progress` |
 | `recover` | Lease expiry, uncertain cas resolution & storage prune | `expire-leases`, `resolve`, `prune` |
 | `serve` | Run the authenticated http api & taskboard web ui | — |
 | `worker` | Run local background worker pool | — |

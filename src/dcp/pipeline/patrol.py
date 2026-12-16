@@ -20,11 +20,13 @@ from ..core.tasks.models import (
     has_active_delivery_fence, is_shared_non_exclusive_path,
     remaining_claim_paths, resolve_shared_non_exclusive_paths,
 )
+from ..core.tasks.typed_dependencies import diagnose_goal_graph
 from ..executors.acceptance_reviewer import evaluate_batch_trigger
 from .goal_catalog import (
     catalog_bound_task_ids, compute_goal_alignment, is_task_orphaned_gate,
     load_project_goal_catalog, resolve_goal_catalog_track_policy,
 )
+from .milestone_views import parse_milestone_views
 from .patrol_signals import extract_historical_patterns as extract_historical_patterns
 
 PATROL_SCHEDULE_ID = "patrol"
@@ -346,6 +348,69 @@ def _uncertain_queue(db, conn, pid, tasks, now):
                            blocked_operation_ids=sorted(waiting))
 
 
+def _typed_dependency_findings(spec: ProjectSpec, conn, active_tasks):
+    """Emit additive read-only findings for broken typed links and unreachable goal contract references."""
+    pid = spec.project_id
+    views = parse_milestone_views(spec.config)
+    has_typed = conn.execute(
+        "SELECT 1 FROM tasks WHERE project_id=? AND state NOT IN ('done','cancelled') "
+        "AND json_type(context_json, '$.dependency_links') = 'array' "
+        "AND json_array_length(context_json, '$.dependency_links') > 0 LIMIT 1",
+        (pid,),
+    ).fetchone()
+    if not views and not has_typed:
+        return
+    rows = conn.execute(
+        "SELECT task_id, title, state, depends_on_json, acceptance_json, context_json "
+        "FROM tasks WHERE project_id=?",
+        (pid,),
+    ).fetchall()
+    diag_tasks = [
+        {
+            "task_id": r["task_id"],
+            "title": r["title"],
+            "state": r["state"],
+            "depends_on": json.loads(r["depends_on_json"]),
+            "acceptance": json.loads(r["acceptance_json"]),
+            "context": json.loads(r["context_json"]),
+        }
+        for r in rows
+    ]
+    seen_broken: set[tuple[str, str, str]] = set()
+    if has_typed:
+        global_diag = diagnose_goal_graph(diag_tasks)
+        for broken in global_diag["broken_dependencies"]:
+            if broken["kind"] == "start" or broken["severity"] != "high":
+                continue
+            key = (broken["task_id"], broken["target_task_id"], broken["issue"])
+            if key in seen_broken:
+                continue
+            seen_broken.add(key)
+            issue_zh = "已取消" if broken["issue"] == "cancelled_target" else "缺失"
+            yield _finding(
+                pid, "dependency_or_uncertain_block", ["typed_dep", *key], "high", "类型化依赖异常",
+                f"{broken['task_id']} 的 {broken['kind']} 依赖 {broken['target_task_id']}（{issue_zh}）",
+                [broken["task_id"]], None, 0, _details(pid, broken["task_id"]),
+            )
+    for view in views:
+        v_diag = diagnose_goal_graph(
+            diag_tasks,
+            anchor_ids=view.anchor_tasks,
+            include_labels=view.include_labels,
+            exclude_labels=view.exclude_labels,
+        )
+        for miss in v_diag["missing_links"]:
+            src, ref = miss["source_task_id"], miss["referenced_task_id"]
+            if src not in active_tasks:
+                continue
+            yield _finding(
+                pid, "dependency_or_uncertain_block", ["missing_link", view.id, src, ref], "high",
+                "目标合同引用不可达",
+                f"里程碑 {view.id} 中 {src} 的合同引用了 {ref}，但在目标依赖图上不可达",
+                [src, ref], None, 0, _details(pid, src),
+            )
+
+
 def board_health(db: StateDB, spec: ProjectSpec, *, now: float | None = None) -> dict:
     ts = time.time() if now is None else now
     pid = spec.project_id
@@ -370,6 +435,7 @@ def board_health(db: StateDB, spec: ProjectSpec, *, now: float | None = None) ->
             if pending:
                 requested = pending[1]
         findings = list(_uncertain_queue(db, conn, pid, tasks, ts))
+        findings.extend(_typed_dependency_findings(spec, conn, tasks))
     catalog = None
     if tasks and spec.config.get("goal_catalog"):
         try:

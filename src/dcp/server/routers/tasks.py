@@ -83,6 +83,7 @@ from ...pipeline.goal_catalog import (
     catalog_write,
     resolve_task_track_label,
 )
+from ...pipeline.goal_orchestration import query_goal_orchestration
 from ...pipeline.issue_sync import resolve_github_sync_policy
 from ...pipeline.milestone_views import (
     build_dependency_graph,
@@ -1432,3 +1433,8 @@ class TasksRouterMixin:
         records = self.tasks.list_tasks(pid)
         summary = self._progress_with_overall(pid, records)
         return HttpResponse(200, rework_metrics.public_progress(self.db, pid, records, summary))
+
+    def _handle_goal_orchestration(self, params, raw_body, headers, query) -> HttpResponse:
+        pid = params["pid"]
+        self._authenticate(headers, "tasks:read", pid)  # type: ignore[attr-defined]
+        return HttpResponse(200, query_goal_orchestration(self, pid, query))

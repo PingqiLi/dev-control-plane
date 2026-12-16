@@ -61,7 +61,7 @@ from .acceptance import run_acceptance_review_batch
 from .compound import register_compound_subcommands, run_compound_command
 from .coord_cli import dispatch_coord_command, local_coord_command, register_coord_subcommands, register_wait, wait_for_task
 from .schedule_options import schedule_payload
-from .task_selection import register_selection, selection_query
+from .task_selection import orchestration_url, register_selection_commands, selection_query
 from .task_dependencies import (
     add_dependency_handoff,
     add_typed_dependency_fields,
@@ -663,9 +663,7 @@ def build_parser() -> argparse.ArgumentParser:
     note_source.add_argument("--file", type=Path, help="read worklog text from a UTF-8 file")
     t_note.add_argument("--kind", default="note")
 
-    t_next = p_task_sub.add_parser("next", help="select ready tasks under the project scheduling and reservation policy")
-    _add_project_arg(t_next)
-    register_selection(t_next)
+    register_selection_commands(p_task_sub, _add_project_arg)
 
     register_wait(p_task_sub, _add_project_arg, task=True)
     t_ctx = p_task_sub.add_parser(
@@ -1461,6 +1459,8 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
         return _emit(local_delivery.author_context(args, pid, client))
     if act == "next":
         return _emit(client.request("GET", f"/v1/projects/{_q(pid)}/tasks/next?{urlencode(selection_query(args))}"))
+    if act == "orchestrate":
+        return _emit(client.request("GET", orchestration_url(pid, args)))
     if act == "list":
         q = {}
         if args.state:

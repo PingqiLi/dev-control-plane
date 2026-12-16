@@ -262,6 +262,7 @@ class ControlPlaneApp(
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/acceptance/run-state$"), self._handle_acceptance_run_state),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/acceptance/apply-verdicts$"), self._handle_apply_acceptance_verdicts),
             Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/progress$"), self._handle_progress),
+            Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/goals/orchestration$"), self._handle_goal_orchestration),
             Route("GET", re.compile(r"^/v1/compound/overview$"), self._handle_compound_global_overview),
             Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/status$"), self._handle_compound_status),
             Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/compound/cards$"), self._handle_compound_cards),
