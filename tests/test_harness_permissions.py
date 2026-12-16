@@ -131,7 +131,7 @@ def test_native_commands(machine, name, tier):
         assert args[-1] == "test"
     else:
         sandbox = "danger-full-access" if full else "workspace-write"
-        assert args == ["exec", "--json", "--sandbox", sandbox, *cwd, *model, "test"]
+        assert args == ["exec", "--json", "--sandbox", sandbox, "--skip-git-repo-check", *cwd, *model, "test"]
 
 
 def test_agy_dev_settings():

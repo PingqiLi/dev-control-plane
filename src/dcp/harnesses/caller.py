@@ -146,7 +146,7 @@ def _codex_rollout_files(thread: str, env: Mapping[str, str]) -> list[Path]:
         try:
             with os.scandir(directory) as entries:
                 for idx, entry in enumerate(entries):
-                    if idx >= 512:
+                    if idx >= 4096:
                         break
                     if is_thread_rollout_name(entry.name, thread_l) and entry.is_file(follow_symlinks=False):
                         try:
@@ -428,6 +428,10 @@ def detect_caller_context(
             source = f"{source}+nested_attenuated"
             authoritative = True
             detail = f"{detail}; attenuated_by=DCP_CALLER_PERMISSION:{nested}".lstrip("; ")
+        elif not authoritative and PERMISSION_LEVELS[nested] == PERMISSION_LEVELS[permission]:
+            source = f"{source}+nested_attenuated"
+            authoritative = True
+            detail = f"{detail}; attenuated_by=DCP_CALLER_PERMISSION:{nested}".lstrip("; ")
 
     return CallerContext(
         harness=harness,
@@ -467,7 +471,6 @@ def resolve_agent_permission(
     # Prevent a lower-privilege parent session from escalating a child agent.
     if (
         req != "inherit"
-        and caller.harness is not None
         and caller.authoritative
         and PERMISSION_LEVELS[desired] > PERMISSION_LEVELS[caller.permission]
     ):
@@ -492,9 +495,12 @@ def resolve_agent_permission(
                 )
         else:
             effective = desired
+        if caller.authoritative and PERMISSION_LEVELS[caller.permission] < PERMISSION_LEVELS[ceiling]:
+            ceiling = caller.permission
+            ceiling_source = f"caller:{caller.source}"
     else:
         effective = desired
-        if caller.harness is not None:
+        if caller.authoritative:
             ceiling = caller.permission
             ceiling_source = f"caller:{caller.source}"
         else:

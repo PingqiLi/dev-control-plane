@@ -335,7 +335,13 @@ def _rollout_turn_state(thread, session_files, new_steps) -> tuple[bool, float |
                     saw_complete = True
                     completed_at = _parse_timestamp(step.get("timestamp", step.get("created_at")))
                     continue
-                if kind in ("task_started", "function_call", "custom_tool_call"):
+                if kind in (
+                    "task_started",
+                    "function_call",
+                    "custom_tool_call",
+                    "function_call_output",
+                    "custom_tool_call_output",
+                ):
                     return True, None, False
             else:
                 if kind in ("task_started", "task_complete", "turn_aborted"):
@@ -346,6 +352,8 @@ def _rollout_turn_state(thread, session_files, new_steps) -> tuple[bool, float |
                         return False, completed_at, classified
         if saw_complete:
             return False, completed_at, False
+        # Inspect only the newest active segment; do not fall back to older rotated segments.
+        break
     return False, None, False
 
 

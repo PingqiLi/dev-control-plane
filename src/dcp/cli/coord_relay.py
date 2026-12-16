@@ -452,12 +452,16 @@ def _row_eligible_for_phase(
     seq = row.get("seq", 0)
     mid = row.get("message_id")
     seen = state.get("seen") if isinstance(state.get("seen"), dict) else {}
+    requeue = state.get("requeue") if isinstance(state.get("requeue"), list) else []
+    in_requeue = isinstance(mid, str) and mid in requeue
     through = state.get(phase, 0)
     if type(through) is not int:
         through = 0
     raw_flags = seen.get(mid, [])
     flags = raw_flags if isinstance(raw_flags, list) else []
-    if type(seq) is not int or seq <= through or phase in flags:
+    if type(seq) is not int or phase in flags:
+        return False, None, None, None
+    if seq <= through and not (phase == "pre" and in_requeue):
         return False, None, None, None
     relay_refs = state.get("relay_refs") if isinstance(state.get("relay_refs"), dict) else {}
     pending_ref = relay_refs.get(mid)
@@ -469,7 +473,8 @@ def _row_eligible_for_phase(
         return False, None, None, None
     if phase == "stop" and _is_stop_suppressible_note(row):
         pre_through = state.get("pre", 0)
-        if (type(pre_through) is int and seq <= pre_through) or "pre" in flags or "relay" in flags:
+        if ((type(pre_through) is int and seq <= pre_through and not in_requeue)
+                or "pre" in flags or "relay" in flags):
             return False, None, None, None
     try:
         notice = try_format_fixed_wake_prompt(_wake_ref(row))
@@ -535,18 +540,41 @@ def _next_notice(
         seen = state.get("seen", {})
         if not isinstance(seen, dict):
             seen = {}
+        requeue = [m for m in state.get("requeue", []) if isinstance(m, str)] if isinstance(state.get("requeue"), list) else []
         through = state.get(phase, 0)
         if type(through) is not int:
             through = 0
+        relay_refs = state.get("relay_refs") if isinstance(state.get("relay_refs"), dict) else {}
+        blocked_watermark = False
         notices = []
         for row in sorted(messages, key=lambda m: m.get("seq", 0)):
+            row_seq = row.get("seq", 0)
+            row_mid = row.get("message_id")
+            row_flags = seen.get(row_mid, [])
+            if (
+                (row.get("project_id"), row.get("target_harness"), row.get("target_owner_thread"))
+                == (project, adapter.name, thread)
+                and row.get("state", "pending") in ("pending", "delivered")
+                and type(row_seq) is int
+                and row_seq > through
+                and isinstance(row_flags, list)
+                and phase not in row_flags
+            ):
+                pending_ref = relay_refs.get(row_mid)
+                if (phase == "pre" and "relay" in row_flags) or (
+                    isinstance(pending_ref, str)
+                    and _adapter_wake_still_pending(
+                        adapter_wake, thread, external_ref=pending_ref, msg_id=row_mid
+                    )
+                ):
+                    blocked_watermark = True
             ok, seq, mid, notice = _row_eligible_for_phase(
                 row,
                 project=project,
                 host=adapter.name,
                 thread=thread,
                 phase=phase,
-                state={**state, "seen": seen, phase: through},
+                state={**state, "seen": seen, "requeue": requeue, phase: through},
                 adapter_wake=adapter_wake,
             )
             if not ok or seq is None or mid is None or notice is None:
@@ -556,7 +584,10 @@ def _next_notice(
             if not isinstance(flags, list):
                 flags = []
             seen[mid] = [*flags, phase]
-            through = seq
+            if phase == "pre" and mid in requeue:
+                requeue = [m for m in requeue if m != mid]
+            if not blocked_watermark and seq > through:
+                through = seq
             if len(notices) >= limit:
                 break
         if not notices:
@@ -576,6 +607,10 @@ def _next_notice(
                 else:
                     state.pop("relay_refs", None)
             state[phase] = through
+            if requeue:
+                state["requeue"] = requeue[-_CACHE_LIMIT:]
+            else:
+                state.pop("requeue", None)
             _write_json(directory, name, state)
         return output
 
@@ -690,6 +725,8 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
                     output = _next_notice(adapter, event, payload, thread, project, messages, limit=limit)
                     if output:
                         break
+            checked_projects = {project for project, _ in snapshot}
+            all_dirty_checked = all(project in checked_projects for project in dirty_projects)
             if (
                 event != "Stop"
                 and watch_origin
@@ -697,6 +734,7 @@ def run_coord_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
                 and mail_worker is not None
                 and not mail_worker.is_alive()
                 and not fetch_failed
+                and all_dirty_checked
                 and not _has_remaining_pre_notices(adapter, thread, snapshot)
             ):
                 clear_session_dirty(watch_origin, host, thread, dirty_version)
@@ -772,9 +810,9 @@ def diagnose_local_coord(
                     break
             sidecar["scope"] = scope
         sidecar["executable"] = bool(command and shutil.which(command))
-        sidecar["enabled"] = (
-            _inspect_json(config).get("sidecars", {}).get(SIDECAR_NAME, {}).get("enabled") is True
-        )
+        sidecars_cfg = _inspect_json(config).get("sidecars")
+        entry_cfg = sidecars_cfg.get(SIDECAR_NAME) if isinstance(sidecars_cfg, dict) else None
+        sidecar["enabled"] = isinstance(entry_cfg, dict) and entry_cfg.get("enabled") is True
     except (OSError, ValueError, AttributeError, TypeError) as exc:
         sidecar["error"] = str(exc)
     if not (sidecar["installed"] and sidecar["enabled"]):

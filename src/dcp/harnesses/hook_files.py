@@ -11,16 +11,18 @@ from typing import Any
 # Keep the directory inode locked across read/modify/replace. Locking the JSON
 # file itself would let concurrent hooks lock different inodes after a rename.
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_CONFIG_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 
 
 @contextmanager
-def _locked_directory(path: Path, *, cache: bool = False) -> Iterator[int]:
+def _locked_directory(path: Path, *, cache: bool = False, base_dir: Path | None = None) -> Iterator[int]:
     import fcntl
 
     if cache:
-        fd = os.open(Path.home(), _DIR_FLAGS)
+        root = Path(base_dir).expanduser() if base_dir is not None else Path.home()
+        fd = os.open(root, _DIR_FLAGS)
         try:
-            for name in path.relative_to(Path.home()).parts:
+            for name in path.relative_to(root).parts:
                 try:
                     os.mkdir(name, 0o700, dir_fd=fd)
                 except FileExistsError:
@@ -33,7 +35,7 @@ def _locked_directory(path: Path, *, cache: bool = False) -> Iterator[int]:
             raise
     else:
         path.mkdir(mode=0o700, exist_ok=True, parents=True)
-        fd = os.open(path, _DIR_FLAGS)
+        fd = os.open(path, _CONFIG_DIR_FLAGS)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if cache else 0))
         yield fd
@@ -88,7 +90,7 @@ def _update_config(path: Path, edit) -> bool:
 
 def _inspect_json(path: Path) -> dict[str, Any]:
     try:
-        fd = os.open(path.parent, _DIR_FLAGS)
+        fd = os.open(path.parent, _CONFIG_DIR_FLAGS)
     except FileNotFoundError:
         return {}
     try:

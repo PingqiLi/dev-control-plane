@@ -26,13 +26,7 @@ DEFAULT_DIRTY_STALL_WARN_SECONDS = 1800.0
 _SESSION_STATE_TTL_SECONDS = 7 * 86400
 _TRANSCRIPT_SCAN_BUDGET_BYTES = 4 * 1024 * 1024
 _TRANSCRIPT_CHUNK_BYTES = 256 * 1024
-_TRANSCRIPT_OVERLAP_BYTES = 64
-_COMPACTION_NEEDLES: tuple[bytes, ...] = (
-    b'"type":"compacted"',
-    b'"type": "compacted"',
-    b'"type":"context_compacted"',
-    b'"type": "context_compacted"',
-)
+_COMPACTION_TYPES: frozenset[str] = frozenset({"compacted", "context_compacted"})
 _GUARD_EVENT_NAMES: frozenset[str] = frozenset(
     {"SessionStart", "SubagentStart", "UserPromptSubmit", "PreToolUse", "PreInvocation"}
 )
@@ -341,8 +335,12 @@ def resolve_session_guard_key(
         if isinstance(val, str) and val.strip():
             sid = val.strip()
             break
-    agent_id = payload.get("agent_id")
-    agent_str = agent_id.strip() if isinstance(agent_id, str) and agent_id.strip() else ""
+    agent_str = ""
+    for field in ("agent_id", "subagent_id"):
+        val = payload.get(field)
+        if isinstance(val, str) and val.strip():
+            agent_str = val.strip()
+            break
     eff_event = event_name or resolve_guard_event_name(payload)
     if eff_event == "SubagentStart" or (agent_str and agent_str != sid):
         if sid and agent_str:
@@ -404,25 +402,46 @@ def scan_transcript_for_compaction(
         return False, size
 
     start = 0 if size < prev_offset else prev_offset
+    truncated_head = False
     if size - start > _TRANSCRIPT_SCAN_BUDGET_BYTES:
         start = size - _TRANSCRIPT_SCAN_BUDGET_BYTES
+        truncated_head = True
+
+    def _line_is_compaction(raw_line: bytes) -> bool:
+        if b"compacted" not in raw_line:
+            return False
+        try:
+            obj = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False
+        return isinstance(obj, dict) and obj.get("type") in _COMPACTION_TYPES
 
     found = False
     try:
         with path.open("rb") as fh:
             fh.seek(start)
-            remaining = size - start
-            tail = b""
+            if truncated_head:
+                while fh.tell() < size:
+                    skipped = fh.readline(_TRANSCRIPT_CHUNK_BYTES)
+                    if not skipped or skipped.endswith(b"\n"):
+                        break
+            remaining = max(0, size - fh.tell())
+            carry = b""
             while remaining > 0:
                 chunk = fh.read(min(_TRANSCRIPT_CHUNK_BYTES, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
-                buf = tail + chunk
-                if any(needle in buf for needle in _COMPACTION_NEEDLES):
+                buf = carry + chunk
+                lines = buf.split(b"\n")
+                carry = lines.pop()
+                if len(carry) > 2 * 1024 * 1024:
+                    carry = b""
+                if any(_line_is_compaction(raw_line) for raw_line in lines):
                     found = True
                     break
-                tail = buf[-_TRANSCRIPT_OVERLAP_BYTES:]
+            if not found and carry and _line_is_compaction(carry):
+                found = True
     except OSError:
         return False, prev_offset
     return found, size
@@ -527,6 +546,45 @@ def record_post_compact(
     return {}
 
 
+def _markdown_fence(text: str) -> str:
+    """Return a backtick fence strictly longer than any backtick run in text (at least 3)."""
+    longest = 0
+    run = 0
+    for ch in text:
+        if ch == "`":
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 0
+    return "`" * max(3, longest + 1)
+
+
+def _is_mirror_still_dirty(mirror_repo_path: str) -> bool | None:
+    """Verify whether the primary mirror checkout is still dirty; None if path is not a local git repo."""
+    if not mirror_repo_path:
+        return None
+    mirror_dir = Path(mirror_repo_path)
+    if not mirror_dir.is_dir() or not (mirror_dir / ".git").exists():
+        return None
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(mirror_dir), "status", "--porcelain"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return bool(proc.stdout.strip())
+
+
 def build_session_start_message(
     findings: list[dict[str, Any]],
     snapshots: dict[str, tuple[str, dict[str, tuple[bytes, str]]]],
@@ -568,23 +626,38 @@ def build_session_start_message(
                 issues.append(f"- `{item['root']}`：{'；'.join(reasons)}")
 
         sync_state = load_mirror_sync_status(pid)
-        if sync_state.get("status") == "skipped_dirty":
-            mirror_item = next((i for i in items if i["root"] == mirror_repo_path), items[0])
-            stall = evaluate_mirror_dirty_stall(
-                {
-                    "project_id": pid,
-                    "clean": False,
-                    "behind_count": mirror_item.get("behind_count"),
-                    "behind_warn_commits": mirror_item.get("behind_warn_commits"),
-                    "stale_guard_files": mirror_item.get("stale_files"),
-                    "missing_guard_files": mirror_item.get("missing_files"),
-                },
-                sync_state,
+        has_dirty_streak = (
+            sync_state.get("status") == "skipped_dirty"
+            or int(sync_state.get("consecutive_dirty_skips") or 0) > 0
+            or (
+                isinstance(sync_state.get("dirty_since_epoch"), (int, float))
+                and float(sync_state["dirty_since_epoch"]) > 0
             )
-            if dirty_notice := format_dirty_mirror_notice(
-                mirror_repo_path, stall, behind_count=mirror_item.get("behind_count")
-            ):
-                issues.append(dirty_notice)
+        )
+        if has_dirty_streak:
+            still_dirty = _is_mirror_still_dirty(mirror_repo_path)
+            if still_dirty is not False:
+                mirror_item = next((i for i in items if i["root"] == mirror_repo_path), None)
+                mirror_behind = mirror_item.get("behind_count") if mirror_item is not None else None
+                stall = evaluate_mirror_dirty_stall(
+                    {
+                        "project_id": pid,
+                        "clean": False,
+                        "behind_count": mirror_behind,
+                        "behind_warn_commits": (
+                            mirror_item.get("behind_warn_commits")
+                            if mirror_item is not None
+                            else items[0].get("behind_warn_commits")
+                        ),
+                        "stale_guard_files": mirror_item.get("stale_files") if mirror_item is not None else (),
+                        "missing_guard_files": mirror_item.get("missing_files") if mirror_item is not None else (),
+                    },
+                    sync_state,
+                )
+                if dirty_notice := format_dirty_mirror_notice(
+                    mirror_repo_path, stall, behind_count=mirror_behind
+                ):
+                    issues.append(dirty_notice)
 
         if not issues:
             continue
@@ -596,18 +669,19 @@ def build_session_start_message(
             "",
             "请遵守以下防护要求：",
             f"1. 查阅最新源码或确认项目进度时，以 `{canonical_ref}`（及本地主镜像 `{mirror_repo_path}`）为准，切勿信赖当前过时工作区中的历史代码或旧版规约。",
-            f"2. 发起新的代码修改任务前，优先通过 `dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree` 从最新 `{canonical_ref}` 创建并绑定隔离 worktree（无任务临时排查可用 `dcp worktree create <name>`），合入后即清理。",
+            f"2. 发起新的代码修改任务前，优先通过 `dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree --author-model <MODEL>` 从最新 `{canonical_ref}` 创建并绑定隔离 worktree（无任务临时排查可用 `dcp worktree create <name>`），合入后即清理。",
         ]
         for rel in files_to_embed:
             if rel in canon_files:
                 latest_text = canon_files[rel][0].decode("utf-8", errors="replace").strip()
+                fence = _markdown_fence(latest_text)
                 lines.extend(
                     [
                         "",
                         f"### 最新权威 {rel}（{canonical_ref} @ {short_canon}，优先覆盖工作区旧版）",
-                        "```markdown",
+                        f"{fence}markdown",
                         latest_text,
-                        "```",
+                        fence,
                     ]
                 )
         sections.append("\n".join(lines))
@@ -619,6 +693,7 @@ def evaluate_guard_watch_message(
     payload: dict[str, Any],
     *,
     host: str | None = None,
+    event_name: str | None = None,
     mirrors_path: Path | None = None,
     cwd_fallback: Path | None = None,
     cache_seconds: float = DEFAULT_GUARD_WATCH_CACHE_SECONDS,
@@ -635,7 +710,7 @@ def evaluate_guard_watch_message(
     from .workspace_guard import inspect_workspace_freshness
 
     ts = time.time() if now is None else float(now)
-    eff_event = resolve_guard_event_name(payload, default="PreToolUse")
+    eff_event = event_name or resolve_guard_event_name(payload, default="PreToolUse")
     session_key = resolve_session_guard_key(payload, host=host, event_name=eff_event)
     state_path = _session_path(session_key) if session_key else None
     state = _read_json_dict(state_path) if state_path else {}
@@ -688,19 +763,21 @@ def evaluate_guard_watch_message(
         try:
             with _file_lock(state_path.with_suffix(".lock")):
                 cur = _read_json_dict(state_path)
-                cur_epoch = max(int(cur.get("compact_epoch") or 0), compact_epoch)
+                disk_epoch = int(cur.get("compact_epoch") or 0)
+                cur_epoch = max(disk_epoch, compact_epoch)
                 cur["session_key"] = session_key
                 cur["compact_epoch"] = cur_epoch
                 cur["last_checked_at"] = ts
                 cur["updated_at"] = _utc_iso(ts)
-                if new_offset is not None:
+                if new_offset is not None and (disk_epoch <= compact_epoch or cur.get("transcript_offset") is None):
                     cur["transcript_offset"] = new_offset
+                prev_injected = int(cur.get("injected_compact_epoch") or 0)
                 if not fp:
                     cur["injected_guard_fingerprint"] = ""
-                    cur["injected_compact_epoch"] = cur_epoch
+                    cur["injected_compact_epoch"] = max(prev_injected, compact_epoch)
                 elif message:
                     cur["injected_guard_fingerprint"] = fp
-                    cur["injected_compact_epoch"] = cur_epoch
+                    cur["injected_compact_epoch"] = max(prev_injected, compact_epoch)
                     cur["last_injected_at"] = ts
                 _atomic_write_json(state_path, cur)
         except OSError:
@@ -722,6 +799,7 @@ def evaluate_guard_watch(
     msg = evaluate_guard_watch_message(
         payload,
         host=host,
+        event_name=event_name,
         mirrors_path=mirrors_path,
         cwd_fallback=cwd_fallback,
         cache_seconds=cache_seconds,
@@ -734,15 +812,19 @@ def evaluate_guard_watch(
     return hook_host(host, payload).hooks.format_guard(event_name, msg)
 
 
-def _read_stdin_json(stdin_text: str | None) -> dict[str, Any]:
-    raw = stdin_text if stdin_text is not None else ("" if sys.stdin.isatty() else sys.stdin.read().strip())
+def _read_stdin_json(stdin_text: str | None) -> dict[str, Any] | None:
+    raw = (
+        stdin_text.strip()
+        if stdin_text is not None
+        else ("" if sys.stdin.isatty() else sys.stdin.read().strip())
+    )
     if not raw:
         return {}
     try:
         parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
-        return {}
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def run_post_compact_cli(argv: list[str], *, stdin_text: str | None = None) -> int:
@@ -765,6 +847,9 @@ def run_post_compact_cli(argv: list[str], *, stdin_text: str | None = None) -> i
                 continue
             i += 1
         payload = _read_stdin_json(stdin_text)
+        if payload is None:
+            print("{}")
+            return 0
         out = record_post_compact(payload, host=host)
         print(json.dumps(out, ensure_ascii=False))
         return 0
@@ -811,6 +896,9 @@ def run_guard_watch_cli(argv: list[str], *, stdin_text: str | None = None) -> in
                 continue
             i += 1
         payload = _read_stdin_json(stdin_text)
+        if payload is None:
+            print("{}")
+            return 0
         out = evaluate_guard_watch(payload, host=host, mirrors_path=mirrors_file, cache_seconds=cache_seconds)
         print(json.dumps(out, ensure_ascii=False))
         return 0

@@ -220,8 +220,8 @@ def test_observation_requires_exact_new_input_and_bounds_directory_reads(tmp_pat
     class CrowdedDirectory:
         def __enter__(self):
             def entries():
-                for i in range(513):
-                    assert i < 512, "directory scan exceeded its file budget"
+                for i in range(builtins._SESSION_SCAN_LIMIT + 1):
+                    assert i < builtins._SESSION_SCAN_LIMIT, "directory scan exceeded its file budget"
                     yield SimpleNamespace(name="unrelated.jsonl")
             return entries()
         def __exit__(self, *args):

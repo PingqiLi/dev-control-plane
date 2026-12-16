@@ -22,8 +22,8 @@ def runtime_session(adapter, event, payload):
     """Lifecycle events describe the child, but belong to the parent session."""
     if event in ("SubagentStart", "SubagentStop"):
         parent = (payload.get("parent_session_id") or payload.get("parent_thread_id")
-                  or payload.get("session_id") or payload.get("thread_id"))
-        return adapter.identity.resolve_session_from_hook({"session_id": parent})
+                  or payload.get("session_id") or payload.get("thread_id") or payload.get("conversationId"))
+        return adapter.identity.resolve_session_from_hook({"session_id": parent, "conversationId": parent})
     if any(payload.get(k) for k in ("agent_id", "agent_type", "subagent", "subagent_id", "is_subagent",
                                     "parent_thread_id", "parent_session_id")):
         return None
@@ -105,9 +105,9 @@ def read_observed_permission(host, session, *, home=None):
         return None
     name = cache_name("", host, session)
     try:
-        with _locked_directory(path, cache=True) as directory:
+        with _locked_directory(path, cache=True, base_dir=base) as directory:
             data = _read_json(directory, name, cache=True)
-    except OSError:
+    except (OSError, ValueError):
         return None
     mode = data.get("permission_mode") if isinstance(data, dict) else None
     if not isinstance(mode, str) or mode not in _PERMISSION_MODES:

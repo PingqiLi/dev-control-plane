@@ -220,7 +220,7 @@ class HostHooks:
                             if not self.flat and entries[entry_idx].get("matcher") == LEGACY_SESSION_START_MATCHER:
                                 entries[entry_idx]["matcher"] = SESSION_START_MATCHER
                                 changed = True
-                        elif handler.get("command") != command:
+                        if handler.get("command") != command:
                             handler["command"] = command
                             changed = True
                     else:

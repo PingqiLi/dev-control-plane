@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1174,7 +1175,7 @@ def build_reviewer_command(
     reg = registry or profile.registry or get_reviewer_harness_registry()
     harness = reg.get(profile.cli)
     inv = harness.prepare_invocation(
-        profile,
+        replace(profile, include_review_style=True),
         prompt=prompt,
         schema=BATCH_VERDICT_SCHEMA,
         workdir=workdir,
@@ -1208,7 +1209,7 @@ def _run_reviewer_profile_impl(
     """Execute one read-only reviewer CLI synchronously via its `ReviewerHarness` (cancellable via `cancel_event`)."""
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
     run_res = run_readonly_harness_json(
-        profile,
+        replace(profile, include_review_style=True),
         prompt=prompt,
         schema=BATCH_VERDICT_SCHEMA,
         workdir=workdir,

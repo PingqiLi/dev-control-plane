@@ -8,8 +8,10 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,17 +34,22 @@ from ..harnesses.runs import (
     DEFAULT_MAX_RESPONSE_CHARS,
     ISOLATION_MODES,
     RUN_STATES,
+    TERMINAL_RUN_STATES,
     apply_context_hygiene,
     artifact_paths,
     cancel_run,
+    cleanup_isolation,
     create_run_record,
+    finalize_run,
     gc_runs,
     list_runs,
     new_run_id,
     prepare_isolation,
+    read_meta,
     reconcile_run,
     run_dir_for,
     spawn_background_worker,
+    update_meta,
     wait_for_runs,
 )
 from .errors import emit_error
@@ -201,13 +208,20 @@ def _prepare_call_plan(args, registry, caller):
         raise ValidationError("choose either --resume <run_id> or --session <session_id>, not both")
     if args.background and args.dry_run:
         raise ValidationError("--bg cannot be combined with --dry-run")
-    if args.max_response_chars < 0:
-        raise ValidationError("--max-response-chars must be non-negative")
+    if args.max_response_chars is None or isinstance(args.max_response_chars, bool) or not isinstance(args.max_response_chars, int) or args.max_response_chars < 0:
+        raise ValidationError("--max-response-chars must be a non-negative integer")
+    if args.max_depth is None or isinstance(args.max_depth, bool) or not isinstance(args.max_depth, int) or args.max_depth < 1:
+        raise ValidationError("--max-depth must be a positive integer")
     prompt = args.prompt if args.prompt_file is None else args.prompt_file.expanduser().read_text(encoding="utf-8")
-    if not prompt.strip():
+    if not isinstance(prompt, str) or not prompt.strip():
         raise ValidationError("prompt must not be empty")
-    if args.timeout is not None and args.timeout <= 0:
-        raise ValidationError("--timeout must be positive")
+    if args.timeout is not None and (
+        isinstance(args.timeout, bool)
+        or not isinstance(args.timeout, (int, float))
+        or not math.isfinite(args.timeout)
+        or args.timeout <= 0
+    ):
+        raise ValidationError("--timeout must be a positive finite number")
     schema = None
     if args.json_schema is not None:
         if isinstance(args.json_schema, dict):
@@ -225,13 +239,35 @@ def _prepare_call_plan(args, registry, caller):
                 raise ValidationError(
                     f"--harness {args.harness!r} conflicts with resumed run {resumed['parent_run_id']} ({resumed['harness']})"
                 )
-        target = resolve_agent_target(
-            registry,
-            target=args.target,
-            harness=resumed["harness"],
-            model=args.model or resumed["model"],
-            effort=args.effort or resumed["effort"] or None,
-        )
+        if args.target and str(args.target).strip():
+            probe_target = resolve_agent_target(
+                registry,
+                target=args.target,
+                model=args.model,
+                effort=args.effort or resumed["effort"] or None,
+            )
+            if probe_target.harness != resumed["harness"]:
+                raise ValidationError(
+                    f"--target {args.target!r} ({probe_target.harness}) conflicts with resumed run "
+                    f"{resumed['parent_run_id']} ({resumed['harness']})"
+                )
+            if probe_target.source == "harness_target" and not args.model and resumed["model"]:
+                target = resolve_agent_target(
+                    registry,
+                    target=args.target,
+                    harness=resumed["harness"],
+                    model=resumed["model"],
+                    effort=args.effort or resumed["effort"] or None,
+                )
+            else:
+                target = probe_target
+        else:
+            target = resolve_agent_target(
+                registry,
+                harness=resumed["harness"],
+                model=args.model or resumed["model"],
+                effort=args.effort or resumed["effort"] or None,
+            )
         base_workdir = resumed["workdir"]
         resume_session_id = resumed["session_id"]
         sandbox = bool(args.sandbox or resumed["sandbox"])
@@ -317,7 +353,60 @@ def _create_prepared_run(plan: dict[str, Any], args, caller) -> tuple[str, Path,
         "resume_session_id": plan["resume_session_id"],
         "extra_env": plan["extra_env"],
     }
-    return create_run_record(meta=meta, request_spec=request_spec)
+    try:
+        return create_run_record(meta=meta, request_spec=request_spec)
+    except BaseException:
+        cleanup_isolation(rdir, iso_info)
+        raise
+
+
+def _execute_sync_run(rdir: Path, *, cancel_event: threading.Event | None = None) -> dict[str, Any]:
+    update_meta(rdir, {"pid": os.getpid(), "started_at": time.time()})
+    local_cancel = cancel_event if cancel_event is not None else threading.Event()
+    install_sig = cancel_event is None and threading.current_thread() is threading.main_thread()
+    prev_term = None
+    if install_sig:
+        def _on_term(_signum, _frame):
+            local_cancel.set()
+
+        prev_term = signal.signal(signal.SIGTERM, _on_term)
+    try:
+        return execute_run_dir(rdir, cancel_event=local_cancel)
+    except BaseException as exc:
+        meta = read_meta(rdir) or {}
+        if meta.get("state") not in TERMINAL_RUN_STATES:
+            is_cancel = isinstance(exc, KeyboardInterrupt) or local_cancel.is_set()
+            finalize_run(
+                rdir,
+                {
+                    "ok": False,
+                    "state": "cancelled" if is_cancel else "failed",
+                    "cancelled": is_cancel,
+                    "harness": meta.get("harness"),
+                    "model": meta.get("model"),
+                    "effort": meta.get("effort", ""),
+                    "target_source": meta.get("target_source"),
+                    "profile": meta.get("profile"),
+                    "workdir": meta.get("workdir"),
+                    "sandbox": bool(meta.get("sandbox")),
+                    "depth": meta.get("depth", 1),
+                    "permission": meta.get("permission"),
+                    "session_id": meta.get("session_id"),
+                    "response": "",
+                    "structured_output": None,
+                    "denied_actions": [],
+                    "usage": None,
+                    "elapsed_s": round(max(0.0, time.time() - float(meta.get("started_at") or time.time())), 2),
+                    "exit_code": None,
+                    "uncertain": False,
+                    "error_code": "cancelled" if is_cancel else "sync_run_exception",
+                    "error": "interrupted" if isinstance(exc, KeyboardInterrupt) else f"{type(exc).__name__}: {exc}"[:300],
+                },
+            )
+        raise
+    finally:
+        if install_sig and prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 def _run_call(args, registry, emit) -> int:
@@ -371,7 +460,11 @@ def _run_call(args, registry, emit) -> int:
 
     rid, rdir, meta = _create_prepared_run(plan, args, caller)
     if args.background:
-        pid, pgid = spawn_background_worker(rdir)
+        try:
+            pid, pgid = spawn_background_worker(rdir)
+        except BaseException:
+            cleanup_isolation(rdir, meta)
+            raise
         return emit(
             {
                 "ok": True,
@@ -394,7 +487,7 @@ def _run_call(args, registry, emit) -> int:
             }
         )
 
-    receipt = execute_run_dir(rdir)
+    receipt = _execute_sync_run(rdir)
     bounded = apply_context_hygiene(receipt, max_response_chars=args.max_response_chars)
     if not bounded["ok"]:
         code = "uncertain" if bounded.get("uncertain") else (bounded.get("error_code") or "agent_call_failed")
@@ -465,6 +558,12 @@ def _batch_item_args(item: dict[str, Any], default_max_chars: int) -> SimpleName
     isolation = str(item.get("isolation") or "none")
     if isolation not in ISOLATION_MODES:
         raise ValidationError(f"invalid batch item isolation: {isolation!r}")
+    raw_max_chars = item.get("max_response_chars", default_max_chars)
+    if raw_max_chars is None or isinstance(raw_max_chars, bool) or not isinstance(raw_max_chars, int):
+        raise ValidationError("batch item 'max_response_chars' must be an integer")
+    raw_max_depth = item.get("max_depth", DEFAULT_MAX_CALL_DEPTH)
+    if raw_max_depth is None or isinstance(raw_max_depth, bool) or not isinstance(raw_max_depth, int):
+        raise ValidationError("batch item 'max_depth' must be an integer")
     return SimpleNamespace(
         target=item.get("target"),
         harness=item.get("harness"),
@@ -482,8 +581,8 @@ def _batch_item_args(item: dict[str, Any], default_max_chars: int) -> SimpleName
         timeout=item.get("timeout"),
         json_schema=item.get("json_schema"),
         dry_run=False,
-        max_response_chars=int(item.get("max_response_chars", default_max_chars)),
-        max_depth=int(item.get("max_depth", DEFAULT_MAX_CALL_DEPTH)),
+        max_response_chars=raw_max_chars,
+        max_depth=raw_max_depth,
         prompt=prompt,
         prompt_file=prompt_file,
     )
@@ -507,6 +606,32 @@ def _run_batch(args, registry, emit) -> int:
     cancel_event = threading.Event()
     results: list[dict[str, Any] | None] = [None] * len(prepared_specs)
 
+    def _slot_exception_receipt(
+        label: str | None,
+        item_args: SimpleNamespace,
+        plan: dict[str, Any],
+        exc: Exception,
+        *,
+        run_id: str | None = None,
+        was_cancelled: bool = False,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ok": False,
+            "state": "cancelled" if was_cancelled else "failed",
+            "harness": plan["target"].harness,
+            "model": plan["target"].model,
+            "effort": plan["target"].effort,
+            "workdir": str(plan["base_workdir"]),
+            "isolation": item_args.isolation,
+            "error_code": "cancelled" if was_cancelled else "batch_slot_exception",
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+        if run_id:
+            out["run_id"] = run_id
+        if label is not None:
+            out["id"] = label
+        return out
+
     def _run_slot(index: int, label: str | None, item_args: SimpleNamespace, plan: dict[str, Any]) -> dict[str, Any]:
         if cancel_event.is_set():
             return {
@@ -519,12 +644,19 @@ def _run_batch(args, registry, emit) -> int:
                 "error_code": "fail_fast_skipped",
                 "error": "skipped after earlier batch failure (--fail-fast)",
             }
-        _, rdir, _ = _create_prepared_run(plan, item_args, caller)
-        receipt = execute_run_dir(rdir, cancel_event=cancel_event)
-        bounded = apply_context_hygiene(receipt, max_response_chars=item_args.max_response_chars)
-        if label is not None:
-            bounded["id"] = label
-        return bounded
+        rid: str | None = None
+        try:
+            rid, rdir, _ = _create_prepared_run(plan, item_args, caller)
+            receipt = _execute_sync_run(rdir, cancel_event=cancel_event)
+            bounded = apply_context_hygiene(receipt, max_response_chars=item_args.max_response_chars)
+            if label is not None:
+                bounded["id"] = label
+            return bounded
+        except Exception as exc:
+            was_cancelled = cancel_event.is_set()
+            if args.fail_fast:
+                cancel_event.set()
+            return _slot_exception_receipt(label, item_args, plan, exc, run_id=rid, was_cancelled=was_cancelled)
 
     workers = min(args.max_concurrent, len(prepared_specs))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -546,7 +678,11 @@ def _run_batch(args, registry, emit) -> int:
             done, _ = wait_futures(pending, return_when=FIRST_COMPLETED)
             for fut in done:
                 idx = pending.pop(fut)
-                res = fut.result()
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    label, item_args, plan = prepared_specs[idx]
+                    res = _slot_exception_receipt(label, item_args, plan, exc)
                 results[idx] = res
                 if args.fail_fast and not res.get("ok"):
                     cancel_event.set()

@@ -43,6 +43,7 @@ class ReviewerProfile:
     registry: ReviewerHarnessRegistry | None = field(default=None, compare=False, repr=False)
     author_default: bool = False
     timeout_override: bool = field(default=False, compare=False, repr=False)
+    include_review_style: bool = field(default=False, compare=False, repr=False)
 
     def resolved_family(self) -> str:
         return canonical_family(self.family) or normalize_model_family(f"{self.profile_id} {self.model} {self.cli}") or "other"

@@ -64,27 +64,34 @@ def _permission(params, session, evaluator):
 
 def _reap(proc):
     # Closing stdin lets a cooperative server flush and exit with its real status.
-    proc.stdin.close()
+    with suppress(OSError):
+        proc.stdin.close()
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=_GRACE)
+    leader_already_exited = proc.poll() is not None
+    sent_signals: set[int] = set()
     # The leader may already have exited, leaving helpers in its process group.
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
+        if not leader_already_exited:
+            sent_signals.add(-int(signal.SIGTERM))
+    except (ProcessLookupError, PermissionError):
         return proc.wait()
     deadline = time.monotonic() + _GRACE
     while time.monotonic() < deadline:
         proc.poll()
         try:
             os.killpg(proc.pid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             break
         time.sleep(0.01)
     else:
-        with suppress(ProcessLookupError):
+        with suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
+            if not leader_already_exited:
+                sent_signals.add(-int(signal.SIGKILL))
     proc.wait()
-    return 0 if proc.returncode in (-signal.SIGTERM, -signal.SIGKILL) else proc.returncode
+    return 0 if (not leader_already_exited and proc.returncode in sent_signals) else proc.returncode
 
 
 class _Client:
@@ -240,8 +247,7 @@ class _Command:
         self.model = spec.get("model", "")
         self.env_allowlist = (*BASE_ENV, *spec.get("env_allowlist", ()))
 
-    def _launch(self, client, cwd, prompt, timeout, *, target=None, model=None, effort="",
-                env_allowlist=None, disable_dcp_config=False, extra_env=None, **policy):
+    def _build_env(self, *, env_allowlist=None, disable_dcp_config=False, extra_env=None, **policy):
         allowed = self.env_allowlist
         if env_allowlist is not None:
             allowed = set(allowed).intersection(env_allowlist)
@@ -253,6 +259,12 @@ class _Command:
             for k, v in extra_env.items():
                 if k and k not in blocked and isinstance(v, str):
                     env[k] = v
+        return env
+
+    def _launch(self, client, cwd, prompt, timeout, *, target=None, model=None, effort="",
+                env_allowlist=None, disable_dcp_config=False, extra_env=None, **policy):
+        env = self._build_env(env_allowlist=env_allowlist, disable_dcp_config=disable_dcp_config,
+                              extra_env=extra_env, **policy)
         values = dict(model=model or self.model, effort=effort, workdir=str(cwd),
                       mode=client.mode, timeout_sec=timeout)
         argv = [part.format_map(values) for part in self.template]
@@ -276,14 +288,20 @@ class ACPHeadlessRunner(_Command):
                                    clamp=clamp_permission, harness=self.name)
         started = time.monotonic()
         timeout = self.timeout_sec if timeout_sec is None else timeout_sec
-        evaluator = ACPPermissionEvaluator(grant.effective_permission, Path(workdir), allowed_paths or ())
+        eval_permission = (
+            "workspace_dev"
+            if force_sandbox and grant.effective_permission == "workspace_full"
+            else grant.effective_permission
+        )
+        evaluator = ACPPermissionEvaluator(eval_permission, Path(workdir), allowed_paths or ())
         if dry_run:
             values = dict(model=getattr(profile, "model", "") or model or self.model,
                           effort=getattr(profile, "effort", "") or effort,
-                          workdir=str(evaluator.workdir), mode=grant.effective_permission, timeout_sec=timeout)
+                          workdir=str(evaluator.workdir), mode=eval_permission, timeout_sec=timeout)
             argv = [part.format_map(values) for part in self.template]
+            env = self._build_env(**policy)
             return dict(ok=True, dry_run=True, argv=argv, cwd=str(evaluator.workdir),
-                        env_keys=sorted(self.env_allowlist), stdin_present=True, elapsed_s=0.0,
+                        env_keys=sorted(env.keys()), stdin_present=True, elapsed_s=0.0,
                         error=None, **asdict(grant))
         client = _Client(evaluator, timeout, cancel_event)
         if mode == "workspace_write" and grant.effective_permission == "workspace_dev":
@@ -325,7 +343,13 @@ class ACPHeadlessRunner(_Command):
                 result["error"] = f"ACP exit {client.returncode}"
         if grant.effective_permission != "readonly" and client.prompt_sent and not result["ok"]:
             result["uncertain"] = True
-        result.update(asdict(grant), permission_decisions=list(client.decisions))
+        decisions = list(client.decisions)
+        denied_actions = [
+            {"action": d["tool_kind"], "reason_code": d["reason_code"]}
+            for d in decisions
+            if d.get("decision") == "deny"
+        ]
+        result.update(asdict(grant), permission_decisions=decisions, denied_actions=denied_actions)
         result.update(returncode=client.returncode, elapsed_s=round(time.monotonic() - started, 2))
         return result
 

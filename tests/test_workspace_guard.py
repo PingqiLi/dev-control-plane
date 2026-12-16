@@ -595,7 +595,7 @@ def test_hook_install_preserves_codex_indices_never_touches_config_toml_and_doct
     assert by_host2["codex"]["status"] == "unchanged"
     assert by_host2["codex"]["index"] == 2
 
-    # A binary change updates task-watch while the trusted SessionStart stays byte-for-byte equivalent.
+    # A binary change updates managed commands in place while preserving Codex indices and matchers.
     res3 = install_hooks(
         hosts=["codex"],
         dcp_bin="/opt/dcp/bin/dcp",
@@ -605,7 +605,9 @@ def test_hook_install_preserves_codex_indices_never_touches_config_toml_and_doct
     assert res3["results"][0]["status"] == "updated"
     assert res3["results"][0]["index"] == 2
     hooks_after = json.loads(codex_hooks.read_text(encoding="utf-8"))["hooks"]
-    assert hooks_after["SessionStart"] == cdx_data["hooks"]["SessionStart"]
+    assert hooks_after["SessionStart"][:2] == [existing_codex_0, existing_codex_1]
+    assert hooks_after["SessionStart"][2]["matcher"] == cdx_data["hooks"]["SessionStart"][2]["matcher"]
+    assert hooks_after["SessionStart"][2]["hooks"][0]["command"].startswith("/opt/dcp/bin/dcp ")
     assert hooks_after["PreToolUse"][0]["hooks"][0]["command"].startswith("/opt/dcp/bin/dcp ")
 
     # Doctor reports untrusted Codex hook before user approves
@@ -1063,11 +1065,15 @@ def test_task_watch_install_inspect_uninstall_preserves_other_handlers(tmp_path,
         {"hooks": [other]}, {"matcher": "custom", "hooks": [other, existing]}]
     others = [other] if host == "antigravity" else [{"matcher": "Bash", "hooks": [other]}]
     path.write_text(json.dumps({group: {"SessionStart": sessions, event: others}}))
+    canonical_host = "claude-code" if host == "claude" else host
+    expected_existing = {"command": f"/new/dcp hook session-start --host {canonical_host}", "timeout": 29}
+    expected_sessions = [other, expected_existing] if host == "antigravity" else [
+        {"hooks": [other]}, {"matcher": "custom", "hooks": [other, expected_existing]}]
     for _ in range(2):
         assert cli_main(["hook", "install", "--hosts", host, flag, str(path), "--dcp-bin", "/new/dcp"]) == 0
         capsys.readouterr()
         config = json.loads(path.read_text())[group]
-        assert config["SessionStart"] == sessions
+        assert config["SessionStart"] == expected_sessions
         assert config[event][:-1] == others
         assert len(config[event]) == 2
     assert cli_main(["hook", "inspect", flag, str(path)]) == 0

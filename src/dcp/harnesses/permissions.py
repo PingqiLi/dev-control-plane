@@ -69,6 +69,22 @@ _DEV_PROGRAMS = {*_DEV_COMMANDS, "ruff", "mypy", "tox", "uvx", "poetry", "pip", 
                  "bun", "deno", "gcc", "clang", "cmake", "ninja", "gradle", "mvn", "dotnet",
                  "java", "ruby", "bundle", "rspec", "pwd", "echo", "printf", "grep", "sort", "uniq",
                  "cut", "diff", "test", "cd"}
+_DANGEROUS_ENV_VARS = frozenset({
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG", "LD_DYNAMIC_WEAK",
+    "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE",
+    "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+    "PERL5OPT", "PERL5LIB", "PERLLIB",
+    "RUBYOPT", "RUBYLIB",
+    "BASH_ENV", "ENV", "IFS", "ZDOTDIR", "SHELLOPTS", "PS4",
+    "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXTERNAL_DIFF",
+    "GIT_TEMPLATE_DIR", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_ASKPASS",
+    "GIT_DIR", "GIT_WORK_TREE",
+    "PATH", "CDPATH", "HOME",
+})
+_DANGEROUS_ENV_PREFIXES = ("DYLD_", "LD_")
+_GLUED_SHORT_OPTION_PATH = re.compile(r"^-[A-Za-z0-9]*([/~].*|\.\.(?:/.*)?)$")
+
 # Check the whole invocation too, including nested command strings and wrappers.
 _DANGEROUS = re.compile(
     r"(?<![\w.-])(?:sudo|doas|mkfs(?:\.\w+)?|dd|rm|shred|chmod|chown|shutdown|reboot)\b"
@@ -207,17 +223,43 @@ class ACPPermissionEvaluator:
                 segment.append(word)
         return True
 
+    def _safe_command_token(self, token: str) -> bool:
+        candidates = [token]
+        if "=" in token:
+            candidates.extend(token.split("="))
+        expanded: list[str] = []
+        for item in candidates:
+            if not item:
+                continue
+            expanded.append(item)
+            if item.startswith("-") and not item.startswith("--"):
+                if match := _GLUED_SHORT_OPTION_PATH.match(item):
+                    expanded.append(match.group(1))
+                elif len(item) > 2 and item[1].isalpha():
+                    expanded.append(item[2:])
+        for cand in expanded:
+            if _SECRET_PATH.search(cand) or ".." in Path(cand).parts:
+                return False
+            if cand.startswith(("/", "~")) and not Path(cand).expanduser().resolve().is_relative_to(self.workdir):
+                return False
+        return True
+
     def _safe_program(self, words: list[str]) -> bool:
         while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+            key, _, val = words[0].partition("=")
+            upper_key = key.upper()
+            if upper_key in _DANGEROUS_ENV_VARS or upper_key.startswith(_DANGEROUS_ENV_PREFIXES):
+                return False
+            if val:
+                val_parts = val.split(":") if "://" not in val else [val]
+                if not all(self._safe_command_token(part) for part in (val, *val_parts) if part):
+                    return False
             words = words[1:]
         if not words:
             return False
         program = Path(words[0]).name
         for word in words[1:]:
-            arg = word.partition("=")[2] if "=" in word else word
-            if _SECRET_PATH.search(arg) or ".." in Path(arg).parts:
-                return False
-            if arg.startswith(("/", "~")) and not Path(arg).expanduser().resolve().is_relative_to(self.workdir):
+            if not self._safe_command_token(word):
                 return False
         if self.permission == "workspace_full":
             return True

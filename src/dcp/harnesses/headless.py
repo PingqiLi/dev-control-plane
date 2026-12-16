@@ -4,6 +4,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -152,10 +153,14 @@ class AgyReviewerHarness:
                     json.dumps(AGY_READONLY_SETTINGS, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
+        wants_review_style = bool(
+            getattr(profile, "include_review_style", False)
+            or "<tasks_under_review>" in prompt
+        )
         effective_prompt = (
-            prompt
-            if schema is None or "<communication_style>" in prompt
-            else f"{prompt.rstrip()}\n\n{AGY_REVIEW_STYLE_PROMPT}\n"
+            f"{prompt.rstrip()}\n\n{AGY_REVIEW_STYLE_PROMPT}\n"
+            if schema is not None and wants_review_style and "<communication_style>" not in prompt
+            else prompt
         )
         cmd: list[str] = [binary, "--sandbox", "--disable-slash-commands"]
         if eff_settings is not None:
@@ -500,6 +505,7 @@ class HeadlessRunner:
             return {**_failure(f"{self.name}: {grant.effective_permission} unavailable"), **asdict(grant)}
         if json_schema is None:
             json_schema = self.schema
+        explicit_timeout = timeout_sec is not None
         timeout_sec = self.timeout_sec if timeout_sec is None else timeout_sec
         if not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
             raise ValueError("timeout_sec must be positive and finite")
@@ -508,6 +514,7 @@ class HeadlessRunner:
             effort=effort or "",
             binary=self.binary,
             timeout_sec=timeout_sec,
+            timeout_override=explicit_timeout,
             session_id=session_id or "",
             force_sandbox=bool(force_sandbox),
         )
@@ -533,6 +540,27 @@ class HeadlessRunner:
             if failure is not None:
                 result["ok"] = False
                 result["error_code"], result["error"] = failure
+        elif result.get("returncode") not in (None, 0) and (result.get("stdout_text") or result.get("stderr_text")):
+            normalized = normalize_harness_output(
+                self.name,
+                raw=result.get("raw_output", ""),
+                stdout_text=result.get("stdout_text", ""),
+                stderr_text=result.get("stderr_text", ""),
+                payload=result.get("payload"),
+            )
+            failure = normalized.pop("_failure", None)
+            for key in ("denied_actions", "usage", "session_id", "structured_output"):
+                if normalized.get(key) and not result.get(key):
+                    result[key] = normalized[key]
+            if normalized.get("response") and not result.get("response"):
+                result["response"] = normalized["response"]
+            if failure is not None and not result.get("error_code"):
+                fail_code, fail_msg = failure
+                result["error_code"] = fail_code
+                if fail_code == "tool_permission_denied" and (
+                    not result.get("error") or str(result.get("error")).startswith("exit ")
+                ):
+                    result["error"] = fail_msg
         if grant.effective_permission != "readonly" and result["ok"] and not result.get("session_id"):
             # Codex emits JSONL thread.started, while print-mode hosts return a JSON envelope.
             for line in result["stdout_text"].splitlines():
@@ -610,6 +638,150 @@ def _prepare_dry_run(
         }
 
 
+def _signal_popen(popen: Any, sig: int) -> None:
+    pid = getattr(popen, "pid", None)
+    if isinstance(pid, int) and pid > 1:
+        try:
+            os.killpg(pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            popen.kill()
+        else:
+            popen.terminate()
+    except Exception:
+        pass
+
+
+def _kill_popen_group(popen: Any, *, grace_sec: float = 0.2) -> None:
+    _signal_popen(popen, signal.SIGTERM)
+    pid = getattr(popen, "pid", None)
+    deadline = time.monotonic() + max(0.02, grace_sec)
+    if isinstance(pid, int) and pid > 1:
+        while time.monotonic() < deadline:
+            try:
+                popen.poll()
+            except Exception:
+                pass
+            try:
+                os.killpg(pid, 0)
+            except (ProcessLookupError, PermissionError, OSError):
+                break
+            time.sleep(0.01)
+        else:
+            _signal_popen(popen, signal.SIGKILL)
+        try:
+            popen.wait(timeout=1.0)
+        except Exception:
+            pass
+    else:
+        try:
+            popen.wait(timeout=max(0.05, grace_sec))
+        except Exception:
+            _signal_popen(popen, signal.SIGKILL)
+            try:
+                popen.wait(timeout=1.0)
+            except Exception:
+                pass
+
+
+def _close_popen_streams(popen: Any) -> None:
+    for stream_name in ("stdin", "stdout", "stderr"):
+        stream = getattr(popen, stream_name, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def _cancelled_result(started: float, *, stdout_text: str = "", stderr_text: str = "") -> dict[str, Any]:
+    return {
+        "ok": False,
+        "cancelled": True,
+        "elapsed_s": round(time.time() - started, 2),
+        "returncode": None,
+        "stdout_text": stdout_text,
+        "stderr_text": stderr_text,
+        "raw_output": "",
+        "payload": None,
+        "error": "cancelled",
+    }
+
+
+def _run_popen_invocation(
+    cmd: list[str],
+    *,
+    run_cwd: str,
+    run_env: dict[str, str] | None,
+    stdin_text: str | None,
+    hard_timeout: float,
+    terminate_after_sec: float | None,
+    profile_timeout_sec: float,
+    cancel_event: threading.Event | None,
+) -> tuple[str, str, int, bool]:
+    """Run subprocess via Popen in its own session, supporting cancellation and PGID cleanup."""
+    if cancel_event is not None and cancel_event.is_set():
+        return "", "", 0, True
+    popen_kwargs: dict[str, Any] = {
+        "cwd": run_cwd,
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "start_new_session": True,
+    }
+    if run_env is not None:
+        popen_kwargs["env"] = run_env
+    popen = subprocess.Popen(cmd, **popen_kwargs)
+    pending_stdin: str | None = stdin_text
+    stdout_text = ""
+    stderr_text = ""
+    returncode = 0
+    launched = time.monotonic()
+    deadline = launched + hard_timeout
+    terminate_at = launched + terminate_after_sec if terminate_after_sec is not None else None
+    timed_out = False
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _kill_popen_group(popen, grace_sec=0.2)
+                return stdout_text, stderr_text, 0, True
+            now = time.monotonic()
+            if terminate_at is not None and now >= terminate_at:
+                _signal_popen(popen, signal.SIGTERM)
+                timed_out = True
+                terminate_at = None
+            rem = (terminate_at if terminate_at is not None else deadline) - now
+            if rem <= 0:
+                _signal_popen(popen, signal.SIGKILL)
+                try:
+                    popen.communicate(timeout=2.0)
+                except Exception:
+                    pass
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=hard_timeout)
+            try:
+                chunk_in = pending_stdin
+                pending_stdin = None
+                wait_for = min(0.05, rem) if cancel_event is not None else rem
+                stdout_text, stderr_text = popen.communicate(input=chunk_in, timeout=wait_for)
+                returncode = popen.returncode
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if cancel_event is not None and cancel_event.is_set():
+            _kill_popen_group(popen, grace_sec=0.1)
+            return stdout_text, stderr_text, 0, True
+        if timed_out:
+            _signal_popen(popen, signal.SIGKILL)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=profile_timeout_sec)
+        return stdout_text, stderr_text, returncode, False
+    finally:
+        _close_popen_streams(popen)
+
+
 def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_event,
              strip_env_prefixes=(), strip_env_keys=frozenset(), strip_env_values=frozenset(), env_allowlist=None,
              disable_dcp_config=False, extra_env=None):
@@ -665,6 +837,8 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
         returncode = 0
         try:
             if invocation.request is not None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return _cancelled_result(started)
                 try:
                     stdout_text = invocation.request(run_env)
                 except (TimeoutError, URLError) as exc:
@@ -678,6 +852,7 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
                     "capture_output": True,
                     "timeout": hard_timeout,
                     "check": False,
+                    "start_new_session": True,
                 }
                 if run_env is not None:
                     run_kwargs["env"] = run_env
@@ -690,70 +865,18 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
                 stderr_text = proc.stderr or ""
                 returncode = proc.returncode
             else:
-                popen_kwargs: dict[str, Any] = {
-                    "cwd": run_cwd,
-                    "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                    "stdout": subprocess.PIPE,
-                    "stderr": subprocess.PIPE,
-                    "text": True,
-                }
-                if run_env is not None:
-                    popen_kwargs["env"] = run_env
-                popen = subprocess.Popen(cmd, **popen_kwargs)
-                pending_stdin: str | None = stdin_text
-                launched = time.monotonic()
-                deadline = launched + hard_timeout
-                terminate_at = launched + invocation.terminate_after_sec if invocation.terminate_after_sec is not None else None
-                timed_out = False
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        try:
-                            popen.terminate()
-                            popen.wait(timeout=3.0)
-                        except Exception:
-                            try:
-                                popen.kill()
-                                popen.wait(timeout=2.0)
-                            except Exception:
-                                pass
-                        return {
-                            "ok": False,
-                            "cancelled": True,
-                            "elapsed_s": round(time.time() - started, 2),
-                            "returncode": None,
-                            "stdout_text": stdout_text,
-                            "stderr_text": stderr_text,
-                            "raw_output": "",
-                            "payload": None,
-                            "error": "cancelled",
-                        }
-                    now = time.monotonic()
-                    if terminate_at is not None and now >= terminate_at:
-                        popen.terminate()
-                        timed_out = True
-                        terminate_at = None
-                    rem = (terminate_at if terminate_at is not None else deadline) - now
-                    if rem <= 0:
-                        try:
-                            popen.kill()
-                        except Exception:
-                            pass
-                        try:
-                            popen.communicate(timeout=2.0)
-                        except Exception:
-                            pass
-                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=hard_timeout)
-                    try:
-                        chunk_in = pending_stdin
-                        pending_stdin = None
-                        wait_for = min(0.25, rem) if cancel_event is not None else rem
-                        stdout_text, stderr_text = popen.communicate(input=chunk_in, timeout=wait_for)
-                        returncode = popen.returncode
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-                if timed_out:
-                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=profile.timeout_sec)
+                stdout_text, stderr_text, returncode, was_cancelled = _run_popen_invocation(
+                    cmd,
+                    run_cwd=run_cwd,
+                    run_env=run_env,
+                    stdin_text=stdin_text,
+                    hard_timeout=hard_timeout,
+                    terminate_after_sec=invocation.terminate_after_sec,
+                    profile_timeout_sec=profile.timeout_sec,
+                    cancel_event=cancel_event,
+                )
+                if was_cancelled:
+                    return _cancelled_result(started, stdout_text=stdout_text, stderr_text=stderr_text)
         except subprocess.TimeoutExpired as exc:
             return {
                 "ok": False,

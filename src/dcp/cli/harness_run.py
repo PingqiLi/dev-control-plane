@@ -6,6 +6,7 @@ from pathlib import Path
 from ..core.errors import ValidationError
 from ..core.harness_policy import EFFORTS, PERMISSIONS
 from ..harnesses.caller import detect_caller_context, resolve_agent_permission
+from ..harnesses.permissions import DEFAULT_MAX_PERMISSION
 from .errors import emit_error
 
 
@@ -40,6 +41,19 @@ def run(args, registry, emit):
         schema = json.loads(args.json_schema.expanduser().read_text(encoding="utf-8"))
         if not isinstance(schema, dict):
             raise ValidationError("--json-schema must contain a JSON object")
+    caller = detect_caller_context(os.environ, registry=registry)
+    explicit_ceiling = (
+        registry.explicit_ceilings.get(host.name)
+        if args.permission == "inherit"
+        else getattr(host.headless_run, "max_permission", DEFAULT_MAX_PERMISSION)
+    )
+    grant = resolve_agent_permission(
+        args.permission,
+        caller=caller,
+        explicit_ceiling=explicit_ceiling,
+        clamp=args.clamp_permission,
+        harness=host.name,
+    )
     run_kwargs = dict(
         prompt=prompt,
         workdir=workdir,
@@ -50,29 +64,24 @@ def run(args, registry, emit):
         timeout_sec=args.timeout,
         json_schema=schema,
         dry_run=args.dry_run,
+        permission=grant.effective_permission,
+        clamp_permission=args.clamp_permission,
+        ceiling_override=grant.ceiling,
+        disable_dcp_config=True,
+        extra_env={
+            "DCP_CALL_DEPTH": str(caller.depth + 1),
+            "DCP_CALLER_PERMISSION": grant.effective_permission,
+        },
     )
-    if args.permission == "inherit":
-        caller = detect_caller_context(os.environ, registry=registry)
-        grant = resolve_agent_permission(
-            "inherit",
-            caller=caller,
-            explicit_ceiling=registry.explicit_ceilings.get(host.name),
-            clamp=args.clamp_permission,
-            harness=host.name,
-        )
-        run_kwargs.update(
-            permission=grant.effective_permission,
-            clamp_permission=args.clamp_permission,
-            ceiling_override=grant.ceiling,
-            extra_env={
-                "DCP_CALL_DEPTH": str(caller.depth + 1),
-                "DCP_CALLER_PERMISSION": grant.effective_permission,
-            },
-        )
-    else:
-        run_kwargs.update(permission=args.permission, clamp_permission=args.clamp_permission)
     result = host.headless_run.run(**run_kwargs)
-    receipt = {"harness": host.name, **result}
+    receipt = {
+        "harness": host.name,
+        **result,
+        "requested_permission": grant.requested_permission,
+        "effective_permission": grant.effective_permission,
+        "ceiling": grant.ceiling,
+        "clamped": grant.clamped,
+    }
     if not result["ok"]:
         code = "uncertain" if result.get("uncertain") else (result.get("error_code") or "harness_run_failed")
         return emit_error(code, result["error"], details=receipt)

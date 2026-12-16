@@ -203,10 +203,87 @@ def prepare_isolation(
     }
 
 
-def collect_worktree_summary(run_dir: Path, meta: dict[str, Any]) -> dict[str, Any] | None:
+def cleanup_isolation(run_dir: Path, iso_info: dict[str, Any]) -> None:
+    """Best-effort rollback of a newly prepared scratch dir or Git worktree/branch on launch failure."""
+    if iso_info.get("owns_workdir") and iso_info.get("isolation") == "worktree":
+        raw_repo = iso_info.get("repo_root")
+        raw_wt = iso_info.get("workdir")
+        branch = iso_info.get("worktree_branch")
+        repo_root = Path(raw_repo) if isinstance(raw_repo, str) and raw_repo.strip() else None
+        wt_path = Path(raw_wt) if isinstance(raw_wt, str) and raw_wt.strip() else None
+        if repo_root is not None and repo_root.is_dir() and wt_path is not None and wt_path.exists():
+            _git_run(repo_root, "worktree", "remove", "--force", str(wt_path), timeout=30.0)
+        if repo_root is not None and repo_root.is_dir() and isinstance(branch, str) and branch.strip():
+            _git_run(repo_root, "branch", "-D", branch, timeout=15.0)
+    shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _untracked_diff_and_stat(
+    wt_path: Path,
+    untracked_files: list[str],
+    budget_bytes: int,
+) -> tuple[list[str], list[str]]:
+    """Collect unified diffs and stat lines for untracked worktree files within budget_bytes."""
+    patch_parts: list[str] = []
+    stat_lines: list[str] = []
+    used = 0
+    truncated = False
+    for rel in sorted(untracked_files):
+        fpath = wt_path / rel
+        try:
+            if not fpath.is_file():
+                continue
+            fsize = fpath.stat().st_size
+        except OSError:
+            continue
+        if fsize == 0:
+            stat_lines.append(f" {rel} | 0 (new untracked file)")
+            chunk = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
+            chunk_len = len(chunk.encode("utf-8", errors="replace"))
+            if not truncated:
+                if used + chunk_len <= budget_bytes:
+                    patch_parts.append(chunk)
+                    used += chunk_len
+                else:
+                    truncated = True
+            continue
+        if fsize > _MAX_DIFF_BYTES:
+            stat_lines.append(f" {rel} | {fsize} bytes (untracked, omitted > 2 MiB)")
+            note = f"diff --git a/{rel} b/{rel}\n# [untracked file omitted: {fsize} bytes exceeds 2 MiB]\n"
+            if not truncated and used + len(note.encode("utf-8", errors="replace")) <= budget_bytes:
+                patch_parts.append(note)
+                used += len(note.encode("utf-8", errors="replace"))
+            continue
+        st_proc = _git_run(wt_path, "diff", "--no-index", "--stat", "--", "/dev/null", rel, timeout=10.0)
+        if st_proc.returncode in (0, 1) and st_proc.stdout.strip():
+            first_line = st_proc.stdout.splitlines()[0]
+            stat_lines.append(first_line)
+        else:
+            stat_lines.append(f" {rel} | (untracked)")
+        if not truncated:
+            d_proc = _git_run(wt_path, "diff", "--no-index", "--", "/dev/null", rel, timeout=10.0)
+            if d_proc.returncode in (0, 1) and d_proc.stdout:
+                encoded = d_proc.stdout.encode("utf-8", errors="replace")
+                if used + len(encoded) > budget_bytes:
+                    remain = max(0, budget_bytes - used)
+                    if remain > 0:
+                        patch_parts.append(encoded[:remain].decode("utf-8", errors="ignore"))
+                    patch_parts.append("\n# [diff truncated at 2 MiB]\n")
+                    used = budget_bytes
+                    truncated = True
+                else:
+                    patch_parts.append(d_proc.stdout)
+                    used += len(encoded)
+    return patch_parts, stat_lines
+
+
+def collect_worktree_summary(run_dir: Path, meta: dict[str, Any], *, write_patch: bool = True) -> dict[str, Any] | None:
     if meta.get("isolation") != "worktree":
         return None
-    wt_path = Path(meta["workdir"])
+    raw_wt = meta.get("workdir")
+    if not isinstance(raw_wt, str) or not raw_wt.strip():
+        return None
+    wt_path = Path(raw_wt)
     base_sha = str(meta.get("base_sha") or "")
     if not wt_path.is_dir() or not base_sha:
         return None
@@ -214,15 +291,21 @@ def collect_worktree_summary(run_dir: Path, meta: dict[str, Any]) -> dict[str, A
     head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else base_sha
     count_proc = _git_run(wt_path, "rev-list", "--count", f"{base_sha}..{head_sha}")
     committed_count = int(count_proc.stdout.strip()) if count_proc.returncode == 0 and count_proc.stdout.strip().isdigit() else 0
-    porcelain = _git_run(wt_path, "status", "--porcelain")
+    porcelain = _git_run(wt_path, "-c", "core.quotepath=false", "status", "--porcelain", "-uall")
     dirty_lines = [line for line in porcelain.stdout.splitlines() if line.strip()] if porcelain.returncode == 0 else []
     dirty_files: set[str] = set()
+    untracked_files: list[str] = []
     for line in dirty_lines:
+        status_code = line[:2]
         entry = line[3:].strip()
         if " -> " in entry:
             entry = entry.split(" -> ", 1)[1].strip()
+        if len(entry) >= 2 and entry[0] == '"' and entry[-1] == '"':
+            entry = entry[1:-1]
         if entry:
             dirty_files.add(entry)
+            if status_code == "??":
+                untracked_files.append(entry)
     committed_diff = _git_run(wt_path, "diff", "--name-only", base_sha, head_sha)
     committed_files = {
         line.strip() for line in committed_diff.stdout.splitlines() if line.strip()
@@ -231,13 +314,26 @@ def collect_worktree_summary(run_dir: Path, meta: dict[str, Any]) -> dict[str, A
     stat_proc = _git_run(wt_path, "diff", "--stat", base_sha)
     diff_stat = stat_proc.stdout.strip() if stat_proc.returncode == 0 else ""
     diff_file: str | None = None
+    patch_text = ""
     if changed_files:
         patch_proc = _git_run(wt_path, "diff", base_sha, timeout=20.0)
         patch_text = patch_proc.stdout if patch_proc.returncode == 0 else ""
-        if patch_text:
-            encoded = patch_text.encode("utf-8", errors="replace")
-            if len(encoded) > _MAX_DIFF_BYTES:
-                patch_text = encoded[:_MAX_DIFF_BYTES].decode("utf-8", errors="ignore") + "\n# [diff truncated at 2 MiB]\n"
+        encoded_tracked = patch_text.encode("utf-8", errors="replace")
+        already_truncated = len(encoded_tracked) > _MAX_DIFF_BYTES
+        if already_truncated:
+            patch_text = encoded_tracked[:_MAX_DIFF_BYTES].decode("utf-8", errors="ignore") + "\n# [diff truncated at 2 MiB]\n"
+        if untracked_files:
+            remaining_budget = 0 if already_truncated else max(0, _MAX_DIFF_BYTES - len(encoded_tracked))
+            untracked_patches, untracked_stats = _untracked_diff_and_stat(
+                wt_path, untracked_files, remaining_budget
+            )
+            if untracked_stats:
+                extra_stat = "\n".join(untracked_stats)
+                diff_stat = f"{diff_stat}\n{extra_stat}" if diff_stat else extra_stat
+            if untracked_patches:
+                sep = "\n" if patch_text and not patch_text.endswith("\n") else ""
+                patch_text = patch_text + sep + "".join(untracked_patches)
+        if patch_text and write_patch:
             diff_path = run_dir / "diff.patch"
             _atomic_write_text(diff_path, patch_text)
             diff_file = str(diff_path)
@@ -323,10 +419,6 @@ def create_run_record(
 def finalize_run(run_dir: Path, receipt: dict[str, Any]) -> dict[str, Any]:
     """Persist response.txt, worktree summary, receipt.json and terminal meta.json."""
     meta = read_meta(run_dir) or {}
-    response = receipt.get("response")
-    if isinstance(response, str) and response:
-        _atomic_write_text(run_dir / "response.txt", response)
-    wt_summary = collect_worktree_summary(run_dir, meta)
     final_state = receipt.get("state")
     if final_state not in TERMINAL_RUN_STATES:
         if receipt.get("cancelled"):
@@ -337,29 +429,41 @@ def finalize_run(run_dir: Path, receipt: dict[str, Any]) -> dict[str, Any]:
             final_state = "succeeded"
         else:
             final_state = "failed"
-    now = time.time()
-    final_receipt = dict(receipt)
-    final_receipt["run_id"] = meta.get("run_id") or run_dir.name
-    final_receipt["state"] = final_state
-    final_receipt["isolation"] = meta.get("isolation", "none")
-    if wt_summary is not None:
-        final_receipt["worktree"] = wt_summary
-    final_receipt["artifacts"] = artifact_paths(run_dir)
     with _run_lock(run_dir):
         current = read_meta(run_dir) or meta
-        # Preserve an explicit cancel if cancel_run already finalized this run.
-        if current.get("state") == "cancelled" and final_state != "cancelled":
-            final_state = "cancelled"
-            final_receipt["state"] = "cancelled"
+        current_state = current.get("state")
+        if current_state in TERMINAL_RUN_STATES:
+            existing_receipt = read_receipt(run_dir)
+            if existing_receipt is not None and current_state != final_state:
+                return existing_receipt
+            if current_state == "cancelled" and final_state != "cancelled":
+                final_state = "cancelled"
+        response = receipt.get("response")
+        if isinstance(response, str) and response:
+            _atomic_write_text(run_dir / "response.txt", response)
+        wt_summary = collect_worktree_summary(run_dir, current)
+        now = time.time()
+        final_receipt = dict(receipt)
+        final_receipt["run_id"] = current.get("run_id") or run_dir.name
+        final_receipt["state"] = final_state
+        final_receipt["isolation"] = current.get("isolation", "none")
+        if final_state == "cancelled" and not final_receipt.get("error_code"):
             final_receipt["ok"] = False
-            final_receipt["error_code"] = final_receipt.get("error_code") or "cancelled"
+            final_receipt["error_code"] = "cancelled"
             final_receipt["error"] = final_receipt.get("error") or "cancelled"
+        if wt_summary is not None:
+            final_receipt["worktree"] = wt_summary
+        final_receipt["artifacts"] = artifact_paths(run_dir)
         _atomic_write_json(run_dir / "receipt.json", final_receipt)
         updated = {
             **current,
             "state": final_state,
             "finished_at": current.get("finished_at") or now,
             "updated_at": now,
+            "harness": final_receipt.get("harness") or current.get("harness"),
+            "model": final_receipt.get("model") if final_receipt.get("model") is not None else current.get("model"),
+            "effort": final_receipt.get("effort") if final_receipt.get("effort") is not None else current.get("effort"),
+            "target_source": final_receipt.get("target_source") or current.get("target_source"),
             "session_id": final_receipt.get("session_id") or current.get("session_id"),
             "ok": bool(final_receipt.get("ok")),
             "error_code": final_receipt.get("error_code"),
@@ -468,6 +572,10 @@ def reconcile_run(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any] | None]
             {
                 "state": state,
                 "finished_at": meta.get("finished_at") or time.time(),
+                "harness": receipt.get("harness") or meta.get("harness"),
+                "model": receipt.get("model") if receipt.get("model") is not None else meta.get("model"),
+                "effort": receipt.get("effort") if receipt.get("effort") is not None else meta.get("effort"),
+                "target_source": receipt.get("target_source") or meta.get("target_source"),
                 "session_id": receipt.get("session_id") or meta.get("session_id"),
                 "ok": bool(receipt.get("ok")),
                 "error_code": receipt.get("error_code"),
@@ -675,8 +783,18 @@ def cancel_run(run_id: str, *, root: Path | None = None, grace_sec: float = 2.5)
             signaled = True
         except (ProcessLookupError, PermissionError):
             pass
+        if signaled:
+            deadline = time.monotonic() + max(0.05, grace_sec)
+            while time.monotonic() < deadline and _pid_alive(pid):
+                time.sleep(0.05)
+            if _pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed = True
+                except (ProcessLookupError, PermissionError):
+                    pass
 
-    finalize_run(
+    settled = finalize_run(
         rdir,
         {
             "ok": False,
@@ -703,18 +821,23 @@ def cancel_run(run_id: str, *, root: Path | None = None, grace_sec: float = 2.5)
             "error": "cancelled by user",
         },
     )
+    actual_state = settled.get("state") or "cancelled"
     return {
         "run_id": rid,
-        "state": "cancelled",
-        "already_terminal": False,
+        "state": actual_state,
+        "already_terminal": actual_state != "cancelled",
         "signaled": signaled,
         "force_killed": killed,
     }
 
 
 def _worktree_has_unmerged_or_dirty(meta: dict[str, Any]) -> bool:
-    wt_path = Path(meta.get("workdir") or "")
-    repo_root = Path(meta.get("repo_root") or "")
+    raw_wt = meta.get("workdir")
+    raw_repo = meta.get("repo_root")
+    if not isinstance(raw_wt, str) or not raw_wt.strip():
+        return False
+    wt_path = Path(raw_wt)
+    repo_root = Path(raw_repo) if isinstance(raw_repo, str) and raw_repo.strip() else None
     base_sha = str(meta.get("base_sha") or "")
     if not wt_path.is_dir():
         return False
@@ -726,6 +849,8 @@ def _worktree_has_unmerged_or_dirty(meta: dict[str, Any]) -> bool:
         return True
     head_sha = head.stdout.strip()
     if base_sha and head_sha != base_sha:
+        if repo_root is None or not repo_root.is_dir():
+            return True
         # Check if commits are already merged into repo_root HEAD.
         merged = _git_run(repo_root, "merge-base", "--is-ancestor", head_sha, "HEAD")
         if merged.returncode != 0:
@@ -756,12 +881,20 @@ def gc_runs(
         except (ValidationError, OSError):
             continue
 
-    # Protect any workdir still referenced by an active run.
-    active_workdirs = {
-        meta.get("workdir")
-        for _, meta in all_metas.values()
-        if meta.get("state") == "running" and meta.get("workdir")
-    }
+    # Protect any workdir still referenced by an active run or a run within the retention window.
+    active_workdirs: set[str] = set()
+    retained_workdirs: set[str] = set()
+    for _, meta in all_metas.values():
+        raw_wd = meta.get("workdir")
+        if not isinstance(raw_wd, str) or not raw_wd.strip():
+            continue
+        norm_wd = os.path.normpath(raw_wd)
+        if meta.get("state") == "running":
+            active_workdirs.add(norm_wd)
+            continue
+        ts = float(meta.get("finished_at") or meta.get("updated_at") or meta.get("created_at") or 0.0)
+        if not remove_all and ts > cutoff:
+            retained_workdirs.add(norm_wd)
 
     removed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -773,8 +906,13 @@ def gc_runs(
         if not remove_all and ts > cutoff:
             skipped.append({"run_id": rid, "reason": "within_retention_window"})
             continue
-        if meta.get("owns_workdir") and meta.get("workdir") in active_workdirs:
+        raw_wd = meta.get("workdir")
+        norm_wd = os.path.normpath(raw_wd) if isinstance(raw_wd, str) and raw_wd.strip() else ""
+        if meta.get("owns_workdir") and norm_wd and norm_wd in active_workdirs:
             skipped.append({"run_id": rid, "reason": "workdir_in_use_by_active_run"})
+            continue
+        if meta.get("owns_workdir") and norm_wd and norm_wd in retained_workdirs:
+            skipped.append({"run_id": rid, "reason": "workdir_in_use_by_retained_run"})
             continue
         if meta.get("isolation") == "worktree" and meta.get("owns_workdir") and not force:
             if _worktree_has_unmerged_or_dirty(meta):
@@ -784,13 +922,14 @@ def gc_runs(
         entry = {"run_id": rid, "isolation": meta.get("isolation", "none"), "workdir": meta.get("workdir")}
         if not dry_run:
             if meta.get("isolation") == "worktree" and meta.get("owns_workdir"):
-                repo_root = Path(meta.get("repo_root") or "")
-                wt_path = Path(meta.get("workdir") or "")
+                raw_repo = meta.get("repo_root")
+                repo_root = Path(raw_repo) if isinstance(raw_repo, str) and raw_repo.strip() else None
+                wt_path = Path(raw_wd) if isinstance(raw_wd, str) and raw_wd.strip() else None
                 branch = meta.get("worktree_branch")
-                if repo_root.is_dir() and wt_path.exists():
+                if repo_root is not None and repo_root.is_dir() and wt_path is not None and wt_path.exists():
                     _git_run(repo_root, "worktree", "remove", "--force", str(wt_path), timeout=30.0)
-                if repo_root.is_dir() and branch:
-                    _git_run(repo_root, "branch", "-D", str(branch), timeout=15.0)
+                if repo_root is not None and repo_root.is_dir() and isinstance(branch, str) and branch.strip():
+                    _git_run(repo_root, "branch", "-D", branch, timeout=15.0)
             shutil.rmtree(rdir, ignore_errors=True)
         removed.append(entry)
     return {"dry_run": dry_run, "removed": removed, "skipped": skipped}

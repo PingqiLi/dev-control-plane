@@ -153,6 +153,13 @@ def record_relay_delivery(
             state["relay_refs"] = relay_refs
         else:
             state.pop("relay_refs", None)
+        requeue = state.get("requeue")
+        if isinstance(requeue, list) and message_id in requeue:
+            remaining_requeue = [mid for mid in requeue if mid != message_id]
+            if remaining_requeue:
+                state["requeue"] = remaining_requeue
+            else:
+                state.pop("requeue", None)
         _write_json(directory, name, state)
         return True
 
@@ -171,6 +178,8 @@ def clear_relay_delivery(project: str, host: str, thread: str, message_id: str) 
     def update(directory: int) -> bool:
         state = _read_json(directory, name, cache=True)
         changed = False
+        cleared_relay = False
+        remaining: list[Any] = []
         seen = state.get("seen")
         if isinstance(seen, dict) and message_id in seen:
             flags = seen.get(message_id)
@@ -181,6 +190,7 @@ def clear_relay_delivery(project: str, host: str, thread: str, message_id: str) 
                 else:
                     seen.pop(message_id, None)
                 state["seen"] = seen
+                cleared_relay = True
                 changed = True
         relay_refs = state.get("relay_refs")
         if isinstance(relay_refs, dict) and message_id in relay_refs:
@@ -192,6 +202,15 @@ def clear_relay_delivery(project: str, host: str, thread: str, message_id: str) 
             changed = True
         if not changed:
             return False
+        if cleared_relay and "pre" not in remaining:
+            raw_requeue = state.get("requeue")
+            requeue = (
+                [mid for mid in raw_requeue if isinstance(mid, str) and mid != message_id]
+                if isinstance(raw_requeue, list)
+                else []
+            )
+            requeue.append(message_id)
+            state["requeue"] = requeue[-CACHE_LIMIT:]
         _write_json(directory, name, state)
         return True
 
@@ -275,7 +294,7 @@ def mark_session_dirty(
         _write_json(
             directory,
             name,
-            {"version": version, "updated_at": ts, "projects": projects},
+            {"version": version, "dirty": True, "updated_at": ts, "projects": projects},
         )
         return version
 
@@ -303,10 +322,12 @@ def read_session_dirty(
     def read(directory: int) -> tuple[int, tuple[str, ...]]:
         state = _read_json(directory, name, cache=True)
         version = state.get("version", 0)
+        is_dirty = state.get("dirty", True) is not False
         updated = state.get("updated_at")
         projects = _active_projects(state.get("projects"), ts)
         if (
-            type(version) is not int
+            not is_dirty
+            or type(version) is not int
             or version <= 0
             or not isinstance(updated, (int, float))
             or ts - float(updated) > _DIRTY_TTL_SECONDS
@@ -338,9 +359,13 @@ def clear_session_dirty(
 
     def update(directory: int) -> bool:
         state = _read_json(directory, name, cache=True)
-        if state.get("version") != expected_version:
+        if state.get("version") != expected_version or state.get("dirty") is False:
             return False
-        _write_json(directory, name, {"version": 0, "cleared_at": ts, "projects": {}})
+        _write_json(
+            directory,
+            name,
+            {"version": expected_version, "dirty": False, "cleared_at": ts, "projects": {}},
+        )
         return True
 
     return bool(_retry_locked(path, update))
@@ -371,10 +396,12 @@ def inspect_hook_shortcut(
     def inspect(directory: int) -> tuple[bool, int, tuple[str, ...]]:
         dirty = _read_json(directory, dirty_file, cache=True)
         version = dirty.get("version", 0)
+        is_dirty = dirty.get("dirty", True) is not False
         dirty_updated = dirty.get("updated_at")
         projects = _active_projects(dirty.get("projects"), ts)
         if (
-            type(version) is int
+            is_dirty
+            and type(version) is int
             and version > 0
             and isinstance(dirty_updated, (int, float))
             and ts - float(dirty_updated) <= _DIRTY_TTL_SECONDS

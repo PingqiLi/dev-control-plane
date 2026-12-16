@@ -22,6 +22,11 @@ from .protocol import (
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _CODEX_DESKTOP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+_SESSION_SCAN_LIMIT = 4096
+_DCP_NOTICE_ID_BYTES = re.compile(rb"dcp msg read --project [A-Za-z0-9_.-]+ --id ([A-Za-z0-9_.-]+)")
+_UNRELATED_AGY_TURN_TYPES = frozenset({
+    "USER_INPUT", "SYSTEM_MESSAGE", "TOOL_CALL", "TOOL_RESULT", "TOOL_USE", "COMMAND_STATUS",
+})
 
 
 def _uuid(value: Any) -> str | None:
@@ -222,6 +227,37 @@ def _invoke(argv: list[str], timeout: float, *, env=None) -> tuple[WakeAttemptRe
     ), proc.stdout
 
 
+def _read_tail_lines(
+    path: Path,
+    *,
+    initial_window: int = 256 * 1024,
+    max_window: int = 8 * 1024 * 1024,
+) -> list[bytes]:
+    """Read a bounded tail of complete lines, expanding if the final line exceeds initial_window."""
+    try:
+        with path.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            if end <= 0:
+                return []
+            window = initial_window
+            while True:
+                start = max(0, end - window)
+                stream.seek(start)
+                chunk = stream.read(end - start)
+                if start == 0:
+                    return [line for line in chunk.splitlines() if line]
+                nl = chunk.find(b"\n")
+                if nl >= 0:
+                    lines = [line for line in chunk[nl + 1:].splitlines() if line]
+                    if lines:
+                        return lines
+                if window >= max_window:
+                    return []
+                window = min(window * 4, max_window)
+    except OSError:
+        return []
+
+
 def _new_steps(
     path: Path,
     after_ts: float,
@@ -230,14 +266,8 @@ def _new_steps(
     same_second_marker=None,
 ) -> Iterator[tuple[dict[str, Any], bytes]]:
     """Read a bounded suffix. Ignore incomplete lines and records without a comparable timestamp."""
-    try:
-        with path.open("rb") as stream:
-            end = stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, end - 256 * 1024))
-            if stream.tell():
-                stream.readline(256 * 1024)
-            lines = stream.read(256 * 1024).splitlines()
-    except OSError:
+    lines = _read_tail_lines(path)
+    if not lines:
         return
     floor_after = math.floor(after_ts)
     pending = []
@@ -347,10 +377,27 @@ class AntigravityAdapter:
             / ".system_generated/logs/transcript.jsonl"
         )
         marker = msg_id.encode() if msg_id else None
-        return any(
-            step.get("type") == "PLANNER_RESPONSE" or bool(marker and marker in raw)
-            for step, raw in _new_steps(path, after_ts, allow_same_second_for_bytes=marker)
+        marker_rx = (
+            re.compile(rb"(?<![A-Za-z0-9_.-])" + re.escape(marker) + rb"(?![A-Za-z0-9_.-])")
+            if marker
+            else None
         )
+        unrelated_turn = False
+        fallback_planner_seen = False
+        for step, raw in _new_steps(path, after_ts, allow_same_second_for_bytes=marker):
+            if marker_rx is not None and marker_rx.search(raw):
+                return True
+            if marker is not None:
+                notice_ids = _DCP_NOTICE_ID_BYTES.findall(raw)
+                if notice_ids and marker not in notice_ids:
+                    unrelated_turn = True
+                    continue
+                if step.get("type") in _UNRELATED_AGY_TURN_TYPES:
+                    unrelated_turn = True
+                    continue
+            if step.get("type") == "PLANNER_RESPONSE" and not unrelated_turn:
+                fallback_planner_seen = True
+        return fallback_planner_seen
 
     def owns_local_session(self, target_thread: str) -> bool:
         thread = _uuid(target_thread)
@@ -385,10 +432,11 @@ def _session_files(thread: str, after_ts: float | None = None) -> Iterator[Path]
         return
     home = _codex_home()
     seen: set[Path] = set()
+    mtime_floor = math.floor(after_ts) if after_ts is not None else None
     current = state_rollout_path(home, thread)
     if current is not None and (after_ts is None or current.parent.name != "archived_sessions"):
         try:
-            if after_ts is None or current.stat().st_mtime >= after_ts:
+            if mtime_floor is None or current.stat().st_mtime >= mtime_floor:
                 seen.add(current.resolve())
                 yield current
         except OSError:
@@ -413,14 +461,14 @@ def _session_files(thread: str, after_ts: float | None = None) -> Iterator[Path]
         matches: list[tuple[float, Path]] = []
         try:
             with os.scandir(directory) as entries:
-                for entry in islice(entries, 512):
+                for entry in islice(entries, _SESSION_SCAN_LIMIT):
                     if not (is_thread_rollout_name(entry.name, thread) and entry.is_file(follow_symlinks=False)):
                         continue
                     try:
                         mtime = entry.stat().st_mtime
                     except OSError:
                         continue
-                    if after_ts is None or mtime >= after_ts:
+                    if mtime_floor is None or mtime >= mtime_floor:
                         matches.append((mtime, Path(entry.path)))
         except OSError:
             continue
@@ -532,7 +580,8 @@ class CodexAdapter:
             if allow_headless_resume and idle:
                 # A resume already carries the prompt. Queueing it first would deliver twice.
                 result, stdout = _invoke(
-                    [binary, "exec", "resume", "--json", thread, prompt], timeout_seconds
+                    [binary, "exec", "resume", "--json", "--skip-git-repo-check", thread, prompt],
+                    timeout_seconds,
                 )
                 if result.outcome != "wake_enqueued":
                     return result
@@ -715,7 +764,7 @@ class ClaudeAdapter(GenericHarnessAdapter):
         root = Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
         try:
             with os.scandir(root / "projects") as projects:
-                for project in islice(projects, 512):
+                for project in islice(projects, _SESSION_SCAN_LIMIT):
                     try:
                         if project.is_dir(follow_symlinks=False) and (Path(project.path) / f"{thread}.jsonl").is_file():
                             return True

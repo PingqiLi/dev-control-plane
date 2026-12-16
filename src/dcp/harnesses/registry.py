@@ -196,7 +196,14 @@ class _RunDefaults:
             options["permission"] = grant.effective_permission
             if "mode" in options:
                 options["mode"] = grant.effective_permission
-        return self.runner.run(**{**self.defaults, **options})
+        merged = dict(self.defaults)
+        for key, value in options.items():
+            if value is None and key in merged and merged[key] is not None:
+                continue
+            if key == "model" and value == "" and merged.get("model"):
+                continue
+            merged[key] = value
+        return self.runner.run(**merged)
 
     def __getattr__(self, name):
         return getattr(self.runner, name)

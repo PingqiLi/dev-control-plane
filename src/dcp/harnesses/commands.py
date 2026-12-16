@@ -102,12 +102,20 @@ class WorkspaceInvocation(CommandInvocation):
             settings.write_text(json.dumps(AGY_WORKSPACE_DEV_SETTINGS, indent=2), encoding="utf-8")
             values["settings_path"] = str(settings)
         argv = super()._argv(values)
+        if self.name == "codex" and workdir is not None:
+            in_git_repo = any((p / ".git").exists() for p in (workdir, *workdir.parents))
+            if not in_git_repo and "--skip-git-repo-check" not in argv:
+                insert_at = argv.index("-C") if "-C" in argv else len(argv) - 1
+                argv.insert(insert_at, "--skip-git-repo-check")
         if force_sandbox:
             if self.name == "antigravity" and "--sandbox" not in argv:
                 insert_at = argv.index("--disable-slash-commands") if "--disable-slash-commands" in argv else 1
                 argv.insert(insert_at, "--sandbox")
             elif self.name == "codex" and "danger-full-access" in argv:
                 argv[argv.index("danger-full-access")] = "workspace-write"
+            elif self.name == "claude-code" and "bypassPermissions" in argv:
+                idx = argv.index("bypassPermissions")
+                argv[idx:idx + 1] = ["acceptEdits", "--allowedTools", "Read,Edit,Write,Grep,Glob,Bash"]
         options = ["--model", values["model"]] if values["model"] else []
         if values["effort"]:
             if self.name == "codex":

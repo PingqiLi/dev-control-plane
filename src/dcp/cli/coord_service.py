@@ -94,8 +94,14 @@ def setup_antigravity_sidecar(
         return True
 
     def set_enabled(data):
-        sidecars = data.setdefault("sidecars", {})
-        settings = sidecars.setdefault(SIDECAR_NAME, {})
+        sidecars = data.get("sidecars")
+        if not isinstance(sidecars, dict):
+            sidecars = {}
+            data["sidecars"] = sidecars
+        settings = sidecars.get(SIDECAR_NAME)
+        if not isinstance(settings, dict):
+            settings = {}
+            sidecars[SIDECAR_NAME] = settings
         if settings.get("enabled") is enable:
             return False
         settings["enabled"] = enable
@@ -126,7 +132,8 @@ def install_service(*, backend="auto", uninstall=False, dry_run=False, enable=Tr
             return dict(result, dry_run=True)
         if uninstall:
             def remove_entry(data):
-                return data.get("sidecars", {}).pop(SIDECAR_NAME, None) is not None
+                sidecars = data.get("sidecars")
+                return isinstance(sidecars, dict) and sidecars.pop(SIDECAR_NAME, None) is not None
 
             changed = config.exists() and _update_config(config, remove_entry)
             existed = path.exists()
