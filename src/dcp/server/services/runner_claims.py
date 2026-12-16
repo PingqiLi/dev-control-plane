@@ -53,6 +53,8 @@ def build_runner_run_spec(
         commit_sha=commit_sha,
         changed_files=tuple(p.get("changed_files", ())),
         mode=str(p.get("mode", "targeted")),
+        targeted_nodeids=tuple(p.get("targeted_nodeids") or ()),
+        targeted_lane=p.get("targeted_lane"),
     )
 
 

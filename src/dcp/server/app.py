@@ -65,9 +65,11 @@ from .routers import (
     UiRouterMixin,
 )
 from ..core.service_presence import has_standalone_worker
+from ..core.test_failures import TestFailureStore
 from ..pipeline.review_policy import pre_land_config
 from .routers.notify import NotifyRouterMixin
 from .routers.settings import SettingsRouterMixin
+from .routers.test_failures import TestFailuresRouterMixin
 from .lifecycle import ShutdownController
 from .observability import RuntimeMetrics, dispatch_observed
 from .shadow_review import ShadowReviews
@@ -87,6 +89,7 @@ class ControlPlaneApp(
     CoordinationRouterMixin,
     PatrolRouterMixin,
     NotifyRouterMixin,
+    TestFailuresRouterMixin,
     UiRouterMixin,
 ):
     """Core application wiring StateDB, OperationEngine, TaskBoard, Workspaces, GitHub & Plugins."""
@@ -129,6 +132,7 @@ class ControlPlaneApp(
             capacity_gate=capacity_gate,
         )
         self.verifier = VerificationService(db, self.workspaces, docker_executor=docker_exec, capacity_gate=capacity_gate)
+        self.test_failures = TestFailureStore(db)
         self.wakes = WakeOutbox(db)
         self.notifications = OperatorNotificationOutbox(db)
         self.schedules = ScheduleStore(db)
@@ -204,6 +208,10 @@ class ControlPlaneApp(
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/events$"), self._handle_enqueue_event),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/webhooks/github$"), self._handle_github_webhook),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/verify$"), self._handle_verify),
+            Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/test-failures$"), self._handle_list_test_failures),
+            Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/test-failures/rerun$"), self._handle_rerun_test_failures),
+            Route("GET", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/test-failures/(?P<case_id>[^/]+)$"), self._handle_get_test_failure),
+            Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/test-failures/(?P<case_id>[^/]+)/note$"), self._handle_note_test_failure),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/gate$"), self._handle_gate),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/deliver$"), self._handle_deliver),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/land$"), self._handle_land),

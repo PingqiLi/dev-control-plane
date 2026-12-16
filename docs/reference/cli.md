@@ -72,6 +72,7 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 | `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |
 | `coord` | Run host relays, headless consumers and queued subagents | `dispatch`, `dispatch-status`, `dispatch-worker`, `relay`, `consume`, `install-service`, `doctor`, `setup-sidecar`, `install-hooks`, `uninstall-hooks` |
+| `failures` | Query CI test failure history, attach notes and run fail-closed targeted reruns | `list`, `show`, `note`, `rerun` |
 
 ## Creating worktrees
 

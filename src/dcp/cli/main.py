@@ -69,6 +69,7 @@ from .task_dependencies import (
     register_typed_dependency_args,
 )
 from .notify import register_notify_commands, run_notify_command
+from .failures_cli import register_failures_commands, run_failures_command
 from .patrol import run_patrol_command
 from .pre_land_worker import candidate_checkout, drain_pre_land_slots, maybe_compact_preland_workdir
 from .preview import local_preview_client
@@ -1045,6 +1046,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 15. notify
     register_notify_commands(sub, _add_project_arg)
     register_coord_subcommands(sub, add_project_arg=_add_project_arg)
+    register_failures_commands(sub, _add_project_arg)
     return parser
 
 
@@ -2526,14 +2528,10 @@ def main(argv: list[str] | None = None) -> int:
                 return emit_error("delivery_unavailable", f"Local database does not exist: {target}",
                                   details={"ok": False, "target": str(target)})
             return doctor.run(args, remote or _LocalAppClient(_build_local_app(args)), _emit)
-        if args.command == "notify":
+        if args.command in ("notify", "failures"):
             client: CliClient = remote if remote is not None else _LocalAppClient(_build_local_app(args))
-            return run_notify_command(
-                args,
-                client=client,
-                emit=_emit,
-                resolve_project_id=_resolve_project_id,
-            )
+            runner_fn = run_notify_command if args.command == "notify" else run_failures_command
+            return runner_fn(args, client=client, emit=_emit, resolve_project_id=_resolve_project_id)
 
         if args.command == "runner":
             if remote is None:

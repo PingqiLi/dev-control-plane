@@ -357,8 +357,20 @@ class DeliverRouterMixin:
         if proj.state != "active":
             continuation_recovery.record_pause_and_raise(self.db, pid, body, op_kind="verify")
         mode = str(body.get("mode", "targeted"))
-        if mode not in ("targeted", "full", "precheck"):
+        raw_targeted = body.get("targeted_nodeids")
+        targeted_lane = str(body.get("targeted_lane") or "").strip() or None
+        targeted_nodeids: list[str] = []
+        if raw_targeted is not None:
+            from ...pipeline.targeted_rerun import validate_targeted_nodeids
+
+            if not isinstance(raw_targeted, list):
+                raise ValidationError("targeted_nodeids must be a list of strings")
+            targeted_nodeids = list(validate_targeted_nodeids(raw_targeted))
+            mode = "targeted_rerun"
+        if mode not in ("targeted", "full", "precheck", "targeted_rerun"):
             raise ValidationError(f"unsupported verify mode: {mode}")
+        if mode == "targeted_rerun" and not targeted_nodeids:
+            raise ValidationError("targeted_rerun mode requires non-empty targeted_nodeids")
         agg = str(body["aggregate_key"])
         commit_sha = check_git_sha(body["commit_sha"], "commit_sha")
         base_sha = body.get("base_sha")
@@ -368,22 +380,26 @@ class DeliverRouterMixin:
             proj.spec, base_sha=base_sha, head_sha=commit_sha, require_pinned_diff=True
         )
         default_prefix = "verify" if mode == "targeted" else f"verify-{mode}"
-        allow_reuse = self._parse_strict_bool(body, "allow_reuse", True)
+        allow_reuse = False if mode == "targeted_rerun" else self._parse_strict_bool(body, "allow_reuse", True)
         op_id = body.get("operation_id")
         if op_id is None:
             op_id = f"{default_prefix}:{agg}:{commit_sha[:12]}" if allow_reuse else new_verify_attempt_id()
+        op_payload: dict[str, Any] = {
+            "commit_sha": commit_sha,
+            "base_sha": base_sha,
+            "changed_files": list(changed),
+            "mode": mode,
+            "allow_reuse": allow_reuse,
+        }
+        if targeted_nodeids:
+            op_payload["targeted_nodeids"] = targeted_nodeids
+            op_payload["targeted_lane"] = targeted_lane
         op, created = self.ops.submit(
             project_id=pid,
             operation_id=op_id,
             aggregate_key=agg,
             kind="verify",
-            payload={
-                "commit_sha": commit_sha,
-                "base_sha": base_sha,
-                "changed_files": list(changed),
-                "mode": mode,
-                "allow_reuse": allow_reuse,
-            },
+            payload=op_payload,
             authority={"principal": principal.name},
         )
         return HttpResponse(

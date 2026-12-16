@@ -32,6 +32,7 @@ from ..core.projects import ProjectSpec
 from .verification_summary import pack_summary, unpack_summary
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
 from ..core.test_failures import ingest_verification_result, load_step_event_payloads
+from .targeted_rerun import apply_targeted_nodeids_to_run_spec
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
 
@@ -40,7 +41,7 @@ _LOG = logging.getLogger(__name__)
 
 # Existing rows predate modes and remain eligible. Filter before ORDER BY/LIMIT
 # so repeated prechecks cannot displace the last authoritative CI observation.
-_CI_ROWS = "coalesce(json_extract(summary_json, '$.mode'), '') != 'precheck'"
+_CI_ROWS = "coalesce(json_extract(summary_json, '$.mode'), '') NOT IN ('precheck', 'targeted_rerun')"
 
 
 def _precheck_commands(commands: tuple[CheckCommand, ...], *, fallback=True) -> tuple[CheckCommand, ...]:
@@ -179,17 +180,25 @@ class VerificationService:
         changed_files: tuple[str, ...] = (),
         source_repo_path: str | None = None,
         mode: str = "targeted",
+        targeted_nodeids: tuple[str, ...] = (),
+        targeted_lane: str | None = None,
     ) -> RunSpec:
         """Build and fully resolve the canonical `RunSpec` for a project (shared by worker & Pull Runner)."""
+        is_targeted_rerun = bool(targeted_nodeids) or mode == "targeted_rerun"
+        if is_targeted_rerun and not targeted_nodeids:
+            raise ValidationError("targeted_rerun mode requires non-empty targeted_nodeids")
+        plugin_mode = "full" if is_targeted_rerun else ("targeted" if mode == "precheck" else mode)
         raw_spec = plugin.verify.build_run_spec(
             spec,
             aggregate_key=aggregate_key,
             commit_sha=commit_sha,
             changed_files=changed_files,
             source_repo_path=source_repo_path,
-            mode="targeted" if mode == "precheck" else mode,
+            mode=plugin_mode,
         )
-        if mode == "precheck":
+        if is_targeted_rerun:
+            raw_spec = apply_targeted_nodeids_to_run_spec(raw_spec, targeted_nodeids, targeted_lane=targeted_lane)
+        elif mode == "precheck":
             commands = _precheck_commands(raw_spec.commands)
             raw_spec = replace(
                 raw_spec, commands=commands,
@@ -231,6 +240,8 @@ class VerificationService:
         operation_id: str | None = None,
         base_sha: str | None = None,
         integration_tree_sha: str | None = None,
+        targeted_nodeids: tuple[str, ...] = (),
+        targeted_lane: str | None = None,
         now: float | None = None,
     ) -> VerificationResult:
         run_spec = self.build_run_spec(
@@ -241,6 +252,8 @@ class VerificationService:
             changed_files=changed_files,
             source_repo_path=source_repo_path,
             mode=mode,
+            targeted_nodeids=targeted_nodeids,
+            targeted_lane=targeted_lane,
         )
         return self.execute_spec(
             spec,
@@ -431,11 +444,11 @@ class VerificationService:
         now: float | None = None,
     ) -> VerificationResult:
         resolved_spec = self.resolve_run_spec(spec, run_spec)
-        if "mode:precheck" in resolved_spec.reasons:
+        if "mode:targeted_rerun" in resolved_spec.reasons:
+            mode = "targeted_rerun"
+        elif "mode:precheck" in resolved_spec.reasons:
             mode = "precheck"
-        if mode == "precheck":
-            # A single-command fallback can have exactly the same plan_digest as CI.
-            # Isolate both inflight work and lane cache writes in this case as well.
+        if mode in ("precheck", "targeted_rerun"):
             allow_reuse = False
         plan_digest = resolved_spec.plan_digest
         # Compat for direct `execute_spec` callers that recorded an in-flight `running` row
@@ -631,7 +644,8 @@ class VerificationService:
                 raise
 
             committed_result = result
-            self._record_lane_cache(spec, resolved_spec, result, tree_shas, now=done_ts)
+            if mode != "targeted_rerun":
+                self._record_lane_cache(spec, resolved_spec, result, tree_shas, now=done_ts)
             return result
         finally:
             if inflight_owner is not None:

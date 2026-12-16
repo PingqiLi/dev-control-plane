@@ -1183,6 +1183,8 @@ def _execute_operation(
                 task_id=payload.get("task_id"),
                 operation_id=op.operation_id,
                 base_sha=payload.get("authoritative_base_sha") or payload.get("expected_base_sha"),
+                targeted_nodeids=tuple(payload.get("targeted_nodeids") or ()),
+                targeted_lane=payload.get("targeted_lane"),
             )
         except VerificationSkipped as exc:
             return "succeeded", {"status": "skipped", "reason": str(exc), "commit_sha": commit_sha}, None

@@ -19,7 +19,7 @@ from .errors import UsageError
 
 _COORD_COMMANDS = frozenset({"msg", "res", "coord"})
 _REMOTE_ELIGIBLE_COMMANDS = frozenset(
-    {"project", "demo", "doctor", "operations", "status", "guide", "pr", "verify", "schedule", "deliver", "land", "task", "acceptance", "patrol", "compound", "recover", "notify"}
+    {"project", "demo", "doctor", "operations", "status", "guide", "pr", "verify", "schedule", "deliver", "land", "task", "acceptance", "patrol", "compound", "recover", "notify", "failures"}
 ) | _COORD_COMMANDS
 
 _PROJECT_REQUIRED_MSG = (
