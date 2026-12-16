@@ -4,7 +4,7 @@ import logging
 import time
 from typing import Any
 
-from dcp.core import ConflictError, NotFoundError, ValidationError
+from dcp.core import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from dcp.core.acceptance_runs import active_acceptance_runs, completion_alignment
 from dcp.core.schema import sha256_json
 from dcp.core.tasks import review_snapshot_fingerprint
@@ -42,8 +42,8 @@ from dcp.server.services.verdict_support import (
 from .reviewed_task import ReviewedTask
 
 
-def apply_acceptance_verdicts(app, pid, body) -> dict[str, Any]:
-    batch = VerdictBatch(app, pid, body)
+def apply_acceptance_verdicts(app, pid, body, *, principal: Any = None) -> dict[str, Any]:
+    batch = VerdictBatch(app, pid, body, principal=principal)
     batch.load()
     batch.prepare_entries()
     for entry in batch.prepared_entries:
@@ -52,10 +52,31 @@ def apply_acceptance_verdicts(app, pid, body) -> dict[str, Any]:
 
 
 class VerdictBatch:
-    def __init__(self, app, pid, body):
+    def __init__(self, app, pid, body, *, principal: Any = None):
         self.app = app
         self.pid = pid
         self.body = body
+        self.principal = principal
+
+    def _task_authors(self, task: Any) -> set[str]:
+        ctx = task.context if isinstance(task.context, dict) else {}
+        authors = {
+            name
+            for name in (task.owner_thread, ctx.get("last_owner_thread"), ctx.get("author_principal"))
+            if isinstance(name, str) and name
+        }
+        comp = ctx.get("completion_summary") if isinstance(ctx.get("completion_summary"), dict) else {}
+        for op_id in (ctx.get("last_settled_operation_id"), comp.get("path_operation_id")):
+            if isinstance(op_id, str) and op_id:
+                try:
+                    op = self.app.ops.get(self.pid, op_id)
+                except NotFoundError:
+                    op = None
+                if op is not None:
+                    op_principal = (op.authority or {}).get("principal")
+                    if isinstance(op_principal, str) and op_principal:
+                        authors.add(op_principal)
+        return authors
 
     def load(self):
         self.proj = self.app.projects.get(self.pid)
@@ -190,6 +211,9 @@ class VerdictBatch:
                 task = self.app.tasks.get(self.pid, tid)
             except NotFoundError:
                 continue
+            if self.app.auth is not None and self.principal is not None:
+                if self.principal.name in self._task_authors(task):
+                    raise AuthorizationError(f"task author cannot submit an independent acceptance review for {tid}")
             if tid not in self.task_review_meta:
                 self.task_review_meta[tid] = self.landed_meta(task)
             meta = self.task_review_meta[tid]

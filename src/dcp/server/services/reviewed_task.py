@@ -310,41 +310,44 @@ class ReviewedTask:
                                 )
                             ]
                         )
-                        app.tasks.update_task_context(
-                            pid,
-                            tid,
-                            {"last_acceptance_review": self.review_record, "acceptance_infra_backoff": None},
-                            now=batch.ts,
-                        )
-                        app.tasks.escalate_task(
-                            pid,
-                            tid,
-                            reason="独立多模型验收全部 PASS，等待人工终审批准核销得分",
-                            signoff_pending={
-                                **({"task_only": True} if not self.unacc_items else {}),
-                                "at": batch.ts,
-                                "commit_sha": self.head_sha,
-                                "description_cas_sha256": self.cur_desc_sha,
-                                "issue_body_cas_sha256": self.cur_body_sha,
-                                "acceptance_sha256": self.cur_ac_sha,
-                                "catalog_commit": batch.catalog.source_commit if batch.catalog is not None else None,
-                                "node_outcomes_sha256": node_outcomes_sha,
-                                "node_ids": list(ready_ids),
-                                "node_codes": list(ready_codes),
-                                "summaries": self.summaries[:6],
-            **({"delta_evidence": self.res["delta_evidence"]} if "delta_evidence" in self.res else {}),
-                                "reviewers": batch.merged.get("reviewers") or [],
-                            },
-                            escalation_meta={
-                                "source_kind": "acceptance",
-                                "actor": "acceptance",
-                                "run_id": batch.req_run_id or None,
-                                "reviewers": list((self.res.get("reviewer_verdicts") or {}).keys())
-                                or list(batch.merged.get("reviewers") or []),
-                            },
-                            actor="acceptance",
-                            now=batch.ts,
-                        )
+                        with app.db.write() as conn:
+                            board = transaction_tasks(app, conn)
+                            check_rework_snapshot(app, self.task, board.get(pid, tid))
+                            board.update_task_context(
+                                pid,
+                                tid,
+                                {"last_acceptance_review": self.review_record, "acceptance_infra_backoff": None},
+                                now=batch.ts,
+                            )
+                            board.escalate_task(
+                                pid,
+                                tid,
+                                reason="独立多模型验收全部 PASS，等待人工终审批准核销得分",
+                                signoff_pending={
+                                    **({"task_only": True} if not self.unacc_items else {}),
+                                    "at": batch.ts,
+                                    "commit_sha": self.head_sha,
+                                    "description_cas_sha256": self.cur_desc_sha,
+                                    "issue_body_cas_sha256": self.cur_body_sha,
+                                    "acceptance_sha256": self.cur_ac_sha,
+                                    "catalog_commit": batch.catalog.source_commit if batch.catalog is not None else None,
+                                    "node_outcomes_sha256": node_outcomes_sha,
+                                    "node_ids": list(ready_ids),
+                                    "node_codes": list(ready_codes),
+                                    "summaries": self.summaries[:6],
+                **({"delta_evidence": self.res["delta_evidence"]} if "delta_evidence" in self.res else {}),
+                                    "reviewers": batch.merged.get("reviewers") or [],
+                                },
+                                escalation_meta={
+                                    "source_kind": "acceptance",
+                                    "actor": "acceptance",
+                                    "run_id": batch.req_run_id or None,
+                                    "reviewers": list((self.res.get("reviewer_verdicts") or {}).keys())
+                                    or list(batch.merged.get("reviewers") or []),
+                                },
+                                actor="acceptance",
+                                now=batch.ts,
+                            )
                         enqueue_task_operator_notification(app,
                             pid,
                             app.tasks.get(pid, tid),

@@ -16,7 +16,7 @@ from ..review_policy import review_pre_land_cfg
 from ..errors import ConflictError, NotFoundError, StaleClaimError, ValidationError
 from ..projects import ProjectRegistry
 from ..harness_policy import canonical_name
-from ..schema import canonical_text, check_git_sha, check_positive_int, check_text, loads_strict_json, require
+from ..schema import canonical_text, check_finite_number, check_git_sha, check_positive_int, check_text, loads_strict_json, require
 from .fsm import (
     CompletionResolver,
     DEFAULT_BLOCK_KIND,
@@ -537,6 +537,7 @@ class TaskLeasesMixin:
         owner_thread: str,
         harness: str | None = None,
         author_model: str | None = None,
+        author_principal: str | None = None,
         lease_seconds: float | None = None,
         now: float | None = None,
         exclusive_paths: Sequence[str] = (),
@@ -599,6 +600,9 @@ class TaskLeasesMixin:
                 ctx["claim_spec_rev"] = cur_spec_rev
                 ctx["last_owner_thread"] = owner_thread
                 ctx["last_owner_harness"] = clean_harness
+                ctx.pop("author_principal", None)
+                if author_principal:
+                    ctx["author_principal"] = author_principal
                 if author_model and str(author_model).strip():
                     ctx["author_model"] = str(author_model).strip()
                 conn.execute(
@@ -1336,7 +1340,7 @@ class TaskLeasesMixin:
                     raise ConflictError(
                         f"decision '{clean_did}' for {task_id} is stale or already settled (state={row['state']})"
                     )
-            if expected_updated_at is not None and abs(float(row["updated_at"]) - float(expected_updated_at)) > 1e-3:
+            if expected_updated_at is not None and abs(float(row["updated_at"]) - check_finite_number(expected_updated_at, "expected_updated_at")) > 1e-3:
                 raise ConflictError(
                     f"task {task_id} changed concurrently; reload board before completing"
                 )
@@ -1875,7 +1879,7 @@ class TaskLeasesMixin:
                 raise ConflictError(
                     f"task {task_id} is in state '{task.state}', not 'escalated'"
                 )
-            if expected_updated_at is not None and abs(float(row["updated_at"]) - float(expected_updated_at)) > 1e-3:
+            if expected_updated_at is not None and abs(float(row["updated_at"]) - check_finite_number(expected_updated_at, "expected_updated_at")) > 1e-3:
                 raise ConflictError(
                     f"task {task_id} changed concurrently; reload board before submitting decision"
                 )
@@ -2623,7 +2627,7 @@ class TaskLeasesMixin:
         with self.db.write() as conn:
             query = (
                 "SELECT project_id, task_id, state, owner_thread, claim_token, depends_on_json, context_json FROM tasks "
-                "WHERE state IN ('claimed', 'escalated') AND claim_lease_until <= ?"
+                "WHERE state IN ('claimed', 'verifying', 'escalated') AND claim_lease_until <= ?"
             )
             if project_id:
                 query += " AND project_id = ?"

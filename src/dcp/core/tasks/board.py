@@ -964,10 +964,11 @@ class TaskBoard(
                 "set_at": ts,
                 "actor": actor,
             }
+            from ..coordination import CoordinationStore
             released = conn.execute(
-                "DELETE FROM path_leases WHERE project_id = ? AND task_id = ? RETURNING path_prefix",
-                (project_id, task_id),
+                "DELETE FROM path_leases WHERE project_id = ? AND task_id = ? RETURNING path_prefix", (project_id, task_id),
             ).fetchall()
+            CoordinationStore.notify_released(conn, project_id, task_id, ts)
             updated = self.update_task_context(project_id, task_id, {"evidence_wait": wait}, now=ts, conn=conn)
             self.db.append_audit(
                 project_id=project_id, entity_type="task", entity_id=task_id, action="task.evidence_wait",
@@ -1162,7 +1163,8 @@ class TaskBoard(
         demoted: list[str] = []
         ready_rows = conn.execute(
             "SELECT task_id, depends_on_json FROM tasks WHERE project_id = ? AND state = 'ready' "
-            "AND json_extract(context_json, '$.pending_split_settlement') IS NULL",
+            "AND json_extract(context_json, '$.pending_split_settlement') IS NULL "
+            "AND json_extract(context_json, '$.delivery_fence') IS NULL AND json_extract(context_json, '$.merged_pending_settlement') IS NULL",
             (project_id,),
         ).fetchall()
         for rrow in ready_rows:

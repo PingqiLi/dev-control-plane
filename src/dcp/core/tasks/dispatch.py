@@ -51,7 +51,7 @@ def dispatch_workers(board, project_id, host, candidates, *, request, workdir, t
             with board.db.write() as conn:
                 changed = conn.execute(
                     "UPDATE tasks SET owner_thread = ?, context_json = json_set(context_json, "
-                    "'$.last_owner_thread', ?, '$.owner_gen', json_extract(context_json, '$.owner_gen') + 1) "
+                    "'$.last_owner_thread', ?) "
                     "WHERE project_id = ? AND task_id = ? AND claim_token = ? AND owner_thread = ?",
                     (thread, thread, project_id, task_id, task.claim_token, owner)).rowcount
                 if changed:

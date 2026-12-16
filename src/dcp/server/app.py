@@ -417,10 +417,15 @@ class ControlPlaneApp(
 
     def _dispatch(self, method, path, raw_body, hdrs, qry, client_host, trace):
         try:
-            hdrs.pop("x-dcp-proxy-user", None)
-            proxy_user = self.proxy_access.check_request(method, path, hdrs, client_host=client_host)
+            if self.proxy_access.identity_header.lower() != "x-dcp-proxy-user":
+                hdrs.pop("x-dcp-proxy-user", None)
+            proxy_user = self.proxy_access.check_request(
+                method, path, hdrs, client_host=client_host, has_bearer_auth=self.auth is not None,
+            )
             if proxy_user:
                 hdrs["x-dcp-proxy-user"] = proxy_user
+            else:
+                hdrs.pop("x-dcp-proxy-user", None)
             self._check_browser_csrf(method, path, hdrs, client_host)
             for route in self._routes:
                 if route.method != method:
@@ -604,7 +609,7 @@ class ControlPlaneApp(
     def _handle_update_project(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]
         body = self._parse_json(raw_body)
-        if "changes" in body or any(key in headers for key in ("x-dcp-proxy-user", "origin", "sec-fetch-mode", "referer")):
+        if "changes" in body or body.get("settings_action") is True or "x-dcp-proxy-user" in headers:
             return self._apply_settings(pid, body, headers)
         self._authenticate(headers, "projects:write", pid)
         expected = body.pop("expected_updated_at", None)

@@ -287,7 +287,7 @@ def test_submit_decision_accept_and_split_followup_without_catalog_and_auth_scop
                     "name": "operator",
                     "token_env": "TEST_OP_TOK",
                     "projects": ["demo"],
-                    "scopes": ["tasks:read", "tasks:write", "projects:write"],
+                    "scopes": ["tasks:read", "tasks:write", "projects:write", "acceptance:review"],
                 },
             ]
         },

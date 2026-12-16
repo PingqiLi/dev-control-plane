@@ -221,7 +221,11 @@ class CompoundRouterMixin:
 
     def _handle_compound_global_overview(self, params, raw_body, headers, query) -> HttpResponse:
         principal = self._authenticate(headers, "projects:read", None, allow_scoped_list=True)
-        return HttpResponse(200, build_compound_global_overview(self.db, self._visible_projects(principal)))
+        overview = build_compound_global_overview(self.db, self._visible_projects(principal))
+        if self.auth is not None and "tasks:read" not in principal.scopes:
+            for project in overview.get("projects") or ():
+                project["open_governance_items"] = []
+        return HttpResponse(200, overview)
 
     def _handle_compound_status(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]

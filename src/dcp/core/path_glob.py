@@ -6,13 +6,17 @@ from pathlib import PurePosixPath
 
 
 def _matches(path: str, pattern: str) -> bool:
-    if not path or not pattern:
+    stripped_pattern = pattern.strip() if isinstance(pattern, str) else ""
+    if not path or not stripped_pattern:
         return False
-    parts = PurePosixPath(path).parts
-    segments = PurePosixPath(pattern).parts
-    if not parts or not segments:
+    p_obj = PurePosixPath(path)
+    parts = p_obj.parts
+    segments = PurePosixPath(stripped_pattern).parts
+    if not parts:
         return False
-    if not any(char in pattern for char in "*?["):
+    if not segments:
+        return not p_obj.is_absolute() and ".." not in parts
+    if not any(char in stripped_pattern for char in "*?["):
         return parts[:len(segments)] == segments
 
     @cache

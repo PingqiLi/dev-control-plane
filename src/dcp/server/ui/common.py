@@ -833,7 +833,7 @@ def _split_md_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in stripped.split("|")]
 
 
-def _render_safe_markdown(text: str) -> str:
+def _render_safe_markdown(text: str, *, _depth: int = 0, _max_depth: int = 12) -> str:
     """Render block-level Markdown into clean, 100% XSS-safe HTML (zero external deps)."""
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     if not raw.strip():
@@ -902,10 +902,13 @@ def _render_safe_markdown(text: str) -> str:
         if line.lstrip().startswith(">"):
             q_lines: list[str] = []
             while i < n and lines[i].lstrip().startswith(">"):
-                q_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                q_lines.append(re.sub(r"^\s*>\s?", "", lines[i]) if _depth < _max_depth else lines[i].strip())
                 i += 1
-            inner = _render_safe_markdown("\n".join(q_lines))
-            blocks.append(f'<blockquote class="md-quote">{inner}</blockquote>')
+            if _depth >= _max_depth:
+                blocks.append(f'<p>{"<br>".join(_esc(ql) for ql in q_lines)}</p>')
+            else:
+                inner = _render_safe_markdown("\n".join(q_lines), _depth=_depth + 1, _max_depth=_max_depth)
+                blocks.append(f'<blockquote class="md-quote">{inner}</blockquote>')
             continue
 
         # 5. GFM Table

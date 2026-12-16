@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
 from dcp.core import ConflictError, TaskSpec, UnavailableError, ValidationError
 from dcp.core.review_policy import review_post_land_cfg
-from dcp.core.schema import check_git_sha, sha256_json
+from dcp.core.schema import check_finite_number, check_git_sha, sha256_json
 from dcp.core.tasks import (
     DEFAULT_BLOCK_KIND,
     acceptance_contract_sha256,
@@ -34,6 +34,7 @@ from dcp.server.services.task_workflow import (
     complete_task_impl,
     extract_safe_finding_paths,
     extract_task_review_findings,
+    has_operator_protected_gate,
     inherit_followup_labels,
     live_completion_alignment,
     parse_optional_defer_until,
@@ -85,16 +86,15 @@ def settle_task_decision(
     raw_did = body.get("decision_id")
     expected_decision_id = str(raw_did).strip() if isinstance(raw_did, str) and raw_did.strip() else None
     raw_exp_upd = body.get("expected_updated_at")
-    expected_updated_at: float | None = None
-    if raw_exp_upd is not None:
-        try:
-            expected_updated_at = float(raw_exp_upd)
-        except (TypeError, ValueError) as exc:
-            raise ValidationError("expected_updated_at must be a number") from exc
+    expected_updated_at: float | None = (
+        check_finite_number(raw_exp_upd, "expected_updated_at") if raw_exp_upd is not None else None
+    )
     proj = app.projects.get(pid)
+    pre_task = app.tasks.get(pid, tid)
+    if has_operator_protected_gate(pre_task.context):
+        require_operator()
 
     if expected_decision_id is not None or expected_updated_at is not None:
-        pre_task = app.tasks.get(pid, tid)
         if expected_decision_id is not None:
             cur_did = str(pre_task.context.get("decision_id") or "").strip()
             if pre_task.state != "escalated" or cur_did != expected_decision_id:

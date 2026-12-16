@@ -199,10 +199,15 @@ def test_manual_acceptance_same_count_in_both_project_switchers():
 def test_protected_manifest_edit_from_browser_fails_before_full_replace(app):
     spec = app.projects.get("demo").spec.to_dict()
     spec["config"]["verify"]["commands"] = [{"name": "changed", "cmd": ["true"]}]
-    denied = app.dispatch("PATCH", BASE, headers={"Host": "example.test", "Origin": "https://example.test",
-        "Authorization": "Bearer test-actor-writer-credential", "Content-Type": "application/json"},
-        raw_body=json.dumps(spec).encode())
-    assert denied.status == 400
+    # Explicit browser settings submission or proxy browser session MUST go through _apply_settings (400)
+    denied_explicit = call(app, "PATCH", BASE, "writer", {**spec, "settings_action": True})
+    assert denied_explicit.status == 400
+    assert app.projects.get("demo").spec.config["verify"]["commands"][0]["name"] == "unit"
+    app.proxy_access = TrustedProxyConfig.from_dict({"enabled": True, "origin": "https://example.test", "allowed_users": ["tester"]})
+    denied_proxy = app.dispatch("PATCH", BASE, headers={"Host": "example.test", "Origin": "https://example.test",
+        "X-Forwarded-User": "tester", "Content-Type": "application/json"},
+        client_host="127.0.0.1", raw_body=json.dumps(spec).encode())
+    assert denied_proxy.status == 400
     assert app.projects.get("demo").spec.config["verify"]["commands"][0]["name"] == "unit"
     assert call(app, "POST", SETTINGS + "/patch-preview", "project", {"changes": {"compound.enabled": True}}).status == 403
 

@@ -55,7 +55,7 @@ from ...core.review_policy import (
     resolve_review_profile_and_spec,
 )
 from ...core.db import PRE_LAND_ATTEMPT, PRE_LAND_QUEUE
-from ...core.schema import check_sha256, check_text, sha256_json
+from ...core.schema import check_finite_number, check_sha256, check_text, sha256_json
 from ...core.tasks import review_snapshot_fingerprint
 from ...core.tasks import scheduling
 from ...executors import acceptance_batch_policy, evaluate_batch_trigger
@@ -758,7 +758,7 @@ class AcceptanceRouterMixin:
     def _handle_acceptance_run_state(self, params, raw_body, headers, query) -> HttpResponse:
         """Record, heartbeat, or release task-scoped AI acceptance review leases via atomic KV-CAS."""
         pid = params["pid"]
-        self._authenticate(headers, "tasks:write", pid)  # type: ignore[attr-defined]
+        self._authenticate(headers, "acceptance:review", pid)  # type: ignore[attr-defined]
         project = self.projects.get(pid)
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
         status = str(body.get("status") or "idle").strip().lower()
@@ -772,14 +772,14 @@ class AcceptanceRouterMixin:
                 raise ValidationError("task_ids must be non-empty when status='running'")
             task_ids = list(dict.fromkeys(task_ids))
             req_tid_set = set(task_ids)
-            ttl_sec = max(1.0, min(7200.0, float(body.get("ttl_sec", 1200.0))))
+            ttl_sec = max(1.0, min(7200.0, check_finite_number(body.get("ttl_sec", 1200.0), "ttl_sec")))
             is_heartbeat = bool(body.get("heartbeat", False))
             if not is_heartbeat and not review_post_land_cfg(project.spec.config).get("enabled", True):
                 raise ValidationError("review.post_land.enabled is false")
             if is_heartbeat and not run_id:
                 raise ValidationError("run_id is required for a heartbeat")
             has_explicit_started_at = body.get("started_at") is not None
-            started_at = float(body["started_at"]) if has_explicit_started_at else ts
+            started_at = check_finite_number(body["started_at"], "started_at") if has_explicit_started_at else ts
             eff_run_id = run_id or f"acc-{int(ts)}"
             routing_in = body.get("routing") if isinstance(body.get("routing"), dict) else {}
             runner_in = str(body.get("runner") or "").strip()
@@ -963,9 +963,11 @@ class AcceptanceRouterMixin:
 
     def _handle_apply_acceptance_verdicts(self, params, raw_body, headers, query):
         pid = params["pid"]
-        self._authenticate(headers, "tasks:write", pid)
+        principal = self._authenticate(headers, "acceptance:review", pid)
         try:
-            receipt = acceptance_verdicts.apply_acceptance_verdicts(self, pid, self._parse_json(raw_body))
+            receipt = acceptance_verdicts.apply_acceptance_verdicts(
+                self, pid, self._parse_json(raw_body), principal=principal,
+            )
         except (verdict_support.VerdictConflict, verdict_support.VerdictUnavailable) as exc:
             return HttpResponse(exc.http_status, exc.receipt)
         return HttpResponse(200, receipt)

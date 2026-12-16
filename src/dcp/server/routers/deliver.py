@@ -29,7 +29,7 @@ from ...core.verify_policy import new_verify_attempt_id
 from ...core.schedules import validate_schedule_kind
 from ...core.projects import is_patrol_enabled
 from ...core.policy import delivery_mode_for
-from ...core.schema import check_git_sha, loads_strict_json, sha256_json
+from ...core.schema import check_finite_number, check_git_sha, loads_strict_json, sha256_json
 from ...core.tasks import build_spec_status, get_claim_spec_rev, get_task_spec_rev
 from ...executors.workspace import validate_local_repo_path
 from ...pipeline import (
@@ -578,9 +578,15 @@ class DeliverRouterMixin:
         pid = params["pid"]
         principal = self._authenticate(headers, "operations:write", pid)  # type: ignore[attr-defined]
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
-        kind = str(body["kind"])
-        if kind == "deliver":
-            raise ValidationError("deliver operations must be submitted via /v1/projects/{pid}/deliver or /v1/projects/{pid}/land")
+        kind = str(body["kind"]).strip()
+        restricted_routes = {
+            "deliver": "/v1/projects/{pid}/deliver or /v1/projects/{pid}/land",
+            "verify": "/v1/projects/{pid}/verify",
+            "git_backup": "/v1/projects/{pid}/git-backup/sync",
+            "flush_wakes": "dedicated wake endpoints",
+        }
+        if kind in restricted_routes:
+            raise ValidationError(f"{kind} operations must be submitted via {restricted_routes[kind]}")
         aggregate_key = str(body["aggregate_key"])
         lock_key = body.get("lock_key")
         payload = body.get("payload", {})
@@ -627,7 +633,7 @@ class DeliverRouterMixin:
         """All-project admin maintenance endpoint with mandatory >= 3600s safety floor."""
         self._authenticate(headers, "projects:write", None)  # type: ignore[attr-defined]
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
-        older = float(body.get("older_than_seconds", 14 * 86400))
+        older = check_finite_number(body.get("older_than_seconds", 14 * 86400), "older_than_seconds")
         if older < 3600.0:
             raise ValidationError("older_than_seconds must be >= 3600")
         res = self.db.prune_terminal(older_than_seconds=older)
@@ -1010,9 +1016,9 @@ class DeliverRouterMixin:
         principal = self._authenticate(headers, "runner:execute", allow_scoped_list=True)  # type: ignore[attr-defined]
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
         runner_id = str(body.get("runner_id") or principal.name)
-        lease_sec = float(body.get("lease_seconds", 120.0))
-        if lease_sec <= 0:
-            raise ValidationError("lease_seconds must be > 0")
+        lease_sec = check_finite_number(body.get("lease_seconds", 120.0), "lease_seconds")
+        if not (0 < lease_sec <= 3600.0):
+            raise ValidationError("lease_seconds must be in (0, 3600]")
         raw_kinds = ["verify"] if body.get("kinds") is None else body["kinds"]
         if not isinstance(raw_kinds, list) or any(not isinstance(k, str) or not k.strip() for k in raw_kinds):
             raise ValidationError("kinds must be a list of non-empty strings")
@@ -1045,11 +1051,14 @@ class DeliverRouterMixin:
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
         pid = str(body["project_id"])
         self._authenticate(headers, "runner:execute", pid)  # type: ignore[attr-defined]
+        lease_sec = check_finite_number(body.get("lease_seconds", 120.0), "lease_seconds")
+        if not (0 < lease_sec <= 3600.0):
+            raise ValidationError("lease_seconds must be in (0, 3600]")
         until, cancel_req = self.ops.renew_lease(
             pid,
             str(body["operation_id"]),
             str(body["claim_token"]),
-            lease_seconds=float(body.get("lease_seconds", 120.0)),
+            lease_seconds=lease_sec,
         )
         return HttpResponse(200, {"lease_until": until, "cancel_requested": cancel_req})
 

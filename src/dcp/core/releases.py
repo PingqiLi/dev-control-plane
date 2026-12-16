@@ -302,7 +302,7 @@ class ReleaseManager:
         rec = self._read_slot(slot)
         if rec is None:
             raise NotFoundError(f"release slot metadata not found for {slot!r}")
-        self._check_cas_unlocked(expected_current_sha)
+        self._check_cas_unlocked(expected_current_sha, allow_rollback=allow_rollback)
         if generation is None and commit_sha is None and digest is None:
             staged = self._staged.get(slot)
             if staged and staged[0] is threading.current_thread():
@@ -311,7 +311,7 @@ class ReleaseManager:
         if (not generation or (generation, commit_sha, digest) != (rec.generation, rec.commit_sha, rec.digest)
                 or rec.lease_until <= time.time() or rec.digest != _artifact_digest(rec.path)):
             raise ConflictError("staged release generation, commit, digest or lease conflict")
-        self._check_cas_unlocked(rec.baseline or "")
+        self._check_cas_unlocked(rec.baseline or "", allow_rollback=allow_rollback)
         current = self.current_release()
         if rec.baseline_generation != (current.generation if current else None):
             raise ConflictError("current release generation changed since staging")

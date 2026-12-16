@@ -145,9 +145,17 @@ def validate_signoff(raw: Any) -> None:
                 raise ValidationError(f"review.signoff.{list_key} must be a list of non-empty strings")
 
 
+def _matches_path_prefix(path: str, prefix: str) -> bool:
+    if not path or not prefix:
+        return False
+    if prefix.endswith("/"):
+        return path.startswith(prefix)
+    return path == prefix or path.startswith(prefix + "/")
+
+
 def _production_path(cfg, path, *, owned_scope=False):
     prefixes = cfg.get("high_impact_path_prefixes", ())
-    return (path.startswith(tuple(prefixes))
+    return (any(_matches_path_prefix(path, prefix) for prefix in prefixes)
             or (owned_scope and any(path.rstrip("/*") == prefix.rstrip("/") for prefix in prefixes))
             or _matches_globs(path, cfg.get("production_input_globs", ())))
 
@@ -188,7 +196,8 @@ def review_route(cfg, changed_files, task, *, owned_scope=False):
         prefixes = tuple(rule.get("match_path_prefixes", ()))
         globs = rule.get("match_globs", ())
         if (prefixes or globs) and (not files or not all(
-            isinstance(path, str) and path and (not prefixes or path.startswith(prefixes))
+            isinstance(path, str) and path
+            and (not prefixes or any(_matches_path_prefix(path, p) for p in prefixes))
             and (not globs or _matches_globs(path, globs)) for path in files
         )):
             continue

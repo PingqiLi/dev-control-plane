@@ -249,7 +249,7 @@ def test_fail_open_requires_recognized_infra_and_ordinary_risk(gated, monkeypatc
     cfg = spec.config["review"]["pre_land"]
     cfg.update(fail_open_on_infra_error=allow, min_changed_files=1)
     if risk == "path":
-        cfg["high_impact_path_prefixes"] = ["first."]
+        cfg["high_impact_path_prefixes"] = ["first.txt"]
     if risk == "rework":
         cfg["route_on_rework"] = True
         app.tasks.update_task_context("demo", "T", {"review_reject_count": 1})
@@ -278,7 +278,7 @@ def test_fail_open_requires_recognized_infra_and_ordinary_risk(gated, monkeypatc
 def test_declarative_routing(gated, monkeypatch, route):
     app, spec, _, _, _, head = gated
     cfg = spec.config["review"]["pre_land"]
-    cfg.update(route_on_rework=True, high_impact_path_prefixes=["last" if route != "unmatched" else "other/"],
+    cfg.update(route_on_rework=True, high_impact_path_prefixes=["last.txt" if route != "unmatched" else "other/"],
                min_changed_files=50, skip_on_lock_key=True)
     if route == "serial":
         spec.config["merge"]["serialize_deliver_verify"] = True

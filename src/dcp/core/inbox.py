@@ -368,7 +368,24 @@ class EventInbox:
         """Recover running events whose worker crashed past `lease_until`."""
         ts = time.time() if now is None else now
         with self.db.write() as conn:
-            cur = conn.execute(
+            cur_coalesced = conn.execute(
+                "UPDATE events SET "
+                "  state = 'coalesced', "
+                "  claim_token = NULL, lease_until = NULL, "
+                "  last_error = 'event_lease_expired', updated_at = ? "
+                "WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until <= ? "
+                "  AND coalesce_key IS NOT NULL "
+                "  AND EXISTS ("
+                "    SELECT 1 FROM events AS newer "
+                "    WHERE newer.project_id = events.project_id "
+                "      AND newer.aggregate_key = events.aggregate_key "
+                "      AND newer.coalesce_key = events.coalesce_key "
+                "      AND newer.state = 'pending' "
+                "      AND newer.event_id != events.event_id"
+                "  )",
+                (ts, ts),
+            )
+            cur_rest = conn.execute(
                 "UPDATE events SET "
                 "  state = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END, "
                 "  claim_token = NULL, lease_until = NULL, available_at = ?, "
@@ -376,7 +393,7 @@ class EventInbox:
                 "WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?",
                 (ts, ts, ts),
             )
-            return cur.rowcount
+            return cur_coalesced.rowcount + cur_rest.rowcount
 
     def requeue_failed(
         self, project_id: str, event_id: str, *, now: float | None = None

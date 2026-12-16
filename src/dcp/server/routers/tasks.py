@@ -990,6 +990,7 @@ class TasksRouterMixin:
                 owner_thread=body.get("owner_thread"),
                 harness=body.get("harness"),
                 author_model=str(body.get("author_model") or "").strip() or None,
+                author_principal=principal.name if self.auth is not None else None,
                 lease_seconds=body.get("lease_seconds"),
             )
         except ConflictError as exc:
@@ -1126,25 +1127,12 @@ class TasksRouterMixin:
         pid, tid = params["pid"], params["tid"]
         actor = self._authenticate(headers, "tasks:write", pid).name  # type: ignore[attr-defined]
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
-        return self._requeue_task_impl(pid, tid, body, actor=actor)
-
-    def _requeue_task_impl(self, pid: str, tid: str, body: dict[str, Any], *, actor: str) -> HttpResponse:
-        expected_ct = str(body.get("claim_token") or "").strip() or None
-        self.tasks.requeue_task(
-            pid,
-            tid,
-            actor=actor,
-            note=body.get("note"),
-            reset_failures=self._parse_strict_bool(body, "reset_failures", True),
-            expected_claim_token=expected_ct,
-            force_code_rework=self._parse_strict_bool(body, "force_code_rework", False),
-            allow_bypass_arbitration=self._parse_strict_bool(body, "allow_bypass_arbitration", False),
-            preserve_locked_findings=self._parse_strict_bool(body, "preserve_locked_findings", True),
+        return self._requeue_task_impl(
+            pid, tid, body, actor=actor, require_operator=lambda: self._authenticate(headers, "projects:write", pid),
         )
-        self._refresh_goal_alignment_best_effort(pid)
-        self._record_patrol_event(pid, reason="task_requeue")  # type: ignore[attr-defined]
-        self._suppress_task_operator_notifications(pid, tid, reason="task_requeued")  # type: ignore[attr-defined]
-        return HttpResponse(200, {"task": self.tasks.get(pid, tid).to_dict()})
+
+    def _requeue_task_impl(self, pid: str, tid: str, body: dict[str, Any], *, actor: str, require_operator=None) -> HttpResponse:
+        return HttpResponse(200, task_workflow.requeue_task_impl(self, pid, tid, body, actor=actor, require_operator=require_operator))
 
     def _handle_cancel_task(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]

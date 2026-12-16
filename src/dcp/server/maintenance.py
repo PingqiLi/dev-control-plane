@@ -340,7 +340,12 @@ class WorkerMaintenance:
                     with self._sync_lock:
                         self._github_sync_in_flight.discard(target_pid)
 
-            if not self.app.lifecycle.start_background(f"gh-sync-{pid[:12]}", _run_sync):
+            try:
+                started = self.app.lifecycle.start_background(f"gh-sync-{pid[:12]}", _run_sync)
+            except RuntimeError:
+                _LOG.warning("Could not start background github sync for %s", pid, exc_info=True)
+                started = False
+            if not started:
                 with self._sync_lock:
                     self._github_sync_in_flight.discard(pid)
 

@@ -4,13 +4,13 @@ import logging
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import Any
 
 from dcp.core import ConflictError, TaskBoard, TaskRecord, ValidationError
 from dcp.core.acceptance_runs import completion_alignment
-from dcp.core.schema import check_safe_relpath
+from dcp.core.schema import check_finite_number, check_safe_relpath
 from dcp.core.tasks import can_transition, evaluate_task_completion
 from dcp.pipeline import (
     GoalCatalog,
@@ -20,6 +20,7 @@ from dcp.pipeline import (
 )
 from dcp.pipeline.goal_catalog import catalog_write
 from dcp.pipeline.issue_sync import resolve_github_sync_policy
+from dcp.server.services.patrol_service import record_patrol_event
 from dcp.server.services.task_notifications import suppress_task_operator_notifications
 
 
@@ -62,6 +63,54 @@ def transaction_tasks(app, conn):
     return TaskBoard(_TransactionDB(app.db, lambda: nullcontext(conn)))
 
 
+def has_operator_protected_gate(ctx: Mapping[str, Any] | None) -> bool:
+    if not isinstance(ctx, Mapping):
+        return False
+    return bool(
+        isinstance(ctx.get("human_signoff_pending"), Mapping)
+        or isinstance(ctx.get("rework_arbitration_meta"), Mapping)
+        or isinstance(ctx.get("patrol_decision_meta"), Mapping)
+        or bool(ctx.get("locked_rework_findings"))
+    )
+
+
+def requeue_task_impl(
+    app,
+    pid: str,
+    tid: str,
+    body: dict[str, Any],
+    *,
+    actor: str,
+    require_operator: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    expected_ct = str(body.get("claim_token") or "").strip() or None
+    reset_failures = parse_strict_bool(body, "reset_failures", True)
+    force_code_rework = parse_strict_bool(body, "force_code_rework", False)
+    allow_bypass_arbitration = parse_strict_bool(body, "allow_bypass_arbitration", False)
+    preserve_locked_findings = parse_strict_bool(body, "preserve_locked_findings", True)
+    needs_operator = allow_bypass_arbitration or (not preserve_locked_findings) or force_code_rework
+    if needs_operator and require_operator is not None:
+        require_operator()
+    cur_task = app.tasks.get(pid, tid)
+    if not needs_operator and require_operator is not None and has_operator_protected_gate(cur_task.context):
+        require_operator()
+    app.tasks.requeue_task(
+        pid,
+        tid,
+        actor=actor,
+        note=body.get("note"),
+        reset_failures=reset_failures,
+        expected_claim_token=expected_ct,
+        force_code_rework=force_code_rework,
+        allow_bypass_arbitration=allow_bypass_arbitration,
+        preserve_locked_findings=preserve_locked_findings,
+    )
+    refresh_goal_alignment_best_effort(app, pid)
+    record_patrol_event(app, pid, reason="task_requeue")
+    suppress_task_operator_notifications(app, pid, tid, reason="task_requeued")
+    return {"task": app.tasks.get(pid, tid).to_dict()}
+
+
 def complete_task_impl(
     app, pid: str, tid: str, body: dict[str, Any], *, actor: str = "local", require_operator: Callable[[], Any],
     from_decision: bool = False,
@@ -70,12 +119,9 @@ def complete_task_impl(
     raw_did = body.get("decision_id")
     expected_decision_id = str(raw_did).strip() if isinstance(raw_did, str) and raw_did.strip() else None
     raw_exp_upd = body.get("expected_updated_at")
-    expected_updated_at: float | None = None
-    if raw_exp_upd is not None:
-        try:
-            expected_updated_at = float(raw_exp_upd)
-        except (TypeError, ValueError) as exc:
-            raise ValidationError("expected_updated_at must be a number") from exc
+    expected_updated_at: float | None = (
+        check_finite_number(raw_exp_upd, "expected_updated_at") if raw_exp_upd is not None else None
+    )
     want_close = parse_strict_bool(body, "close_issue", True)
     bypass_acceptance = parse_strict_bool(body, "bypass_acceptance", False)
     with catalog_write(app.projects, pid, bypass_catalog=bypass_acceptance) as (conn, catalog_snapshot):

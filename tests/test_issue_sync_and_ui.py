@@ -320,7 +320,8 @@ def test_taskboard_ui_portal_navigation_xss_and_proxy_access_boundaries(tmp_path
     assert app.dispatch("GET", "/health", client_host="127.0.0.1").status == 200
     assert app.dispatch("HEAD", "/health", client_host="127.0.0.1").status == 200
     assert app.dispatch("GET", "/health", client_host="10.0.0.9").status == 403
-    # Loopback Bearer API call to /v1/ is allowed through to Bearer auth, while UI / on 127.0.0.1 stays 403
+    # Loopback Bearer API call to /v1/ MUST NOT bypass trusted proxy when auth is disabled (auth=None),
+    # and only passes through to Bearer auth when an Authenticator is configured (while UI / stays 403).
     assert (
         app.dispatch(
             "GET",
@@ -328,13 +329,40 @@ def test_taskboard_ui_portal_navigation_xss_and_proxy_access_boundaries(tmp_path
             headers={"Host": "127.0.0.1:8780", "Authorization": "Bearer dummy"},
             client_host="127.0.0.1",
         ).status
+        == 403
+    )
+    from dcp.core.auth import Authenticator
+    auth_app = ControlPlaneApp(
+        db,
+        auth=Authenticator.from_dict(
+            {"principals": [{"name": "cli", "token_env": "TEST_PROXY_CLI_TOK", "projects": ["*"], "scopes": ["projects:read"]}]},
+            environ={"TEST_PROXY_CLI_TOK": "valid-loopback-cli-token-123456"},
+        ),
+        proxy_access=proxy_cfg,
+    )
+    assert (
+        auth_app.dispatch(
+            "GET",
+            "/v1/projects",
+            headers={"Host": "127.0.0.1:8780", "Authorization": "Bearer valid-loopback-cli-token-123456"},
+            client_host="127.0.0.1",
+        ).status
         == 200
     )
     assert (
-        app.dispatch(
+        auth_app.dispatch(
+            "GET",
+            "/v1/projects",
+            headers={"Host": "127.0.0.1:8780", "Authorization": "Bearer dummy"},
+            client_host="127.0.0.1",
+        ).status
+        == 401
+    )
+    assert (
+        auth_app.dispatch(
             "GET",
             "/",
-            headers={"Host": "127.0.0.1:8780", "Authorization": "Bearer dummy"},
+            headers={"Host": "127.0.0.1:8780", "Authorization": "Bearer valid-loopback-cli-token-123456"},
             client_host="127.0.0.1",
         ).status
         == 403

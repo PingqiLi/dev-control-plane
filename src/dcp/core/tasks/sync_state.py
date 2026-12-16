@@ -633,6 +633,8 @@ class TaskSyncStateMixin:
         )
         discard_observations(conn, project_id, task_id)
         conn.execute("DELETE FROM path_leases WHERE project_id = ? AND task_id = ?", (project_id, task_id))
+        from ..coordination import CoordinationStore
+        CoordinationStore.notify_released(conn, project_id, task_id, ts)
         if state == "done":
             self._unblock_dependents(conn, project_id, ts)
         return self.get(project_id, task_id, conn=conn), action

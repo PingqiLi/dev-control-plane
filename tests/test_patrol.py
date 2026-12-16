@@ -500,17 +500,16 @@ def test_expired_reserved_escalation_releases_claim_but_keeps_decision(tmp_path)
     app.tasks.claim_task("demo", "urgent", owner_thread="next", harness="codex")
 
 
-@pytest.mark.parametrize("holder_state", ["verifying", "fenced"])
+@pytest.mark.parametrize("holder_state", ["fenced", "verifying_fenced"])
 def test_unreleasable_expired_holder_still_reports_path_contention(tmp_path, holder_state):
     app, spec = _make_app(tmp_path)
     for tid in ("holder", "urgent"):
         app.tasks.add_task("demo", TaskSpec(tid, tid, owned_paths=("src",), priority=10), now=100)
     app.tasks.claim_task("demo", "holder", owner_thread="worker", harness="codex", lease_seconds=60, now=100)
-    if holder_state == "verifying":
+    app.tasks.update_task_context("demo", "holder", {"delivery_fence": {"operation_id": "op", "expires_at": 200}})
+    if holder_state == "verifying_fenced":
         with app.db.write() as conn:
             conn.execute("UPDATE tasks SET state='verifying' WHERE task_id='holder'")
-    else:
-        app.tasks.update_task_context("demo", "holder", {"delivery_fence": {"operation_id": "op", "expires_at": 200}})
     finding, = board_health(app.db, spec, now=160)["findings"]
     assert (finding["kind"], finding["affected_task_ids"]) == ("path_lock_contention", ["urgent"])
     assert app.tasks.expire_task_leases(project_id="demo", now=160) == []

@@ -117,9 +117,9 @@ def verify_github_hmac(raw_body: bytes, signature_header: str | None, secret: st
     if not secret:
         raise ValidationError("webhook secret is not configured")
     if not signature_header or not signature_header.startswith("sha256="):
-        raise AuthenticationError("missing or malformed X-Hub-Signature-256 header")
+        raise AuthenticationError("webhook authentication failed")
     expected = "sha256=" + hmac.new(
         secret.encode("utf-8"), raw_body, hashlib.sha256
     ).hexdigest()
     if not hmac.compare_digest(expected, signature_header):
-        raise AuthenticationError("invalid webhook HMAC signature")
+        raise AuthenticationError("webhook authentication failed")

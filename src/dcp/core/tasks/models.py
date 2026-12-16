@@ -69,6 +69,7 @@ SERVER_RESERVED_CONTEXT_KEYS: frozenset[str] = frozenset(
         "claimed_at",
         "last_owner_thread",
         "last_owner_harness",
+        "author_principal",
         "recent_commits",
         "cancel_reason",
         "cancelled_at",

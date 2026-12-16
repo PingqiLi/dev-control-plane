@@ -43,17 +43,15 @@ class NotifyRouterMixin:
         return principal
 
     def _allowed_project_ids(self, principal: Any, requested_project_id: str | None = None) -> set[str] | None:
+        if requested_project_id and "*" not in principal.projects and requested_project_id not in principal.projects:
+            raise AuthorizationError(f"not authorized for project '{requested_project_id}'")
         all_pids = {p.spec.project_id for p in self.projects.list()}
         if "*" in principal.projects:
             allowed = all_pids
         else:
             allowed = all_pids & set(principal.projects)
         if requested_project_id:
-            if requested_project_id not in allowed:
-                if requested_project_id in all_pids:
-                    raise AuthorizationError(f"not authorized for project '{requested_project_id}'")
-                return set()
-            return {requested_project_id}
+            return {requested_project_id} if requested_project_id in allowed else set()
         return allowed
 
     def _relay_claim_projects(self, principal: Any, requested: list[str] | None) -> set[str]:
@@ -131,9 +129,11 @@ class NotifyRouterMixin:
         return HttpResponse(200, {"notifications": items, "uncertain_to_reconcile": uncertain})
 
     def _handle_settle_operator_notification(self, params, raw_body, headers, query) -> HttpResponse:
+        principal = self._authenticate_notify_relay(headers, allow_scoped_list=True)
         nid = params["nid"]
         existing = self.notifications.get(nid)
-        self._authenticate_notify_relay(headers, project_id=existing["project_id"])
+        if self.auth is not None and "*" not in principal.projects and existing["project_id"] not in principal.projects:
+            raise AuthorizationError(f"not authorized for project '{existing['project_id']}'")
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
         settled = self.notifications.settle(
             nid,
@@ -158,9 +158,11 @@ class NotifyRouterMixin:
         return HttpResponse(200, {"notification": settled})
 
     def _handle_reconcile_operator_notification(self, params, raw_body, headers, query) -> HttpResponse:
+        principal = self._authenticate_notify_relay(headers, allow_scoped_list=True)
         nid = params["nid"]
         existing = self.notifications.get(nid)
-        self._authenticate_notify_relay(headers, project_id=existing["project_id"])
+        if self.auth is not None and "*" not in principal.projects and existing["project_id"] not in principal.projects:
+            raise AuthorizationError(f"not authorized for project '{existing['project_id']}'")
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
         settled = self.notifications.reconcile(
             nid,

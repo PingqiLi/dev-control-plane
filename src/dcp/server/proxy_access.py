@@ -139,6 +139,7 @@ class TrustedProxyConfig:
         headers: dict[str, str],
         *,
         client_host: str | None = None,
+        has_bearer_auth: bool = True,
     ) -> str | None:
         """Validate trusted proxy headers. Returns authenticated user login or None."""
         if not self.enabled:
@@ -150,11 +151,16 @@ class TrustedProxyConfig:
         if path == "/health" and method in ("GET", "HEAD") and peer_is_loopback:
             return None
 
+        # GitHub webhooks are authenticated by per-project HMAC-SHA256 signatures.
+        if method == "POST" and re.fullmatch(r"/v1/projects/[^/]+/webhooks/github", path):
+            return None
+
         host_hdr = (headers.get("host") or "").strip().lower()
         # Allow loopback CLI / Pull Runner Bearer API calls on /v1/ to pass through to
-        # ControlPlaneApp's strict Bearer Authenticator (never bypasses auth, never allows UI routes).
+        # ControlPlaneApp's strict Bearer Authenticator (only when Bearer auth is actually enabled).
         if (
-            peer_is_loopback
+            has_bearer_auth
+            and peer_is_loopback
             and re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", host_hdr)
             and (headers.get("authorization") or "").startswith("Bearer ")
             and path.startswith("/v1/")

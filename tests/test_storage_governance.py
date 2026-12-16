@@ -466,9 +466,10 @@ def test_expired_slot_reuse_rejects_old_stage_receipt(tmp_path):
     with pytest.raises(ConflictError):
         mgr.activate(old.slot, generation=old.generation, commit_sha=old.commit_sha, digest=old.digest)
     with pytest.raises(ConflictError):
-        mgr.activate(new.slot, expected_current_sha="other", allow_rollback=True,
+        mgr.activate(new.slot, expected_current_sha="other",
                      generation=new.generation, commit_sha=new.commit_sha, digest=new.digest)
-    assert mgr.activate(new.slot, generation=new.generation, commit_sha=new.commit_sha, digest=new.digest) == new
+    assert mgr.activate(new.slot, expected_current_sha="other", allow_rollback=True,
+                        generation=new.generation, commit_sha=new.commit_sha, digest=new.digest) == new
 
 
 def test_transitive_receipt_and_runner_local_addresses(app, tmp_path):

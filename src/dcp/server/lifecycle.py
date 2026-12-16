@@ -118,14 +118,16 @@ class ShutdownController:
 
     def shutdown(self, app, *, pool=None, server=None, timeout=10.0):
         self.begin(timeout)
-        if server is not None:
-            server.stop_accepting(self.remaining(drain=True))
-            server.server_close()
-        self.drain(app, pool)
         try:
-            self.finish_within_deadline("warm-pool-cleanup", app.workspaces.close)
+            if server is not None:
+                server.stop_accepting(self.remaining(drain=True))
+                server.server_close()
+            self.drain(app, pool)
         finally:
-            app.db.close()
+            try:
+                self.finish_within_deadline("warm-pool-cleanup", app.workspaces.close)
+            finally:
+                app.db.close()
 
     def drain(self, app, pool):
         app.shadow_reviews.stop(timeout=0)

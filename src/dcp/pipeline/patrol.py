@@ -202,7 +202,7 @@ def _holds_claim(task):
 
 
 def _releasable_expired_claim(task, now):
-    return (task.state in ("claimed", "escalated") and task.claim_lease_until is not None
+    return (task.state in ("claimed", "verifying", "escalated") and task.claim_lease_until is not None
             and task.claim_lease_until <= now and _holds_claim(task)
             and not has_active_delivery_fence(task.context, now=now))
 

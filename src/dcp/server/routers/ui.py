@@ -201,9 +201,12 @@ class UiRouterMixin:
                 self._authenticate(headers, "tasks:read", requested_pid)
         return self._visible_projects(principal)
 
-    def _ui_compound_overview(self, projects, acceptance_by_project):
+    def _ui_compound_overview(self, projects, acceptance_by_project, *, include_governance_items: bool = True):
         overview = build_compound_global_overview(self.db, projects)
         for project in overview["projects"]:
+            if not include_governance_items:
+                project["open_governance_items"] = []
+                continue
             items = project.get("open_governance_items", [])
             if any(t.get("state") == "awaiting_acceptance" for t in items):
                 pid = project["project_id"]
@@ -214,7 +217,13 @@ class UiRouterMixin:
         return overview
 
     def _handle_ui_compound_overview(self, params, raw_body, headers, query) -> HttpResponse:
-        overview = self._ui_compound_overview(self._ui_project_records(headers), {})
+        principal = None
+        if self.auth is not None and not (self.proxy_access.enabled and headers.get("x-dcp-proxy-user")):
+            principal = self._authenticate(headers, "projects:read", None, allow_scoped_list=True)
+        can_read_tasks = principal is None or "tasks:read" in principal.scopes
+        overview = self._ui_compound_overview(
+            self._visible_projects(principal), {}, include_governance_items=can_read_tasks,
+        )
         pids = [p["project_id"] for p in overview["projects"]]
         active_pid = str(query.get("active_pid") or "").strip()
         if active_pid not in pids:
@@ -478,7 +487,9 @@ class UiRouterMixin:
         pid, tid = params["pid"], params["tid"]
         actor = self._authorize_ui_browser(headers, "tasks:write", pid)
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
-        return _sanitize_browser_task_response(self._requeue_task_impl(pid, tid, body, actor=actor))
+        return _sanitize_browser_task_response(self._requeue_task_impl(
+            pid, tid, body, actor=actor, require_operator=lambda: self._authorize_ui_browser(headers, "projects:write", pid),
+        ))
 
     def _handle_ui_cancel_task(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]
@@ -506,16 +517,14 @@ class UiRouterMixin:
         pid, tid = params["pid"], params["tid"]
         body = self._parse_json(raw_body)  # type: ignore[attr-defined]
         raw_action = str(body.get("action") or "").strip().lower()
-        resolved_action = self._resolve_decision_action(pid, tid, body)  # type: ignore[attr-defined]
-        scope = (
-            "projects:write"
-            if (
-                raw_action in OPERATOR_PRIVILEGED_DECISION_ACTIONS
-                or resolved_action in OPERATOR_PRIVILEGED_DECISION_ACTIONS
-            )
-            else "tasks:write"
-        )
-        actor = self._authorize_ui_browser(headers, scope, pid)
+        if raw_action in OPERATOR_PRIVILEGED_DECISION_ACTIONS:
+            resolved_action = raw_action
+            actor = self._authorize_ui_browser(headers, "projects:write", pid)
+        else:
+            actor = self._authorize_ui_browser(headers, "tasks:write", pid)
+            resolved_action = self._resolve_decision_action(pid, tid, body)  # type: ignore[attr-defined]
+            if resolved_action in OPERATOR_PRIVILEGED_DECISION_ACTIONS:
+                actor = self._authorize_ui_browser(headers, "projects:write", pid)
         return _sanitize_browser_task_response(self._submit_decision_impl(
             pid,
             tid,

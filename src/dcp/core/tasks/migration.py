@@ -44,6 +44,53 @@ def _detach_paths(conn, project_id, clean_old, clean_new):
     return leases
 
 
+def _rewrite_consolidation_references(
+    conn: Any, project_id: str, old_task_id: str, new_task_id: str, ts: float,
+) -> list[str]:
+    updated: list[str] = []
+    rows = conn.execute(
+        "SELECT task_id, blocked_reason, context_json FROM tasks WHERE project_id = ? AND task_id != ? "
+        "AND (json_extract(context_json, '$.consolidated_into') = ? "
+        "     OR json_extract(context_json, '$.consolidated_children') IS NOT NULL) "
+        "ORDER BY task_id ASC",
+        (project_id, new_task_id, old_task_id),
+    ).fetchall()
+    for row in rows:
+        tctx = loads_strict_json(row["context_json"])
+        changed = False
+        new_blocked = row["blocked_reason"]
+        if tctx.get("consolidated_into") == old_task_id:
+            tctx["consolidated_into"] = new_task_id
+            if new_blocked == f"consolidated_into:{old_task_id}":
+                new_blocked = f"consolidated_into:{new_task_id}"
+            changed = True
+        children = tctx.get("consolidated_children")
+        if isinstance(children, list):
+            new_children = []
+            children_changed = False
+            for entry in children:
+                if isinstance(entry, str) and entry == old_task_id:
+                    new_children.append(new_task_id)
+                    children_changed = True
+                elif isinstance(entry, dict) and entry.get("task_id") == old_task_id:
+                    new_children.append({**entry, "task_id": new_task_id})
+                    children_changed = True
+                else:
+                    new_children.append(entry)
+            if children_changed:
+                tctx["consolidated_children"] = new_children
+                changed = True
+        if changed:
+            tid = str(row["task_id"])
+            conn.execute(
+                "UPDATE tasks SET blocked_reason = ?, context_json = ?, updated_at = ? "
+                "WHERE project_id = ? AND task_id = ?",
+                (new_blocked, canonical_text(tctx), ts, project_id, tid),
+            )
+            updated.append(tid)
+    return updated
+
+
 class TaskMigrationMixin:
     """Mixin handling local task numbering and atomic rekeying."""
 
@@ -388,6 +435,7 @@ class TaskMigrationMixin:
                     (canonical_text(rewritten), ts, project_id, dep_tid),
                 )
                 updated_dependents.append(dep_tid)
+            _rewrite_consolidation_references(conn, project_id, clean_old, clean_new, ts)
 
             # Re-associate historical task audit rows so audit timeline follows the rekeyed task.
             audit_cur = conn.execute(

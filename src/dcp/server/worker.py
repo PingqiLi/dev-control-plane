@@ -1413,12 +1413,17 @@ def _execute_operation(
                 if not live_base_for_cat:
                     err_msg = f"catalog governance check failed: unable to resolve target branch head for protected '{cat_relpath}'"
                     return "failed", {"delivered": False, "error": err_msg}, err_msg
-                diff_proc = subprocess.run(
-                    ["git", "--git-dir", cat_repo_str, "diff", "--name-only", f"{live_base_for_cat}..{head}"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                try:
+                    diff_proc = subprocess.run(
+                        ["git", "-C", cat_repo_str, "diff", "--name-only", f"{live_base_for_cat}..{head}"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=30,
+                    )
+                except subprocess.TimeoutExpired:
+                    err_msg = f"catalog governance check failed: git diff timed out for protected '{cat_relpath}'"
+                    return "failed", {"delivered": False, "error": err_msg}, err_msg
                 if diff_proc.returncode != 0:
                     err_msg = f"catalog governance check failed: unable to compute git diff for protected '{cat_relpath}'"
                     return "failed", {"delivered": False, "error": err_msg}, err_msg
@@ -2347,5 +2352,10 @@ class WorkerPool(WorkerMaintenance):
                 notify_uncertain_operation(self.app, settled, error=settled.error)
             except StaleClaimError:
                 pass
+            except Exception:
+                _LOG.warning(
+                    "failed to interrupt in-flight delivery %s/%s during shutdown",
+                    op.project_id, op.operation_id, exc_info=True,
+                )
             finally:
                 cancel.set()
