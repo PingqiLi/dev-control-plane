@@ -137,6 +137,9 @@ def retire_older(pid, task, token, head, base):
         return None
 
     def retire(conn):
+        from . import continuation_recovery
+
+        now = time.time()
         conn.execute(
             "UPDATE task_messages SET state='suppressed', delivery_state=CASE WHEN delivery_state='delivering' "
             "THEN 'uncertain' WHEN delivery_state IN ('unclaimed','failed') THEN 'suppressed' ELSE delivery_state END, "
@@ -144,7 +147,8 @@ def retire_older(pid, task, token, head, base):
             "WHERE project_id=? AND target_task_id=? AND target_owner_gen=? "
             "AND from_principal=? AND state IN ('pending','delivered') "
             "AND json_valid(body) AND (json_extract(body, '$.commit_sha') != ? OR json_extract(body, '$.base_sha') != ?)",
-            (time.time(), pid, task.task_id, task.context.get("owner_gen"), SENDER, head, base))
+            (now, pid, task.task_id, task.context.get("owner_gen"), SENDER, head, base))
+        continuation_recovery.retire_older_in_tx(conn, pid, task, now=now)
     return retire
 
 

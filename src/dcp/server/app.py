@@ -637,12 +637,13 @@ class ControlPlaneApp(
 
     def _handle_resume_project(self, params, raw_body, headers, query) -> HttpResponse:
         pid = params["pid"]
+        on_resume = lambda conn, ts: self.coordination.notify_project_resumed(conn, pid, now=ts)
         if self._parse_json(raw_body).get("settings_action") is True:
             self._authorize_ui_browser(headers, "projects:write", pid)
-            project = self.projects.set_state(pid, "active")
+            project = self.projects.set_state(pid, "active", on_resume=on_resume)
             return HttpResponse(200, {"state": project.state})
         self._authenticate(headers, "projects:write", pid)
-        return HttpResponse(200, {"project": self.projects.set_state(pid, "active").to_dict()})
+        return HttpResponse(200, {"project": self.projects.set_state(pid, "active", on_resume=on_resume).to_dict()})
 
     def trigger_git_backup_async(
         self,

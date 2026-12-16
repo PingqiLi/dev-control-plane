@@ -125,6 +125,8 @@ SERVER_RESERVED_CONTEXT_KEYS: frozenset[str] = frozenset(
         "exploratory_acceptance",
         "dependency_links",
         "standalone_reason",
+        "pause_interrupted_attempt",
+        "user_stopped_delivery",
     }
 )
 SPEC_BUMP_FIELDS: frozenset[str] = frozenset(

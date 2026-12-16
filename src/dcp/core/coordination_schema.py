@@ -38,8 +38,9 @@ TASK_MESSAGES_SCHEMA = """(
     CHECK (target_task_id IS NOT NULL OR (target_owner_thread IS NOT NULL AND target_harness IS NOT NULL))
 )"""
 
-# The colon keeps this internal sender distinct from API principal slugs.
+# The colon keeps internal senders distinct from API principal slugs.
 DEPENDENCY_SENDER = "dcp:dependency"
+CONTINUATION_SENDER = "dcp:continuation"
 
 # Unaddressed messages belong to the task inbox across claims. Session-addressed wakes
 # additionally require the same owner generation. Terminal tasks accept neither.

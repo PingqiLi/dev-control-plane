@@ -12,6 +12,7 @@ from typing import Any
 
 from ..services import path_delivery
 from ...core.review_policy import review_pre_land_cfg
+from ...core import continuation_recovery
 from ...core.merge_recovery import retire_older
 from ...core import (
     AuthenticationError,
@@ -354,7 +355,7 @@ class DeliverRouterMixin:
             raise ValidationError("source_repo_path must come from protected project config, not API payload")
         proj = self.projects.get(pid)
         if proj.state != "active":
-            raise ConflictError(f"project '{pid}' is paused")
+            continuation_recovery.record_pause_and_raise(self.db, pid, body, op_kind="verify")
         mode = str(body.get("mode", "targeted"))
         if mode not in ("targeted", "full", "precheck"):
             raise ValidationError(f"unsupported verify mode: {mode}")
@@ -616,7 +617,14 @@ class DeliverRouterMixin:
     def _handle_cancel_op(self, params, raw_body, headers, query) -> HttpResponse:
         pid, op_id = params["pid"], params["op_id"]
         self._authenticate(headers, "operations:write", pid)  # type: ignore[attr-defined]
-        return HttpResponse(200, {"operation": self.ops.request_cancel(pid, op_id).to_dict()})
+        body = self._parse_json(raw_body) if raw_body else {}  # type: ignore[attr-defined]
+        op = self.ops.request_cancel(
+            pid, op_id,
+            cancel_source=body.get("cancel_source"),
+            cancel_reason=body.get("cancel_reason"),
+            on_cancelled=lambda conn, rec: self.coordination.notify_operation_cancelled_in_tx(conn, rec),
+        )
+        return HttpResponse(200, {"operation": op.to_dict()})
 
     def _handle_resolve_op(self, params, raw_body, headers, query) -> HttpResponse:
         pid, op_id = params["pid"], params["op_id"]
@@ -694,7 +702,7 @@ class DeliverRouterMixin:
             raise ValidationError("source_repo_path must come from protected project config, not API payload")
         proj = self.projects.get(pid)
         if proj.state != "active":
-            raise ConflictError(f"project '{pid}' is paused")
+            continuation_recovery.record_pause_and_raise(self.db, pid, body, op_kind="land")
         head = check_git_sha(body["commit_sha"], "commit_sha")
         expected_base = body.get("expected_base_sha")
         if expected_base is not None:

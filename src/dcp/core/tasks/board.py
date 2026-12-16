@@ -1150,6 +1150,7 @@ class TaskBoard(
                 if prow["prior_gen"] is not None:
                     CoordinationStore.notify_ready(self, conn, project_id, prow["task_id"], ts, prow["prior_gen"])
                 unblocked.append(prow["task_id"])
+        CoordinationStore.notify_acceptance_unblocked(conn, project_id, ts)
         return unblocked
 
     def _demote_unsatisfied_ready_tasks(self, conn: Connection, project_id: str, ts: float) -> list[str]:

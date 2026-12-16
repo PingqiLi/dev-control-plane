@@ -43,7 +43,7 @@ from ..core import (
     ValidationError,
 )
 from .services import merge_preview, path_delivery
-from ..core import merge_recovery
+from ..core import continuation_recovery, merge_recovery
 from ..core.errors import DetailedConflictError
 from .services.candidate_precheck import before_review, finish_verification
 from .services.scheduled_verify import advance_cursor, unchanged_head
@@ -2226,6 +2226,8 @@ class WorkerPool(WorkerMaintenance):
         if recovery := merge_recovery.recovery_for(op, outcome, result):
             result = {**result, "recovery": recovery}
             on_finish = self.app.coordination.merge_notice_callback(op, recovery, on_finish)
+        elif cont := continuation_recovery.recovery_for_operation(op, outcome, result, error):
+            on_finish = self.app.coordination.continuation_notice_callback(op, cont, on_finish)
         self.app.ops.finish(
             op.project_id, op.operation_id, op.claim_token or "",
             outcome=outcome, result=result, error=error, on_finish=on_finish,
@@ -2244,6 +2246,7 @@ class WorkerPool(WorkerMaintenance):
                 self.stats.inc("task_leases_expired", len(expired_tasks))
             self.app.tasks.unblock_due_tasks()
             self._maintain_operator_notifications()
+            self.app.coordination.sweep_idle_owned_tasks()
 
         if self._stop.is_set():
             return False

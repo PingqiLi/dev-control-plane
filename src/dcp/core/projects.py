@@ -10,6 +10,7 @@ import math
 import re
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -780,13 +781,18 @@ class ProjectRegistry:
             return [self._row_to_project(r) for r in rows]
 
     def set_state(
-        self, project_id: str, state: str, *, now: float | None = None
+        self,
+        project_id: str,
+        state: str,
+        *,
+        now: float | None = None,
+        on_resume: Callable[[sqlite3.Connection, float], Any] | None = None,
     ) -> RegisteredProject:
         if state not in ("active", "paused"):
             raise ValidationError(f"invalid project state: {state}")
         ts = time.time() if now is None else now
         with self.db.write() as conn:
-            existing = conn.execute("SELECT updated_at FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            existing = conn.execute("SELECT state, updated_at FROM projects WHERE project_id = ?", (project_id,)).fetchone()
             if existing is None:
                 raise NotFoundError(f"project not found: {project_id}")
             ts = max(ts, math.nextafter(existing["updated_at"], math.inf))
@@ -794,6 +800,8 @@ class ProjectRegistry:
                 "UPDATE projects SET state = ?, updated_at = ? WHERE project_id = ?",
                 (state, ts, project_id),
             )
+            if existing["state"] == "paused" and state == "active" and on_resume is not None:
+                on_resume(conn, ts)
             row = conn.execute(
                 "SELECT * FROM projects WHERE project_id = ?", (project_id,)
             ).fetchone()

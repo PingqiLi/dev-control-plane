@@ -716,8 +716,18 @@ class OperationEngine:
         return expired
 
     def request_cancel(
-        self, project_id: str, operation_id: str, *, now: float | None = None
+        self,
+        project_id: str,
+        operation_id: str,
+        *,
+        cancel_source: str | None = None,
+        cancel_reason: str | None = None,
+        on_cancelled: Callable[[sqlite3.Connection, OperationRecord], None] | None = None,
+        now: float | None = None,
     ) -> OperationRecord:
+        from .continuation_recovery import normalize_cancel_provenance
+
+        norm_source, norm_reason = normalize_cancel_provenance(cancel_source, cancel_reason)
         ts = time.time() if now is None else now
         with self.db.write() as conn:
             row = conn.execute(
@@ -727,29 +737,46 @@ class OperationEngine:
             if row is None:
                 raise NotFoundError(f"operation not found: {project_id}/{operation_id}")
             state = row["state"]
+            auth = loads_strict_json(row["authority_json"]) if row["authority_json"] else {}
+            if not isinstance(auth, dict):
+                auth = {}
+            if state in ("queued", "running"):
+                auth = {
+                    **auth,
+                    "cancel_source": norm_source,
+                    "cancelled_at": ts,
+                    **({"cancel_reason": norm_reason} if norm_reason else {}),
+                }
             result = loads_strict_json(row["result_inline"]) if row["result_inline"] and state == "queued" else None
             if (state == "queued" and isinstance(result, dict) and isinstance(result.get("path_wait"), dict)
                     and result["path_wait"].get("version") == 1):
                 self._change_queued_wait(conn, project_id, row, result, "cancelled", ts)
+                conn.execute(
+                    "UPDATE operations SET authority_json = ? WHERE project_id = ? AND operation_id = ?",
+                    (canonical_text(auth), project_id, operation_id),
+                )
             elif state == "queued":
                 conn.execute(
                     "UPDATE operations SET state = 'cancelled', cancel_requested = 1, "
-                    "version = version + 1, updated_at = ? "
+                    "authority_json = ?, version = version + 1, updated_at = ? "
                     "WHERE project_id = ? AND operation_id = ?",
-                    (ts, project_id, operation_id),
+                    (canonical_text(auth), ts, project_id, operation_id),
                 )
             elif state == "running":
                 conn.execute(
                     "UPDATE operations SET state = 'cancel_requested', cancel_requested = 1, "
-                    "version = version + 1, updated_at = ? "
+                    "authority_json = ?, version = version + 1, updated_at = ? "
                     "WHERE project_id = ? AND operation_id = ?",
-                    (ts, project_id, operation_id),
+                    (canonical_text(auth), ts, project_id, operation_id),
                 )
             updated = conn.execute(
                 "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
                 (project_id, operation_id),
             ).fetchone()
-            return self.row_to_op(updated)
+            rec = self.row_to_op(updated)
+            if state in ("queued", "running") and on_cancelled is not None:
+                on_cancelled(conn, rec)
+            return rec
 
     def resolve_uncertain(
         self,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import math
 import re
 import shlex
@@ -16,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .coordination_schema import DEPENDENCY_SENDER, LIVE_TASK_TARGET, coordination_v2_ready, ensure_coordination_v2_schema
 from .db import StateDB
-from . import dependency_notifications, merge_recovery
+from . import continuation_recovery, dependency_notifications, merge_recovery
 from .tasks.models import TaskRecord, normalize_owned_paths, paths_overlap
 from .errors import CapacityError, ConflictError, NotFoundError, StaleClaimError, ValidationError
 from .harness_policy import SESSION_ADDRESS, canonical_name
@@ -344,6 +345,52 @@ class CoordinationStore:
     def merge_notice_callback(self, op, recovery, previous=None):
         return merge_recovery.notice_callback(self.db, self._send_in_tx, op, recovery, previous)
 
+    def continuation_notice_callback(self, op, recovery, previous=None):
+        return continuation_recovery.notice_callback(self.db, self._send_in_tx, op, recovery, previous)
+
+    @classmethod
+    def notify_acceptance_unblocked(cls, conn, pid, now):
+        conn.execute("SAVEPOINT acceptance_unblock_notice")
+        try:
+            return continuation_recovery.notify_acceptance_unblocked(conn, cls._send_in_tx, pid, now)
+        except Exception as exc:
+            conn.execute("ROLLBACK TO acceptance_unblock_notice")
+            logging.getLogger(__name__).warning("Acceptance unblock notice unavailable for %s (%s)", pid, type(exc).__name__)
+            return []
+        finally:
+            conn.execute("RELEASE acceptance_unblock_notice")
+
+    def notify_project_resumed(self, conn, pid, *, now=None):
+        conn.execute("SAVEPOINT project_resume_notice")
+        try:
+            return continuation_recovery.notify_project_resumed(conn, self.db, self._send_in_tx, pid, now=now)
+        except Exception as exc:
+            conn.execute("ROLLBACK TO project_resume_notice")
+            logging.getLogger(__name__).warning("Project resume notice unavailable for %s (%s)", pid, type(exc).__name__)
+            return []
+        finally:
+            conn.execute("RELEASE project_resume_notice")
+
+    def notify_operation_cancelled_in_tx(self, conn, op, *, now=None):
+        ts = _clock(now)
+        conn.execute("SAVEPOINT op_cancel_notice")
+        try:
+            continuation_recovery.mark_user_stopped_delivery(conn, self.db, op, now=ts)
+            if op.state == "cancelled":
+                rec = continuation_recovery.recovery_for_operation(op, "cancelled", op.result, op.error)
+                if rec is not None:
+                    continuation_recovery.queue_operation_recovery_in_tx(conn, self.db, self._send_in_tx, op, rec, ts)
+        except Exception as exc:
+            conn.execute("ROLLBACK TO op_cancel_notice")
+            logging.getLogger(__name__).warning("Operation cancel notice unavailable for %s/%s (%s)", op.project_id, op.operation_id, type(exc).__name__)
+        finally:
+            conn.execute("RELEASE op_cancel_notice")
+
+    def sweep_idle_owned_tasks(self, *, project_id=None, cooldown_seconds=continuation_recovery.IDLE_WAKE_COOLDOWN_SECONDS, now=None):
+        return continuation_recovery.sweep_idle_owned_tasks(
+            self.db, self._send_in_tx, project_id=project_id, cooldown_seconds=cooldown_seconds, now=now
+        )
+
     @classmethod
     def notify_ready(cls, board, conn, pid, tid, now, prior_gen):
         dependency_notifications.notify_ready(board, conn, pid, tid, now, prior_gen, cls._enqueue_resume)
@@ -599,8 +646,9 @@ class CoordinationStore:
         filters.append(f"(target_task_id IS NULL OR state IN ('acked','acknowledged') OR {LIVE_TASK_TARGET})")
         with self.db.read() as conn:
             ts = _clock(now)
-            params: list[Any] = [project_id, ts, ts]
+            params: list[Any] = [project_id, ts, ts, ts]
             filters.append(merge_recovery.LIVE_NOTICE)
+            filters.append(continuation_recovery.LIVE_NOTICE)
             if not include_read:
                 filters.append("state NOT IN ('acked','acknowledged')")
             for col, value in (("target_task_id", task_id), ("target_harness", target_harness),
@@ -669,6 +717,8 @@ class CoordinationStore:
             message["metadata"] = dependency_notifications.resume_metadata(conn, message, ts)
         if message["from_principal"] == merge_recovery.SENDER:
             message["metadata"] = merge_recovery.metadata(conn, message, ts)
+        if message["from_principal"] == continuation_recovery.SENDER:
+            message["metadata"] = continuation_recovery.metadata(conn, message, ts)
         return message
 
     def _ack_in_tx(self, conn, project_id, message_id, actor, ts):
@@ -896,7 +946,8 @@ class CoordinationStore:
             conn.execute(
                 f"UPDATE task_messages SET state = 'suppressed', delivery_state = 'suppressed', {_CLEAR_CLAIM}, "
                 "updated_at = ? WHERE state = 'pending' AND expires_at > ? AND target_task_id IS NOT NULL "
-                f"AND NOT ({LIVE_TASK_TARGET} AND {merge_recovery.LIVE_NOTICE})", (ts, ts, ts),
+                f"AND NOT ({LIVE_TASK_TARGET} AND {merge_recovery.LIVE_NOTICE} AND {continuation_recovery.LIVE_NOTICE})",
+                (ts, ts, ts, ts),
             )
             filters = ["target_owner_thread IS NOT NULL", "target_harness IS NOT NULL",
                        "state = 'pending'", "expires_at > ?", "(delivery_state = 'unclaimed' OR "
