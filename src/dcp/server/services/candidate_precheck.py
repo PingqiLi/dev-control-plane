@@ -5,6 +5,7 @@ import shlex
 
 from ...core.verify_policy import VerificationSkipped
 from ...pipeline.verify_dispatch import operation_outcome
+from .elastic_candidate import try_candidate
 
 
 def before_review(app, spec, plugin, op, cancel, observations):
@@ -55,6 +56,10 @@ def before_review(app, spec, plugin, op, cancel, observations):
 def finish_verification(app, spec, plugin, op, cancel, prefix):
     payload = op.payload
     with app.lifecycle.cancellation(cancel):
+        if prefix is None:
+            remote = try_candidate(app, spec, plugin, op, cancel)
+            if remote is not None:
+                return remote
         return app.verifier.run_for_project(
             spec, plugin, aggregate_key=op.aggregate_key, commit_sha=payload["commit_sha"],
             changed_files=tuple(payload.get("changed_files", ())),
