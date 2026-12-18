@@ -1026,7 +1026,7 @@ def render_board_page(
           <div class="header-task-controls view-only-tasks" id="desktop-header-controls"></div>
           <div class="layout-switch view-only-tasks" role="group" aria-label="切换看板、列表或依赖图视图">
             <button type="button" class="layout-btn is-active" data-layout-mode="board" title="4 列全景看板 (k 任意页面直达 / b 切换列表)">看板</button>
-            <button type="button" class="layout-btn" data-layout-mode="list" title="每行一项任务，便于逐条浏览（b 切换）">列表</button>
+            <button type="button" class="layout-btn" data-layout-mode="list" title="每行一项任务，便于逐条浏览 (l 任意页面直达 / b 切换看板)">列表</button>
             <button type="button" class="layout-btn" data-layout-mode="dag" title="交互式任务依赖图 (g 任意页面直达)">依赖图</button>
           </div>
           <button type="button" class="btn btn-primary btn-xs js-trigger-new-task">+ 新建</button>

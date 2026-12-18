@@ -1,4 +1,4 @@
-"""Tests for global UI keyboard navigation shortcuts (G -> DAG, K -> Kanban, Cmd+1..9 -> switch project)."""
+"""Tests for global UI keyboard navigation shortcuts (G -> DAG, K -> Kanban, L -> List, Cmd+1..9 -> switch project)."""
 
 from __future__ import annotations
 
@@ -53,8 +53,9 @@ def test_project_switcher_shortcut_markup_csp_and_tooltips(tmp_path: Path) -> No
         assert f'<kbd class="sb-proj-kbd" aria-hidden="true">⌘{idx}</kbd>' in html
         assert f"(⌘{idx})" in html
 
-    # Updated layout and inspector tooltips (k freed from inspector-prev, mapped to Kanban)
+    # Updated layout and inspector tooltips (k freed from inspector-prev -> Kanban, l freed -> List)
     assert 'data-layout-mode="board" title="4 列全景看板 (k 任意页面直达 / b 切换列表)"' in html
+    assert 'data-layout-mode="list" title="每行一项任务，便于逐条浏览 (l 任意页面直达 / b 切换看板)"' in html
     assert 'data-layout-mode="dag" title="交互式任务依赖图 (g 任意页面直达)"' in html
     assert 'id="inspector-prev" title="上一条任务 (↑)"' in html
     assert "(k / ↑)" not in html
@@ -380,7 +381,21 @@ assert.equal(press("K", { shiftKey: true }), true);
 assert.equal(body.dataset.view, "tasks");
 assert.equal(body.dataset.layout, "board");
 
-// 5. G and K work from EVERY non-tasks view (inbox, goal, review, scorecard, infra, compound)
+// 4b. Pressing L from Kanban -> jumps directly to List, and L again is idempotent
+assert.equal(press("l"), true);
+assert.equal(body.dataset.view, "tasks");
+assert.equal(body.dataset.layout, "list");
+assert.equal(listBoard.classList.contains("hidden"), false);
+assert.equal(kanbanBoard.classList.contains("hidden"), true);
+assert.equal(dagBoard.classList.contains("hidden"), true);
+assert.equal(store.get("dcp_ui_layout_v2"), "list");
+assert.equal(currentUrl.searchParams.get("view"), "tasks");
+assert.equal(currentUrl.searchParams.get("layout"), "list");
+assert.equal(press("L", { shiftKey: true }), true);
+assert.equal(body.dataset.view, "tasks");
+assert.equal(body.dataset.layout, "list");
+
+// 5. G, K, and L work from EVERY non-tasks view (inbox, goal, review, scorecard, infra, compound)
 for (const viewName of ["inbox", "goal", "review", "scorecard", "infra", "compound"]) {
   const navBtn = navBtns.find((b) => b.dataset.navView === viewName);
   navBtn.dispatchEvent(new Event("click"));
@@ -389,6 +404,13 @@ for (const viewName of ["inbox", "goal", "review", "scorecard", "infra", "compou
   assert.equal(press("g"), true, `g must jump to DAG from ${viewName}`);
   assert.equal(body.dataset.view, "tasks");
   assert.equal(body.dataset.layout, "dag");
+
+  navBtn.dispatchEvent(new Event("click"));
+  assert.equal(body.dataset.view, viewName);
+
+  assert.equal(press("l"), true, `l must jump to List from ${viewName}`);
+  assert.equal(body.dataset.view, "tasks");
+  assert.equal(body.dataset.layout, "list");
 
   navBtn.dispatchEvent(new Event("click"));
   assert.equal(body.dataset.view, viewName);
@@ -411,7 +433,7 @@ document.activeElement = body;
 assert.equal(press("k"), true);
 assert.equal(body.dataset.layout, "board");
 
-// 7. Input / textarea / select / contenteditable / IME guards block g and k
+// 7. Input / textarea / select / contenteditable / IME guards block g, k, and l
 const textarea = new Element("textarea");
 const editableDiv = new Element("div");
 editableDiv.setAttribute("contenteditable", "true");
@@ -420,9 +442,12 @@ for (const field of [searchInput, textarea, statusSelect, editableDiv]) {
   assert.equal(press("g"), false, `g must be ignored inside ${field.tagName}`);
   assert.equal(body.dataset.layout, "board");
   assert.equal(press("k"), false, `k must be ignored inside ${field.tagName}`);
+  assert.equal(press("l"), false, `l must be ignored inside ${field.tagName}`);
+  assert.equal(body.dataset.layout, "board");
 }
 document.activeElement = body;
 assert.equal(press("g", { isComposing: true }), false);
+assert.equal(press("l", { isComposing: true }), false);
 assert.equal(body.dataset.layout, "board");
 
 // 8. Cmd+1..9 cross-project switching (macOS)
@@ -469,10 +494,11 @@ assert.equal(press("2", { ctrlKey: true, code: "Digit2" }), true);
 assert.deepEqual(assignedUrls, ["/ui/projects/beta"]);
 navPlatform = "MacIntel";
 
-// 11. Open modal dialog blocks G, K, and Cmd+2
+// 11. Open modal dialog blocks G, K, L, and Cmd+2
 dlgNewTask.open = true;
 assignedUrls.length = 0;
 assert.equal(press("g"), false);
+assert.equal(press("l"), false);
 assert.equal(body.dataset.layout, "board");
 assert.equal(press("2", { metaKey: true, code: "Digit2" }), false);
 assert.deepEqual(assignedUrls, []);
@@ -773,7 +799,7 @@ function runScenario({ urlStr, groupBy = "status", hasScoreDetail = false, inner
     href: () => loc.href, back: () => hist.back(), entries: () => historyStack.length };
 }
 
-// Scenario A: .score-detail subpage -> G jumps via URL to tasks+dag, K jumps via URL to tasks+board
+// Scenario A: .score-detail subpage -> G jumps via URL to tasks+dag, K to tasks+board, L to tasks+list
 {
   const s = runScenario({ urlStr: "https://example.invalid/ui/projects/alpha?view=scorecard&group=G1", hasScoreDetail: true });
   assert.equal(s.press("g"), true);
@@ -784,14 +810,29 @@ function runScenario({ urlStr, groupBy = "status", hasScoreDetail = false, inner
   assert.equal(s.press("k"), true);
   assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=board"]);
   assert.equal(s.store.get("dcp_ui_layout_v2"), "board");
+
+  s.assignedUrls.length = 0;
+  assert.equal(s.press("l"), true);
+  assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=list"]);
+  assert.equal(s.store.get("dcp_ui_layout_v2"), "list");
 }
 
-// Scenario B: group_by=milestone -> G preserves from_group_by & milestone, K goes to tasks+board
+// Scenario B: group_by=milestone -> G/K preserve from_group_by & milestone, L switches in-place to tasks list without losing grouping
 {
   const s = runScenario({
     urlStr: "https://example.invalid/ui/projects/alpha?group_by=milestone&milestone=M2",
     groupBy: "milestone",
   });
+  s.navBtns.find(btn => btn.dataset.navView === "compound").dispatchEvent(new Event("click"));
+  assert.equal(s.body.dataset.view, "compound");
+  assert.equal(s.press("l"), true);
+  assert.deepEqual(s.assignedUrls, []);
+  assert.equal(s.body.dataset.view, "tasks");
+  assert.equal(s.store.get("dcp_ui_layout_v2"), "list");
+  // Pressing L again while already on milestone list is idempotent
+  assert.equal(s.press("l"), true);
+  assert.deepEqual(s.assignedUrls, []);
+
   assert.equal(s.press("g"), true);
   assert.deepEqual(s.assignedUrls, ["/ui/projects/alpha?view=tasks&layout=dag&from_group_by=milestone&milestone=M2"]);
 
@@ -837,11 +878,19 @@ function runScenario({ urlStr, groupBy = "status", hasScoreDetail = false, inner
   assert.equal(s.press("2", { metaKey: true, code: "Digit2" }), true);
   assert.deepEqual(s.assignedUrls, ["/ui/projects/beta"]);
 
-  // K closes #mobile-dag and returns to tasks
+  // K closes #mobile-dag and returns to tasks (board preference)
   assert.equal(s.press("k"), true);
   assert.equal(s.mobileDag.open, false);
   assert.equal(s.body.dataset.view, "tasks");
   assert.equal(s.store.get("dcp_ui_layout_v2"), "board");
+
+  // Re-open #mobile-dag via G, then L closes #mobile-dag and stores list preference
+  assert.equal(s.press("g"), true);
+  assert.equal(s.mobileDag.open, true);
+  assert.equal(s.press("l"), true);
+  assert.equal(s.mobileDag.open, false);
+  assert.equal(s.body.dataset.view, "tasks");
+  assert.equal(s.store.get("dcp_ui_layout_v2"), "list");
 }
 require(path.resolve(process.argv[1], "../../../../..", "tests/ui_incremental_sync.cjs"))(runScenario)
   .catch(err => { console.error(err); process.exitCode = 1; });

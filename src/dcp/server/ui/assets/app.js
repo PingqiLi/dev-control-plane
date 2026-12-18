@@ -2653,11 +2653,11 @@
 
   function jumpToProjectLayout(targetLayout) {
     if (!activeProjectId) return false;
-    const norm = targetLayout === "dag" ? "dag" : "board";
+    const norm = targetLayout === "dag" || targetLayout === "list" ? targetLayout : "board";
     closeNavigationPopovers();
 
     const onScoreDetail = !!(typeof document.querySelector === "function" && document.querySelector(".score-detail"));
-    if (onScoreDetail || activeGroupBy !== "status") {
+    if (onScoreDetail || (activeGroupBy !== "status" && norm !== "list")) {
       try {
         localStorage.setItem(LAYOUT_STORAGE_KEY, norm);
         localStorage.setItem("dcp_ui_view:" + activeProjectId, "tasks");
@@ -2676,9 +2676,9 @@
         return navigateToHref(buildProjectLayoutUrl("dag"));
       }
       urlLayoutOverride = null;
-      userPreferredLayout = "board";
-      lastNonDagLayout = "board";
-      try { localStorage.setItem(LAYOUT_STORAGE_KEY, "board"); } catch (_) {}
+      userPreferredLayout = norm;
+      lastNonDagLayout = norm;
+      try { localStorage.setItem(LAYOUT_STORAGE_KEY, norm); } catch (_) {}
       writeBoardUrl("pushState");
       if (mobileDag?.open) syncMobileDag(false);
       if (currentView !== "tasks") setActiveView("tasks");
@@ -2738,7 +2738,7 @@
     return navigateToHref(href);
   }
 
-  // Global Keyboard Flow: g DAG (any page), k Kanban (any page), Cmd+1..9 switch project, / search, j/arrows navigate, Enter inspect, Esc close, b List/Board
+  // Global Keyboard Flow: g DAG, k Kanban, l List (any page), Cmd+1..9 switch project, / search, j/arrows navigate, Enter inspect, Esc close, b List/Board
   document.addEventListener("keydown", (e) => {
     if (hasOpenModalForShortcuts()) return;
     if (e.isComposing || e.keyCode === 229) return;
@@ -2789,24 +2789,13 @@
 
     if (inField || e.metaKey || e.ctrlKey || e.altKey) return;
     const lowerKey = typeof e.key === "string" ? e.key.toLowerCase() : "";
-    if (lowerKey === "g") {
+    const layoutShortcut = { g: "dag", k: "board", l: "list" }[lowerKey];
+    if (layoutShortcut) {
       if (e.repeat) {
         if (activeProjectId) e.preventDefault();
         return;
       }
-      if (jumpToProjectLayout("dag")) {
-        e.preventDefault();
-      }
-      return;
-    }
-    if (lowerKey === "k") {
-      if (e.repeat) {
-        if (activeProjectId) e.preventDefault();
-        return;
-      }
-      if (jumpToProjectLayout("board")) {
-        e.preventDefault();
-      }
+      if (jumpToProjectLayout(layoutShortcut)) e.preventDefault();
       return;
     }
 
@@ -2830,7 +2819,7 @@
         e.preventDefault();
         stepSelectedCard(-1);
       }
-    } else if ((e.key === "ArrowRight" || e.key === "l") && isDesktopShell() && inTaskView && curLayout === "board") {
+    } else if (e.key === "ArrowRight" && isDesktopShell() && inTaskView && curLayout === "board") {
       e.preventDefault();
       stepBoardCard(1, 0);
     } else if ((e.key === "ArrowLeft" || e.key === "h") && isDesktopShell() && inTaskView && curLayout === "board") {
