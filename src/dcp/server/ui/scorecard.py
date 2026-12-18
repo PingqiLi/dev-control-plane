@@ -16,6 +16,7 @@ from ...pipeline.goal_catalog import (
     resolve_goal_catalog_track_policy,
 )
 from .goal_views import compute_goal_catalog_closure, render_no_goal_inventory_panel
+from .milestone_nav import render_milestone_switcher, resolve_active_milestone_view
 from .task_tree import issue_number, prerequisite_ids, task_link
 from .common import (
     present_task_status,
@@ -884,35 +885,6 @@ def _build_board_url(
     return f"{base}?{'&'.join(parts)}" if parts else base
 
 
-def resolve_active_milestone_view(
-    milestone_views: dict[str, Any] | None,
-    selected_milestone: str | None = None,
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Resolve `(active_view, all_views)` from `progress['milestone_views']` and `?milestone=<id>`."""
-    if not isinstance(milestone_views, dict):
-        return None, []
-    views = [v for v in (milestone_views.get("views") or []) if isinstance(v, dict)]
-    if not views:
-        default_v = milestone_views.get("default_view")
-        if isinstance(default_v, dict):
-            return default_v, [default_v]
-        return None, []
-    wanted = str(selected_milestone or "").strip()
-    if wanted:
-        for v in views:
-            if str(v.get("id") or "").strip() == wanted:
-                return v, views
-    default_v = milestone_views.get("default_view")
-    if isinstance(default_v, dict):
-        return default_v, views
-    default_id = str(milestone_views.get("default_view_id") or "").strip()
-    if default_id:
-        for v in views:
-            if str(v.get("id") or "").strip() == default_id:
-                return v, views
-    return views[0], views
-
-
 def _build_goal_catalog_artifacts(
     *,
     active_pid: str,
@@ -1162,28 +1134,19 @@ def render_progress_panel(
             f'<span class="pct-num">{display_pct:.1f}%</span>'
             f'<span class="pct-frac">已完成 {mv_done} / {mv_total} 项</span>'
         )
-        if len(all_mvs) > 1:
-            pill_parts: list[str] = []
-            for mv_item in all_mvs:
-                vid = str(mv_item.get("id") or "").strip()
-                vname = str(mv_item.get("name") or vid).strip()
-                vpct = float(mv_item.get("completion_pct", 0.0))
-                is_cur = vid == mv_id
-                pill_href = _build_board_url(
-                    active_pid,
-                    group_by=group_by if group_by != "status" else None,
-                    milestone=vid,
-                )
-                pill_parts.append(
-                    f'<a class="milestone-pill{" is-active" if is_cur else ""}" '
-                    f'href="{_esc(pill_href)}" data-milestone-id="{_esc(vid)}" '
-                    f'aria-current="{"true" if is_cur else "false"}">'
-                    f'<span>{_esc(vname)}</span>'
-                    f'<span class="milestone-pill-pct">{vpct:.0f}%</span></a>'
-                )
-            milestone_switcher_html = (
-                f'<nav class="milestone-view-tabs" aria-label="切换里程碑视图">{"".join(pill_parts)}</nav>'
-            )
+        milestone_switcher_html = render_milestone_switcher(
+            all_mvs,
+            active_mv_id=mv_id,
+            href_builder=lambda vid: _build_board_url(
+                active_pid,
+                group_by=group_by if group_by != "status" else None,
+                milestone=vid,
+            ),
+            container_tag="nav",
+            container_cls="milestone-view-tabs",
+            aria_label="切换里程碑视图",
+            show_pct=True,
+        )
         if mv_desc:
             milestone_desc_html = f'<p class="milestone-desc muted">{_esc(mv_desc)}</p>'
 

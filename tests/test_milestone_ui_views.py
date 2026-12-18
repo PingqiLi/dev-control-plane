@@ -513,6 +513,9 @@ def test_assets_define_milestone_view_styles_and_valid_js() -> None:
     for css_tok in (
         ".milestone-view-tabs",
         ".milestone-pill",
+        ".milestone-completed-group",
+        ".milestone-completed-toggle",
+        ".milestone-pill.is-completed",
         ".milestone-footer-row",
         ".milestone-anchor-chip",
         ".board-group-bar",
@@ -534,3 +537,95 @@ def test_assets_define_milestone_view_styles_and_valid_js() -> None:
     js_path = Path(__file__).resolve().parents[1] / "src" / "dcp" / "server" / "ui" / "assets" / "app.js"
     proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+
+
+def test_completed_milestone_auto_advances_and_folds_into_details(tmp_path: Path) -> None:
+    from dcp.server.ui.board import board_blocked_summary
+    from dcp.server.ui.milestone_nav import is_milestone_view_completed, resolve_active_milestone_view
+
+    # Strict completion boundary checks (never rely on rounded percentage)
+    assert is_milestone_view_completed({"total": 0, "done": 0, "completion_pct": 0.0}) is False
+    assert is_milestone_view_completed({"total": 1000, "done": 999, "completion_pct": 100.0}) is False
+    assert (
+        is_milestone_view_completed(
+            {"total": 2, "done": 2, "completion_pct": 100.0, "missing_anchor_ids": ["MISSING-1"]}
+        )
+        is False
+    )
+    assert is_milestone_view_completed({"total": 2, "done": 2, "completion_pct": 100.0}) is True
+
+    spec = _make_spec(
+        "demo",
+        milestone_views=[
+            {"id": "phase-1", "name": "Phase 1 Foundation", "anchor_tasks": ["CORE-1"], "default": True},
+            {"id": "phase-2", "name": "Phase 2 Delivery", "anchor_tasks": ["REL-3"]},
+            {"id": "phase-3", "name": "Phase 3 Launch", "anchor_tasks": ["REL-4"]},
+        ],
+    )
+    app = _make_app(tmp_path, spec)
+    # Phase 1: 100% completed
+    app.tasks.add_task("demo", TaskSpec(task_id="CORE-1", title="Foundation anchor", priority=10))
+    app.tasks.complete_task("demo", "CORE-1")
+    # Phase 2: 1/3 done (CORE-1 done -> CORE-2 blocked -> REL-3 pending)
+    app.tasks.add_task("demo", TaskSpec(task_id="CORE-2", title="Blocked prerequisite", priority=20, depends_on=("CORE-1",)))
+    app.tasks.block_task("demo", "CORE-2", reason="Waiting on external env")
+    app.tasks.add_task("demo", TaskSpec(task_id="REL-3", title="Delivery anchor", priority=25, depends_on=("CORE-2",)))
+    # Phase 3: 1/4 done
+    app.tasks.add_task("demo", TaskSpec(task_id="REL-4", title="Launch anchor", priority=30, depends_on=("REL-3",)))
+
+    # 1. Default board auto-advances past completed phase-1 to phase-2 and folds phase-1 collapsed
+    html = _html(app.dispatch("GET", "/ui/projects/demo"))
+    _assert_strict_csp(html)
+    assert "按依赖视角查看「Phase 2 Delivery」 ›" in html
+    assert 'data-milestone-id="phase-2" aria-current="true"' in html
+    assert 'data-milestone-id="phase-3" aria-current="false"' in html
+    assert '<details class="milestone-completed-group" data-completed-count="1">' in html
+    assert '<details class="milestone-completed-group has-active" data-completed-count="1" open>' not in html
+    # Phase-1 lives inside the collapsed <details> after incomplete pills
+    assert html.index('data-milestone-id="phase-2"') < html.index('class="milestone-completed-group"')
+    assert html.index('class="milestone-completed-group"') < html.index('data-milestone-id="phase-1"')
+    # Sidebar progress synced to auto-advanced phase-2 (1/3) rather than completed phase-1 (1/1)
+    assert "Phase 2 Delivery：已完成 1/3 项" in html
+
+    # 2. Group-by-milestone bar also auto-advances and folds completed phase-1
+    html_ms = _html(app.dispatch("GET", "/ui/projects/demo", query={"group_by": "milestone"}))
+    _assert_strict_csp(html_ms)
+    assert '<div class="group-bar-milestones" aria-label="里程碑切换">' in html_ms
+    assert html_ms.count('<details class="milestone-completed-group" data-completed-count="1">') == 2
+
+    # 3. Explicit ?milestone=phase-1 opens the completed milestone directly and expands the <details>
+    html_done = _html(app.dispatch("GET", "/ui/projects/demo", query={"milestone": "phase-1"}))
+    _assert_strict_csp(html_done)
+    assert "按依赖视角查看「Phase 1 Foundation」 ›" in html_done
+    assert "100.0%" in html_done
+    assert '<details class="milestone-completed-group has-active" data-completed-count="1" open>' in html_done
+    assert 'class="milestone-pill is-completed is-active"' in html_done
+    assert 'data-milestone-id="phase-1" aria-current="true" data-milestone-completed="1"' in html_done
+
+    html_done_ms = _html(app.dispatch("GET", "/ui/projects/demo", query={"group_by": "milestone", "milestone": "phase-1"}))
+    _assert_strict_csp(html_done_ms)
+    assert html_done_ms.count('<details class="milestone-completed-group has-active" data-completed-count="1" open>') == 2
+
+    # 4. Raw progress API keeps full milestone_views contract intact
+    prog = app.dispatch("GET", "/v1/projects/demo/progress").body
+    assert prog["milestone_views"]["default_view_id"] == "phase-1"
+    assert [v["id"] for v in prog["milestone_views"]["views"]] == ["phase-1", "phase-2", "phase-3"]
+
+    # 5. board_blocked_summary follows the auto-advanced active milestone instead of completed default
+    tasks_dicts = [t.to_dict() for t in app.tasks.list_tasks("demo")]
+    blocked = board_blocked_summary(tasks_dicts, None, prog["milestone_views"], ts_now=5000.0)
+    assert [h["task_id"] for h in blocked["heads"]] == ["CORE-2"]
+
+    # 6. When EVERY milestone is completed, fall back to configured default and render flat without empty fold
+    app.tasks.complete_task("demo", "CORE-2")
+    app.tasks.complete_task("demo", "REL-3")
+    app.tasks.complete_task("demo", "REL-4")
+    prog_all_done = app.dispatch("GET", "/v1/projects/demo/progress").body
+    active_all_done, _ = resolve_active_milestone_view(prog_all_done["milestone_views"])
+    assert active_all_done is not None and active_all_done["id"] == "phase-1"
+
+    html_all_done = _html(app.dispatch("GET", "/ui/projects/demo"))
+    _assert_strict_csp(html_all_done)
+    assert "按依赖视角查看「Phase 1 Foundation」 ›" in html_all_done
+    assert "milestone-completed-group" not in html_all_done
+    assert 'data-milestone-id="phase-1" aria-current="true" data-milestone-completed="1"' in html_all_done

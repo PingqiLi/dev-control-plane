@@ -1,0 +1,86 @@
+/* Collapsible Completed Milestones Group (Strict CSP, Light & Dark themes, Domain-neutral)
+ * Auto-appended after settings.css by static.py. */
+
+.milestone-completed-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.milestone-completed-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.milestone-completed-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.milestone-completed-toggle::after {
+  content: "▸";
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.75;
+  transition: transform 0.12s ease;
+}
+
+.milestone-completed-group[open] > .milestone-completed-toggle::after {
+  transform: rotate(90deg);
+}
+
+.milestone-completed-toggle:hover {
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+
+.milestone-completed-group.has-active > .milestone-completed-toggle {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--done) 38%, var(--border));
+  background: var(--done-bg);
+  color: var(--done-text);
+}
+
+.milestone-completed-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+.milestone-completed-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.milestone-pill.is-completed {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.milestone-pill.is-completed .milestone-pill-check {
+  color: var(--done);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.milestone-pill.is-completed.is-active {
+  background: var(--done-bg);
+  border-color: color-mix(in srgb, var(--done) 42%, var(--border));
+  color: var(--done-text);
+}

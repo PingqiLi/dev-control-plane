@@ -37,6 +37,7 @@ from .compound import compound_nav_counts, render_compound_panel
 from .delivery import render_delivery_panel, render_status_and_review_panel
 from .details import is_pre_land_review_enabled
 from .goal_views import render_milestone_editor_modal
+from .milestone_nav import render_milestone_switcher
 from .scorecard import _build_board_url, is_scored_goal_catalog, render_progress_panel, resolve_active_milestone_view
 
 from .static import asset_url
@@ -96,18 +97,15 @@ def _render_group_by_bar(
     ms_sub_html = ""
     if group_by == "milestone" and len(all_mvs) > 1:
         cur_mv_id = str((active_mv or {}).get("id") or "").strip()
-        ms_pills: list[str] = []
-        for mv in all_mvs:
-            vid = str(mv.get("id") or "").strip()
-            vname = str(mv.get("name") or vid).strip()
-            is_cur = vid == cur_mv_id
-            href = _build_board_url(active_pid, group_by="milestone", milestone=vid)
-            ms_pills.append(
-                f'<a class="milestone-pill{" is-active" if is_cur else ""}" '
-                f'href="{_esc(href)}" data-milestone-id="{_esc(vid)}" '
-                f'aria-current="{"true" if is_cur else "false"}">{_esc(vname)}</a>'
-            )
-        ms_sub_html = f'<div class="group-bar-milestones" aria-label="里程碑切换">{"".join(ms_pills)}</div>'
+        ms_sub_html = render_milestone_switcher(
+            all_mvs,
+            active_mv_id=cur_mv_id,
+            href_builder=lambda vid: _build_board_url(active_pid, group_by="milestone", milestone=vid),
+            container_tag="div",
+            container_cls="group-bar-milestones",
+            aria_label="里程碑切换",
+            show_pct=False,
+        )
 
     dag_jump_html = '<a class="group-return hidden" id="group-return"></a>' if group_by == "status" else (
         '<span class="group-layout-hint desktop-only">当前分组使用列表。切换到看板或依赖图会显示全项目。</span>'
@@ -380,8 +378,8 @@ def _extract_preland_by_tid(
 
 
 def board_blocked_summary(tasks, goal_cat, milestone_views_data, ts_now=None):
-    default_view = (milestone_views_data or {}).get("default_view")
-    milestone_ids = default_view.get("task_ids") if goal_cat is None and isinstance(default_view, dict) else None
+    active_default, _ = resolve_active_milestone_view(milestone_views_data)
+    milestone_ids = active_default.get("task_ids") if goal_cat is None and isinstance(active_default, dict) else None
     return compute_goal_blocked_summary(
         tasks, now=ts_now, goal_task_ids=set(milestone_ids) if milestone_ids else None,
     )
