@@ -685,10 +685,17 @@ def compute_typed_closure(
     *,
     include_labels: Sequence[str] = (),
     exclude_labels: Sequence[str] = (),
+    edges_by_task: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+    reverse_aff: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Compute legacy `depends_on`, hard typed, and tracked (including affiliation/optional) closures."""
     present_anchors = [aid for aid in anchor_ids if aid in tasks_by_id]
     missing_anchors = [aid for aid in anchor_ids if aid not in tasks_by_id]
+
+    def _edges_for(tid: str) -> Sequence[dict[str, Any]]:
+        if edges_by_task is not None:
+            return edges_by_task.get(tid, ())
+        return effective_dependency_edges(tasks_by_id[tid])
 
     def _bfs(edge_filter: Callable[[dict[str, Any]], bool]) -> dict[str, int]:
         depths: dict[str, int] = {}
@@ -699,7 +706,7 @@ def compute_typed_closure(
                 q.append((aid, 0))
         while q:
             cur, d = q.popleft()
-            for edge in effective_dependency_edges(tasks_by_id[cur]):
+            for edge in _edges_for(cur):
                 if not edge_filter(edge):
                     continue
                 target = edge["task_id"]
@@ -714,20 +721,23 @@ def compute_typed_closure(
 
     # Reverse affiliation: tasks explicitly declaring `affiliation` to any task in tracked closure
     # (and their upstream edges) are visible under the goal without becoming hard gates.
-    reverse_aff: dict[str, list[str]] = defaultdict(list)
-    for tid, task in tasks_by_id.items():
-        for edge in effective_dependency_edges(task):
-            if edge["kind"] == "affiliation" and edge["task_id"] in tasks_by_id:
-                reverse_aff[edge["task_id"]].append(tid)
+    if reverse_aff is None:
+        rev_aff_map: dict[str, list[str]] = defaultdict(list)
+        for tid in tasks_by_id:
+            for edge in _edges_for(tid):
+                if edge["kind"] == "affiliation" and edge["task_id"] in tasks_by_id:
+                    rev_aff_map[edge["task_id"]].append(tid)
+    else:
+        rev_aff_map = reverse_aff  # type: ignore[assignment]
 
     q_rev: deque[tuple[str, int]] = deque((tid, depth) for tid, depth in tracked_depths.items())
     while q_rev:
         cur, d = q_rev.popleft()
-        for child in reverse_aff.get(cur, ()):
+        for child in rev_aff_map.get(cur, ()):
             if child not in tracked_depths:
                 tracked_depths[child] = d + 1
                 q_rev.append((child, d + 1))
-        for edge in effective_dependency_edges(tasks_by_id[cur]):
+        for edge in _edges_for(cur):
             target = edge["task_id"]
             if target in tasks_by_id and target not in tracked_depths:
                 tracked_depths[target] = d + 1
@@ -762,169 +772,9 @@ def compute_typed_closure(
     }
 
 
-def diagnose_goal_graph(
-    tasks: Iterable[Any],
-    *,
-    anchor_ids: Sequence[str] = (),
-    include_labels: Sequence[str] = (),
-    exclude_labels: Sequence[str] = (),
-    full_text_by_task: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    """Run strictly read-only reachability, missing-link, cycle, and broken-dependency diagnostics."""
-    tasks_by_id: dict[str, Any] = {}
-    for task in tasks:
-        tid = str(_task_field(task, "task_id", "") or "").strip()
-        if tid:
-            tasks_by_id[tid] = task
-    known_ids = set(tasks_by_id)
-
-    closure = compute_typed_closure(
-        tasks_by_id,
-        anchor_ids,
-        include_labels=include_labels,
-        exclude_labels=exclude_labels,
-    )
-    tracked_set = set(closure["all_tracked_ids"])
-
-    # 1. Missing links from contract/description text references inside goal closure (or all tasks if no anchors)
-    scan_ids = closure["all_tracked_ids"] if anchor_ids else sorted(known_ids)
-    missing_links: list[dict[str, Any]] = []
-    seen_missing: set[tuple[str, str]] = set()
-    for src_id in scan_ids:
-        src_task = tasks_by_id[src_id]
-        src_edges = {e["task_id"] for e in effective_dependency_edges(src_task)}
-        for ref in extract_task_references(src_task, known_ids, full_text_by_task=full_text_by_task):
-            ref_id = ref["referenced_task_id"]
-            if anchor_ids:
-                unreachable = ref_id not in tracked_set
-            else:
-                unreachable = ref_id not in src_edges
-            if unreachable and (src_id, ref_id) not in seen_missing:
-                seen_missing.add((src_id, ref_id))
-                ref_task = tasks_by_id[ref_id]
-                missing_links.append({
-                    "kind": "unreachable_contract_reference",
-                    "source_task_id": src_id,
-                    "referenced_task_id": ref_id,
-                    "source_field": ref["source_field"],
-                    "referenced_state": str(_task_field(ref_task, "state", "")),
-                    "severity": "high",
-                })
-
-    # 2. Omitted open goal tasks vs justified standalone tasks
-    omitted_tasks: list[dict[str, Any]] = []
-    justified_standalone: list[dict[str, Any]] = []
-    exc_cf = {lbl.strip().casefold() for lbl in exclude_labels if isinstance(lbl, str) and lbl.strip()}
-    for tid in sorted(known_ids):
-        task = tasks_by_id[tid]
-        state = str(_task_field(task, "state", ""))
-        ctx = _task_context(task)
-        standalone_reason = get_standalone_reason(ctx)
-        if standalone_reason:
-            justified_standalone.append({
-                "task_id": tid,
-                "state": state,
-                "standalone_reason": standalone_reason,
-            })
-        if not anchor_ids or tid in tracked_set or state in _TERMINAL_STATES:
-            continue
-        if standalone_reason:
-            continue
-        tlbls = _task_labels_cf(task)
-        if tlbls & exc_cf:
-            continue
-        if tlbls & _NON_GOAL_TRACK_LABELS:
-            continue
-        alignment = ctx.get("goal_alignment")
-        is_goal_track = isinstance(alignment, Mapping) and str(alignment.get("track") or "").lower() == "goal"
-        has_gate_lbl = any(lbl.startswith("scope:gate") or lbl == "gate" for lbl in tlbls)
-        omitted_tasks.append({
-            "kind": "omitted_from_anchor_closure",
-            "task_id": tid,
-            "state": state,
-            "title": str(_task_field(task, "title", "")),
-            "goal_scoped": bool(is_goal_track or has_gate_lbl),
-            "severity": "high" if (is_goal_track or has_gate_lbl) else "medium",
-        })
-
-    # 3. Cycles & broken/cancelled/conditional edge checks
-    hard_adj: dict[str, list[str]] = defaultdict(list)
-    all_adj: dict[str, list[str]] = defaultdict(list)
-    broken_deps: list[dict[str, Any]] = []
-    cond_evals: list[dict[str, Any]] = []
-
-    for tid in sorted(known_ids):
-        task = tasks_by_id[tid]
-        task_state = str(_task_field(task, "state", ""))
-        for edge in effective_dependency_edges(task):
-            target = edge["task_id"]
-            kind = edge["kind"]
-            gate_phase = edge["gate_phase"]
-            if target in tasks_by_id:
-                all_adj[tid].append(target)
-                if kind in HARD_LINK_KINDS:
-                    hard_adj[tid].append(target)
-            target_task = tasks_by_id.get(target)
-            target_state = str(_task_field(target_task, "state", "")) if target_task is not None else None
-            if kind == "conditional":
-                ev = evaluate_conditional_link(edge, task, target_state, phase="any")
-                cond_evals.append({"source_task_id": tid, "source_state": task_state, **ev})
-            if task_state in _TERMINAL_STATES:
-                continue
-            if target_task is None:
-                broken_deps.append({
-                    "task_id": tid,
-                    "target_task_id": target,
-                    "kind": kind,
-                    "gate_phase": gate_phase,
-                    "issue": "missing_target",
-                    "severity": "high" if kind in HARD_LINK_KINDS else "low",
-                })
-            elif target_state == "cancelled":
-                is_hard_active = kind in ("start", "acceptance")
-                if kind == "conditional":
-                    ev = evaluate_conditional_link(edge, task, target_state, phase="any")
-                    is_hard_active = bool(ev["blocking"])
-                broken_deps.append({
-                    "task_id": tid,
-                    "target_task_id": target,
-                    "kind": kind,
-                    "gate_phase": gate_phase,
-                    "issue": "cancelled_target",
-                    "severity": "high" if is_hard_active else "low",
-                })
-
-    hard_cycles = _find_cycles_in_adj(known_ids, hard_adj)
-    all_cycles = _find_cycles_in_adj(known_ids, all_adj)
-    broken_hard = sum(1 for item in broken_deps if item["severity"] == "high")
-    broken_opt = sum(1 for item in broken_deps if item["severity"] != "high")
-    cond_blocking = sum(1 for item in cond_evals if item.get("blocking") and item.get("source_state") not in _TERMINAL_STATES)
-
-    return {
-        "closure": closure,
-        "missing_links": missing_links,
-        "omitted_tasks": omitted_tasks,
-        "justified_standalone_tasks": justified_standalone,
-        "cycles": {
-            "hard_cycles": hard_cycles,
-            "all_edge_cycles": all_cycles,
-        },
-        "broken_dependencies": broken_deps,
-        "conditional_evaluations": cond_evals,
-        "summary": {
-            "missing_anchor_count": len(closure["missing_anchor_ids"]),
-            "missing_link_count": len(missing_links),
-            "omitted_task_count": len(omitted_tasks),
-            "justified_standalone_count": len(justified_standalone),
-            "hard_cycle_count": len(hard_cycles),
-            "broken_hard_count": broken_hard,
-            "broken_optional_count": broken_opt,
-            "conditional_blocking_count": cond_blocking,
-            "healthy": (
-                not closure["missing_anchor_ids"]
-                and not missing_links
-                and not hard_cycles
-                and broken_hard == 0
-            ),
-        },
-    }
+from .graph_diagnostics import (  # noqa: E402
+    build_goal_graph_index,
+    diagnose_goal_graph,
+    diagnose_milestone_views,
+    format_goal_diagnostics,
+)

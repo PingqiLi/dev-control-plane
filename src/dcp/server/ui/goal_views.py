@@ -403,3 +403,57 @@ def render_milestone_editor_modal(
     </div>
   </div>
 </dialog>"""
+
+
+def render_milestone_health_summary(diagnostics: dict[str, Any] | None) -> str:
+    """Render a concise, read-only health summary aligned with `diagnostics.summary`."""
+    if not isinstance(diagnostics, dict):
+        return ""
+    summary = diagnostics.get("summary")
+    if not isinstance(summary, dict) or "healthy" not in summary:
+        return ""
+
+    healthy = bool(summary.get("healthy", True))
+    health_status = str(summary.get("health_status") or ("healthy" if healthy else "unhealthy"))
+    missing_anchors = int(summary.get("missing_anchor_count", 0))
+    high_refs = int(summary.get("high_missing_link_count", 0))
+    review_refs = int(summary.get("review_missing_link_count", 0))
+    trace_refs = int(summary.get("trace_missing_link_count", 0))
+    omitted = int(summary.get("omitted_task_count", 0))
+    other_ms = int(summary.get("assigned_other_milestone_count", 0))
+    broken_hard = int(summary.get("broken_hard_count", 0))
+    hard_cycles = int(summary.get("hard_cycle_count", 0))
+
+    details: list[str] = []
+    if not healthy:
+        if missing_anchors > 0:
+            details.append(f"缺失锚点 {missing_anchors}")
+        if broken_hard > 0:
+            details.append(f"硬边异常 {broken_hard}")
+        if hard_cycles > 0:
+            details.append(f"循环依赖 {hard_cycles}")
+        if high_refs > 0:
+            details.append(f"疑似漏前置 {high_refs}")
+        label = "依赖图告警：" + "、".join(details) if details else "依赖图告警"
+        cls = "milestone-health is-unhealthy"
+        status_attr = "unhealthy"
+    elif health_status == "attention":
+        if review_refs > 0:
+            details.append(f"待复查引用 {review_refs}")
+        if omitted > 0:
+            details.append(f"未绑定任务 {omitted}")
+        label = "依赖图待复查：" + "、".join(details) if details else "依赖图待复查"
+        cls = "milestone-health is-attention"
+        status_attr = "attention"
+    else:
+        label = "依赖图健康"
+        cls = "milestone-health is-healthy"
+        status_attr = "healthy"
+
+    tip_parts: list[str] = []
+    if trace_refs > 0:
+        tip_parts.append(f"可追溯背景/下游/可选引用 {trace_refs} 条")
+    if other_ms > 0:
+        tip_parts.append(f"已归属其他里程碑 {other_ms} 项")
+    tip_attr = f' title="{_esc("；".join(tip_parts))}"' if tip_parts else ""
+    return f'<span class="{cls}" data-health-status="{status_attr}"{tip_attr}>{_esc(label)}</span>'

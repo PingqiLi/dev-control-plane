@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import parse_qsl, urlsplit
+
 import pytest
 
 from dcp.cli.main import main as cli_main
@@ -41,8 +43,10 @@ def _setup_app(tmp_path: Path, *, config: dict[str, Any] | None = None) -> tuple
 
 
 def _req(app: ControlPlaneApp, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    parts = urlsplit(path)
+    query = dict(parse_qsl(parts.query)) if parts.query else None
     raw = json.dumps(body).encode("utf-8") if body is not None else b""
-    resp = app.dispatch(method, path, raw_body=raw)
+    resp = app.dispatch(method, parts.path, raw_body=raw, query=query)
     return resp.status, resp.body
 
 
@@ -564,3 +568,438 @@ def test_legacy_plain_depends_on_project_compatibility(tmp_path: Path) -> None:
         {"task_id": "L-1", "depends_on": []},
         {"task_id": "L-2", "depends_on": ["L-1"]},
     ]) == {"depends_on": {"L-1": [], "L-2": ["L-1"]}, "blocks": {"L-1": ["L-2"], "L-2": []}}
+
+
+def _legacy_unclassified_baseline(tasks: list[Any], views: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Reproduce the pre-CORE-325 behavior on the exact same snapshot for before/after comparison."""
+    from dcp.core.tasks.typed_dependencies import (
+        _NON_GOAL_TRACK_LABELS,
+        _TERMINAL_STATES,
+        _task_context,
+        _task_field,
+        _task_labels_cf,
+        extract_task_references,
+        get_standalone_reason,
+    )
+
+    by_id = {str(_task_field(t, "task_id")): t for t in tasks}
+    known = set(by_id)
+    out: dict[str, dict[str, Any]] = {}
+    for v in views:
+        anchors = v.get("anchor_tasks") or ()
+        closure = compute_typed_closure(by_id, anchors)
+        tracked = set(closure["all_tracked_ids"])
+        high_refs = 0
+        seen: set[tuple[str, str]] = set()
+        for sid in closure["all_tracked_ids"]:
+            for ref in extract_task_references(by_id[sid], known):
+                rid = ref["referenced_task_id"]
+                if rid not in tracked and (sid, rid) not in seen:
+                    seen.add((sid, rid))
+                    high_refs += 1
+        omitted = []
+        for tid in sorted(known):
+            if tid in tracked:
+                continue
+            t = by_id[tid]
+            if str(_task_field(t, "state")) in _TERMINAL_STATES:
+                continue
+            if get_standalone_reason(_task_context(t)):
+                continue
+            if _task_labels_cf(t) & _NON_GOAL_TRACK_LABELS:
+                continue
+            omitted.append(tid)
+        out[v["id"]] = {
+            "high_missing_link_count": high_refs,
+            "omitted_ids": omitted,
+            "healthy": (not closure["missing_anchor_ids"] and high_refs == 0),
+        }
+    return out
+
+
+def test_chained_three_milestones_scope_classification_and_before_after_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dcp.core.tasks import graph_diagnostics
+    from dcp.pipeline.patrol import board_health
+
+    mv_cfg = [
+        {"id": "m1", "name": "Milestone 1", "anchor_tasks": ["M1-ANCHOR"], "default": True},
+        {"id": "m2", "name": "Milestone 2", "anchor_tasks": ["M2-ANCHOR"]},
+        {"id": "m3", "name": "Milestone 3", "anchor_tasks": ["M3-ANCHOR"]},
+    ]
+    app, _ = _setup_app(tmp_path, config={"patrol": {"enabled": True}, "milestone_views": mv_cfg})
+
+    # Shared completed foundation + historical terminal tasks
+    app.tasks.add_task("demo", TaskSpec(task_id="BASE-1", title="Shared foundation"))
+    app.tasks.complete_task("demo", "BASE-1")
+    app.tasks.add_task("demo", TaskSpec(task_id="HIST-DONE-1", title="Historical done task 1"))
+    app.tasks.complete_task("demo", "HIST-DONE-1")
+    app.tasks.add_task("demo", TaskSpec(task_id="HIST-DONE-2", title="Historical done task 2"))
+    app.tasks.complete_task("demo", "HIST-DONE-2")
+    app.tasks.add_task("demo", TaskSpec(task_id="HIST-CANC-1", title="Historical cancelled task"))
+    app.tasks.cancel_task("demo", "HIST-CANC-1", reason="superseded")
+
+    # Explicitly optional / non-gating companion tasks
+    app.tasks.add_task("demo", TaskSpec(task_id="OPT-EXT", title="Exploratory optional check"))
+    app.tasks.add_task("demo", TaskSpec(task_id="OPT-TAG", title="Optional tagged work", labels=("optional",)))
+    app.tasks.add_task("demo", TaskSpec(task_id="OPT-SUB", title="Referenced by optional task"))
+
+    # Milestone 1 (references history, optional exploratory item, and downstream M2 items)
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M1-WORK",
+            title="M1 core work",
+            depends_on=("BASE-1",),
+            description="Builds on HIST-DONE-1, replaces HIST-CANC-1; follow-up in M2-WORK and M2-ANCHOR.",
+            exploratory_acceptance=("Optional benchmark check with OPT-EXT.",),
+        ),
+    )
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M1-ANCHOR",
+            title="M1 release anchor",
+            depends_on=("M1-WORK",),
+            description="Downstream milestone M2-ANCHOR depends on this release.",
+        ),
+    )
+
+    # Milestone 2 (chained downstream of M1)
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M2-WORK",
+            title="M2 core work",
+            depends_on=("M1-ANCHOR",),
+            description="Extends M1-WORK and follows up on M3-WORK later.",
+        ),
+    )
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M2-OPT",
+            title="M2 optional telemetry",
+            description="May look at OPT-SUB.",
+        ),
+    )
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M2-ANCHOR",
+            title="M2 release anchor",
+            depends_on=("M1-ANCHOR", "M2-WORK"),
+            dependency_links=({"task_id": "M2-OPT", "kind": "optional"},),
+        ),
+    )
+
+    # Milestone 3 (chained downstream of M2; heavy terminal background prose refs + optional refs)
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M3-DONE-STEP",
+            title="Already completed M3 prep",
+            depends_on=("BASE-1",),
+            description="Migrated from HIST-DONE-1 and HIST-CANC-1; noted OPT-SUB.",
+        ),
+    )
+    app.tasks.complete_task("demo", "M3-DONE-STEP")
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M3-WORK",
+            title="M3 core work",
+            depends_on=("M2-ANCHOR",),
+            description="Background: HIST-DONE-1, HIST-DONE-2, HIST-CANC-1, optional OPT-TAG.",
+        ),
+    )
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M3-ANCHOR",
+            title="M3 final anchor",
+            depends_on=("M2-ANCHOR", "M3-WORK", "M3-DONE-STEP"),
+            exploratory_acceptance=("Optional extra check OPT-EXT.",),
+        ),
+    )
+
+    # Truly unbound in-flight goal task (not in any milestone closure, no standalone_reason)
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(task_id="UNBOUND-GOAL", title="Forgotten in-flight goal task", labels=("gate",)),
+    )
+
+    tasks = app.tasks.list_tasks("demo")
+    before_db = [(t.task_id, t.state, t.depends_on, t.context) for t in tasks]
+
+    # Same-snapshot before/after comparison
+    before_snap = _legacy_unclassified_baseline(tasks, mv_cfg)
+    assert before_snap["m1"]["healthy"] is False
+    assert before_snap["m3"]["healthy"] is False
+    assert {"M2-WORK", "M2-ANCHOR", "M3-WORK", "M3-ANCHOR"} <= set(before_snap["m1"]["omitted_ids"])
+    assert before_snap["m3"]["high_missing_link_count"] >= 5
+
+    # Verify shared index & closure reuse: each task scanned at most once across all 3 views
+    scan_counts: dict[str, int] = {}
+    real_extract = graph_diagnostics._extract_refs_with_regex
+
+    def _counting_extract(task_or_dict, known_task_ids, exact_re, *, full_text_by_task=None):
+        tid = str(getattr(task_or_dict, "task_id", None) or task_or_dict.get("task_id"))
+        scan_counts[tid] = scan_counts.get(tid, 0) + 1
+        return real_extract(task_or_dict, known_task_ids, exact_re, full_text_by_task=full_text_by_task)
+
+    monkeypatch.setattr(graph_diagnostics, "_extract_refs_with_regex", _counting_extract)
+
+    st_prog, prog = _req(app, "GET", "/v1/projects/demo/progress")
+    assert st_prog == 200
+    assert scan_counts and max(scan_counts.values()) == 1, f"expected single scan per task, got {scan_counts}"
+
+    prog_views = {v["id"]: v for v in prog["milestone_views"]["views"]}
+
+    # AC1: Progress denominators stay exact; downstream-assigned items are NOT high omitted in m1/m2
+    assert set(prog_views["m1"]["task_ids"]) == {"BASE-1", "M1-WORK", "M1-ANCHOR"}
+    assert set(prog_views["m2"]["task_ids"]) == {"BASE-1", "M1-WORK", "M1-ANCHOR", "M2-WORK", "M2-ANCHOR"}
+    assert set(prog_views["m3"]["task_ids"]) == {
+        "BASE-1", "M1-WORK", "M1-ANCHOR", "M2-WORK", "M2-ANCHOR", "M3-DONE-STEP", "M3-WORK", "M3-ANCHOR"
+    }
+
+    m1_diag = prog_views["m1"]["diagnostics"]
+    m1_omitted_ids = {item["task_id"] for item in m1_diag["omitted_tasks"]}
+    assert "UNBOUND-GOAL" in m1_omitted_ids
+    assert not ({"M2-WORK", "M2-ANCHOR", "M2-OPT", "M3-WORK", "M3-ANCHOR"} & m1_omitted_ids)
+    m1_other = {item["task_id"]: item for item in m1_diag["assigned_other_milestone_tasks"]}
+    assert {"M2-WORK", "M2-ANCHOR", "M3-WORK", "M3-ANCHOR"} <= set(m1_other)
+    assert m1_other["M2-WORK"]["direction"] == "downstream"
+    assert "m2" in m1_other["M2-WORK"]["downstream_milestones"]
+    assert "m3" in m1_other["M3-WORK"]["downstream_milestones"]
+
+    # AC2: Preserves source, direction, state; background/optional/downstream references do not break healthy
+    for vid in ("m1", "m2", "m3"):
+        s = prog_views[vid]["diagnostics"]["summary"]
+        assert s["healthy"] is True
+        assert s["high_missing_link_count"] == 0
+        assert s["health_status"] == "attention"  # due to truly unbound open tasks
+        assert s["missing_link_count"] > 0
+
+    m1_refs = {(r["source_task_id"], r["referenced_task_id"]): r for r in m1_diag["missing_links"]}
+    assert m1_refs[("M1-WORK", "HIST-DONE-1")]["classification"] == "terminal_background_reference"
+    assert m1_refs[("M1-WORK", "HIST-DONE-1")]["severity"] == "info"
+    assert m1_refs[("M1-WORK", "HIST-DONE-1")]["referenced_state"] == "done"
+    assert m1_refs[("M1-WORK", "HIST-CANC-1")]["classification"] == "terminal_background_reference"
+    assert m1_refs[("M1-WORK", "HIST-CANC-1")]["referenced_state"] == "cancelled"
+    assert m1_refs[("M1-WORK", "M2-WORK")]["direction"] == "downstream"
+    assert m1_refs[("M1-WORK", "M2-WORK")]["classification"] == "downstream_reference"
+    assert m1_refs[("M1-ANCHOR", "M2-ANCHOR")]["direction"] == "downstream"
+    assert m1_refs[("M1-ANCHOR", "M2-ANCHOR")]["graph_relation"] == "downstream_of_source"
+    assert m1_refs[("M1-WORK", "OPT-EXT")]["source_kind"] == "exploratory_acceptance"
+    assert m1_refs[("M1-WORK", "OPT-EXT")]["classification"] == "optional_reference"
+
+    m3_refs = {(r["source_task_id"], r["referenced_task_id"]): r for r in prog_views["m3"]["diagnostics"]["missing_links"]}
+    assert m3_refs[("M3-WORK", "OPT-TAG")]["classification"] == "optional_reference"
+    assert m3_refs[("M2-OPT", "OPT-SUB")]["source_role"] == "optional"
+    assert m3_refs[("M2-OPT", "OPT-SUB")]["classification"] == "optional_reference"
+    assert m3_refs[("M3-DONE-STEP", "OPT-SUB")]["source_state"] == "done"
+    assert m3_refs[("M3-DONE-STEP", "OPT-SUB")]["classification"] == "terminal_background_reference"
+
+    # AC3: progress, orchestrate --shadow-compare (all & single milestone), and board/patrol agree 100%
+    st_orch, orch_all = _req(app, "GET", "/v1/projects/demo/goals/orchestration?shadow_compare=true")
+    assert st_orch == 200
+    orch_by_id = {g["id"]: g for g in orch_all["goals"]}
+    for vid in ("m1", "m2", "m3"):
+        assert orch_by_id[vid]["diagnostics"] == prog_views[vid]["diagnostics"]
+        assert orch_by_id[vid]["shadow_comparison"]["missing_contract_task_ids"] == []
+        assert orch_by_id[vid]["shadow_comparison"]["diagnostics_summary"] == prog_views[vid]["diagnostics"]["summary"]
+        assert "unreachable_contract_references" not in orch_by_id[vid]["end_state_gap"]["business_go_blocked_reasons"]
+
+    # Single-milestone orchestrate query still sees peer/downstream milestones!
+    st_m1, orch_m1 = _req(app, "GET", "/v1/projects/demo/goals/orchestration?milestone=m1&shadow_compare=true")
+    assert st_m1 == 200
+    assert orch_m1["goals"][0]["diagnostics"] == prog_views["m1"]["diagnostics"]
+
+    # Patrol produces zero false high/medium findings for background/downstream/optional refs
+    health = board_health(app.db, app.projects.get("demo").spec)
+    assert health["findings"] == []
+
+    # Board UI renders aligned milestone health summary
+    ui_resp = app.dispatch("GET", "/ui/projects/demo", query={"milestone": "m1"})
+    assert ui_resp.status == 200
+    assert 'data-health-status="attention"' in ui_resp.raw_bytes.decode("utf-8")
+
+    # Read-only guarantee: zero task mutations
+    after_db = [(t.task_id, t.state, t.depends_on, t.context) for t in app.tasks.list_tasks("demo")]
+    assert after_db == before_db
+
+
+def test_diagnostics_counterexamples_prevent_silent_suppression(tmp_path: Path) -> None:
+    from dcp.pipeline.patrol import board_health
+
+    # 1. Hard acceptance citing cancelled task MUST alert (cannot silence solely due to terminal state)
+    # 2. Hard acceptance citing open task sharing BASE-1 MUST NOT be misclassified as downstream
+    # 3. Active description citing unbound open task surfaces medium ambiguous prose review alert
+    # 4. Same target cited in both acceptance and description keeps acceptance precedence
+    app, _ = _setup_app(
+        tmp_path,
+        config={
+            "patrol": {"enabled": True},
+            "milestone_views": [
+                {"id": "m1", "name": "M1", "anchor_tasks": ["M1-A"], "default": True},
+                {"id": "m2", "name": "M2", "anchor_tasks": ["M2-A"]},
+            ],
+        },
+    )
+    app.tasks.add_task("demo", TaskSpec(task_id="BASE-1", title="Base"))
+    app.tasks.complete_task("demo", "BASE-1")
+    app.tasks.add_task("demo", TaskSpec(task_id="CANC-REQ", title="Cancelled required contract item"))
+    app.tasks.cancel_task("demo", "CANC-REQ", reason="dropped")
+    app.tasks.add_task("demo", TaskSpec(task_id="SUB-MISS", title="Sibling branch sharing BASE-1", depends_on=("BASE-1",)))
+    app.tasks.add_task("demo", TaskSpec(task_id="AMBIG-OPEN", title="Open task mentioned only in prose"))
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            task_id="M1-A",
+            title="M1 Anchor",
+            depends_on=("BASE-1",),
+            acceptance=(
+                "Must validate CANC-REQ integration.",
+                "Must verify SUB-MISS before shipping.",
+            ),
+            description="Also mentions SUB-MISS and AMBIG-OPEN in prose.",
+        ),
+    )
+    app.tasks.add_task("demo", TaskSpec(task_id="M2-A", title="M2 Anchor", depends_on=("M1-A",)))
+
+    st_p, prog = _req(app, "GET", "/v1/projects/demo/progress")
+    assert st_p == 200
+    m1 = prog["milestone_views"]["views"][0]
+    refs = {(r["source_task_id"], r["referenced_task_id"]): r for r in m1["diagnostics"]["missing_links"]}
+
+    assert refs[("M1-A", "CANC-REQ")]["severity"] == "high"
+    assert refs[("M1-A", "CANC-REQ")]["classification"] == "cancelled_contract_reference"
+    assert refs[("M1-A", "CANC-REQ")]["affects_health"] is True
+    assert refs[("M1-A", "CANC-REQ")]["referenced_state"] == "cancelled"
+
+    assert refs[("M1-A", "SUB-MISS")]["severity"] == "high"
+    assert refs[("M1-A", "SUB-MISS")]["classification"] == "missing_prerequisite"
+    assert refs[("M1-A", "SUB-MISS")]["direction"] == "unlinked"
+    assert refs[("M1-A", "SUB-MISS")]["source_kind"] == "acceptance"
+    assert set(refs[("M1-A", "SUB-MISS")]["source_fields"]) == {"acceptance[1]", "description_excerpt"}
+
+    assert refs[("M1-A", "AMBIG-OPEN")]["severity"] == "medium"
+    assert refs[("M1-A", "AMBIG-OPEN")]["classification"] == "ambiguous_prose_reference"
+    assert refs[("M1-A", "AMBIG-OPEN")]["affects_health"] is False
+
+    summary = m1["diagnostics"]["summary"]
+    assert summary["healthy"] is False
+    assert summary["health_status"] == "unhealthy"
+    assert summary["high_missing_link_count"] == 2
+    assert summary["review_missing_link_count"] == 1
+
+    st_o, orch = _req(app, "GET", "/v1/projects/demo/goals/orchestration?milestone=m1&shadow_compare=true")
+    assert st_o == 200
+    goal = orch["goals"][0]
+    assert goal["diagnostics"]["summary"] == summary
+    assert goal["shadow_comparison"]["missing_contract_task_ids"] == ["CANC-REQ", "SUB-MISS"]
+    assert goal["shadow_comparison"]["review_reference_task_ids"] == ["AMBIG-OPEN"]
+    assert "unreachable_contract_references" in goal["end_state_gap"]["business_go_blocked_reasons"]
+
+    health = board_health(app.db, app.projects.get("demo").spec)
+    by_title_sev = [(f["title"], f["severity"]) for f in health["findings"]]
+    assert ("目标合同引用不可达", "high") in by_title_sev
+    assert ("正文引用待复查", "medium") in by_title_sev
+    assert any("已取消" in f["summary"] and "CANC-REQ" in f["summary"] for f in health["findings"])
+
+    ui_resp = app.dispatch("GET", "/ui/projects/demo", query={"milestone": "m1"})
+    assert ui_resp.status == 200
+    assert 'data-health-status="unhealthy"' in ui_resp.raw_bytes.decode("utf-8")
+
+    # 5. Missing anchor, broken hard dep, cancelled hard prereq, and typed hard cycle all mark unhealthy
+    broken_fixture = [
+        {"task_id": "A", "state": "ready", "depends_on": ["MISSING-1"], "context": {}},
+        {
+            "task_id": "B",
+            "state": "ready",
+            "depends_on": [],
+            "context": {"dependency_links": [{"task_id": "CANC-1", "kind": "acceptance", "gate_phase": "acceptance"}]},
+        },
+        {"task_id": "CANC-1", "state": "cancelled", "depends_on": [], "context": {}},
+        {"task_id": "CYC-1", "state": "pending", "depends_on": ["CYC-2"], "context": {}},
+        {
+            "task_id": "CYC-2",
+            "state": "ready",
+            "depends_on": [],
+            "context": {"dependency_links": [{"task_id": "CYC-1", "kind": "acceptance", "gate_phase": "acceptance"}]},
+        },
+    ]
+    diag_bad = diagnose_goal_graph(broken_fixture, anchor_ids=["GHOST-ANCHOR"])
+    assert diag_bad["summary"]["healthy"] is False
+    assert diag_bad["summary"]["missing_anchor_count"] == 1
+    assert diag_bad["summary"]["broken_hard_count"] == 2
+    assert diag_bad["summary"]["hard_cycle_count"] == 1
+    assert set(diag_bad["summary"]["health_blockers"]) == {
+        "missing_anchor_tasks",
+        "broken_hard_dependencies",
+        "hard_dependency_cycles",
+    }
+
+
+def test_single_goal_shared_prereq_and_unconfigured_modes_preserved(tmp_path: Path) -> None:
+    # 1. Single-goal mode: unlinked downstream task without another configured milestone stays in omitted_tasks
+    app_single, _ = _setup_app(
+        tmp_path / "single",
+        config={"milestone_views": [{"id": "solo", "name": "Solo", "anchor_tasks": ["A-1"], "default": True}]},
+    )
+    app_single.tasks.add_task("demo", TaskSpec(task_id="BASE-1", title="Base"))
+    app_single.tasks.add_task("demo", TaskSpec(task_id="A-1", title="Anchor", depends_on=("BASE-1",)))
+    app_single.tasks.add_task("demo", TaskSpec(task_id="UNBOUND-DOWN", title="Unassigned child", depends_on=("A-1",)))
+    st_s, prog_s = _req(app_single, "GET", "/v1/projects/demo/progress")
+    assert st_s == 200
+    solo_diag = prog_s["milestone_views"]["default_view"]["diagnostics"]
+    assert {item["task_id"] for item in solo_diag["omitted_tasks"]} == {"UNBOUND-DOWN"}
+    assert solo_diag["assigned_other_milestone_tasks"] == []
+
+    # 2. Parallel milestones with shared prerequisite preserve shared prereq and separate peer scopes
+    app_par, _ = _setup_app(
+        tmp_path / "parallel",
+        config={
+            "milestone_views": [
+                {"id": "p1", "name": "Track 1", "anchor_tasks": ["P1-A"], "default": True},
+                {"id": "p2", "name": "Track 2", "anchor_tasks": ["P2-A"]},
+            ]
+        },
+    )
+    app_par.tasks.add_task("demo", TaskSpec(task_id="SHARED-1", title="Shared prereq"))
+    app_par.tasks.add_task("demo", TaskSpec(task_id="P1-A", title="P1 Anchor", depends_on=("SHARED-1",)))
+    app_par.tasks.add_task("demo", TaskSpec(task_id="P2-A", title="P2 Anchor", depends_on=("SHARED-1",)))
+    app_par.tasks.add_task("demo", TaskSpec(task_id="ORPHAN-P", title="Unbound in-flight"))
+    st_p, prog_p = _req(app_par, "GET", "/v1/projects/demo/progress")
+    assert st_p == 200
+    views_p = {v["id"]: v for v in prog_p["milestone_views"]["views"]}
+    assert set(views_p["p1"]["task_ids"]) == {"SHARED-1", "P1-A"}
+    assert set(views_p["p2"]["task_ids"]) == {"SHARED-1", "P2-A"}
+    assert {item["task_id"] for item in views_p["p1"]["diagnostics"]["omitted_tasks"]} == {"ORPHAN-P"}
+    assert {item["task_id"] for item in views_p["p2"]["diagnostics"]["omitted_tasks"]} == {"ORPHAN-P"}
+    assert views_p["p1"]["diagnostics"]["assigned_other_milestone_tasks"][0]["task_id"] == "P2-A"
+    assert views_p["p1"]["diagnostics"]["assigned_other_milestone_tasks"][0]["direction"] == "other_milestone"
+
+    # 3. Unconfigured mode (no milestone_views): board fallback preserved with classified references
+    app_none, _ = _setup_app(tmp_path / "none")
+    app_none.tasks.add_task("demo", TaskSpec(task_id="DONE-1", title="Done history"))
+    app_none.tasks.complete_task("demo", "DONE-1")
+    app_none.tasks.add_task(
+        "demo",
+        TaskSpec(task_id="N-1", title="Root", description="Replaces DONE-1; downstream is N-2."),
+    )
+    app_none.tasks.add_task("demo", TaskSpec(task_id="N-2", title="Child", depends_on=("N-1",)))
+    st_n_prog, prog_n = _req(app_none, "GET", "/v1/projects/demo/progress")
+    assert st_n_prog == 200 and "milestone_views" not in prog_n
+    st_n_orch, orch_n = _req(app_none, "GET", "/v1/projects/demo/goals/orchestration?shadow_compare=true")
+    assert st_n_orch == 200
+    board_goal = orch_n["goals"][0]
+    assert board_goal["legacy_board_fallback"] is True
+    assert board_goal["diagnostics"]["omitted_tasks"] == []
+    assert board_goal["diagnostics"]["summary"]["healthy"] is True
+    assert board_goal["diagnostics"]["summary"]["high_missing_link_count"] == 0
+    refs_n = {(r["source_task_id"], r["referenced_task_id"]): r for r in board_goal["diagnostics"]["missing_links"]}
+    assert refs_n[("N-1", "DONE-1")]["classification"] == "terminal_background_reference"
+    assert refs_n[("N-1", "N-2")]["classification"] == "downstream_reference"

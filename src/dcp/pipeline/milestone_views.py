@@ -21,7 +21,11 @@ from typing import Any
 from ..core.review_policy import review_signoff_cfg
 from ..core import ProjectSpec, TaskRecord, ValidationError
 from ..core.tasks.models import paths_overlap
-from ..core.tasks.typed_dependencies import diagnose_goal_graph, effective_dependency_edges
+from ..core.tasks.typed_dependencies import (
+    diagnose_milestone_views,
+    effective_dependency_edges,
+    format_goal_diagnostics,
+)
 from .review_paths import signoff_scope
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
@@ -376,14 +380,10 @@ def compute_milestone_views(
     views_out: list[dict[str, Any]] = []
     default_view_id: str | None = None
     default_view: dict[str, Any] | None = None
+    diags_by_view_id = diagnose_milestone_views(tasks, views_spec)["by_view_id"] if views_spec else {}
 
     for view in views_spec:
-        diag = diagnose_goal_graph(
-            tasks,
-            anchor_ids=view.anchor_tasks,
-            include_labels=view.include_labels,
-            exclude_labels=view.exclude_labels,
-        )
+        diag = diags_by_view_id[view.id]
         closure = diag["closure"]
         missing_anchor_ids = closure["missing_anchor_ids"]
         raw_depth = closure["hard_depth_by_task_id"]
@@ -503,15 +503,7 @@ def compute_milestone_views(
             "ready_frontier_ids": _sort_by_priority(ready_frontier_set),
             "blocked_ids": _sort_by_priority(blocked_set),
             "awaiting_ids": _sort_by_priority(awaiting_set),
-            "diagnostics": {
-                "missing_links": diag["missing_links"],
-                "omitted_tasks": diag["omitted_tasks"],
-                "justified_standalone_tasks": diag["justified_standalone_tasks"],
-                "cycles": diag["cycles"],
-                "broken_dependencies": diag["broken_dependencies"],
-                "conditional_evaluations": diag["conditional_evaluations"],
-                "summary": diag["summary"],
-            },
+            "diagnostics": format_goal_diagnostics(diag),
             "outside": {
                 "total": outside_total,
                 "done": outside_done,

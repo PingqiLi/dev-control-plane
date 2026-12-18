@@ -15,7 +15,7 @@ from ...pipeline.goal_catalog import (
     resolve_catalog_item_bindings,
     resolve_goal_catalog_track_policy,
 )
-from .goal_views import compute_goal_catalog_closure, render_no_goal_inventory_panel
+from .goal_views import compute_goal_catalog_closure, render_milestone_health_summary, render_no_goal_inventory_panel
 from .milestone_nav import render_milestone_switcher, resolve_active_milestone_view
 from .task_tree import issue_number, prerequisite_ids, task_link
 from .common import (
@@ -1195,7 +1195,8 @@ def render_progress_panel(
             status_bits.append(f"阻塞/决策 {len(blocked_ids)} 项")
         if outside_total > 0:
             status_bits.append(f"闭环外演进 {outside_active} 项")
-        awaiting_explain_html = f'<p class="progress-note">{" · ".join(status_bits)}</p>'
+        health_html = render_milestone_health_summary(active_mv.get("diagnostics"))
+        awaiting_explain_html = f'<p class="progress-note">{" · ".join(status_bits)}{f" · {health_html}" if health_html else ""}</p>'
 
         anchor_chips: list[str] = []
         for raw_aid in active_mv.get("anchor_tasks") or []:

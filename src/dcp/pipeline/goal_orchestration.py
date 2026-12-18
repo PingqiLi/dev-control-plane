@@ -32,8 +32,10 @@ from ..core.tasks.models import (
 from ..core.tasks.typed_dependencies import (
     HARD_LINK_KINDS,
     diagnose_goal_graph,
+    diagnose_milestone_views,
     effective_dependency_edges,
     evaluate_conditional_link,
+    format_goal_diagnostics,
 )
 from .goal_catalog import compute_goal_alignment, load_project_goal_catalog
 from .milestone_views import MilestoneViewSpec, evaluate_task_acceptance_rule, parse_milestone_views
@@ -491,6 +493,7 @@ def _build_end_state_gap(
     hard_id_set = {it["task_id"] for it in hard_items}
     broken_hard = [b for b in diag["broken_dependencies"] if b["severity"] == "high" and b["task_id"] in hard_id_set]
     view_hard_cycles = [c for c in diag["cycles"]["hard_cycles"] if set(c) & hard_id_set]
+    high_missing_links = [m for m in diag["missing_links"] if m.get("affects_health")]
 
     business_go_reasons: list[str] = []
     for cond, code in (
@@ -501,7 +504,7 @@ def _build_end_state_gap(
         (bool(unaccepted_goal_items), "unaccepted_goal_catalog_items"),
         (bool(unsat_acc), "unsatisfied_acceptance_dependencies"),
         (bool(unsat_cond), "unsatisfied_conditional_dependencies"),
-        (bool(diag["missing_links"]), "unreachable_contract_references"),
+        (bool(high_missing_links), "unreachable_contract_references"),
         (bool(broken_hard), "broken_hard_dependencies"),
         (bool(view_hard_cycles), "hard_dependency_cycles"),
         (bool(uncertain_ops), "uncertain_operations"),
@@ -525,9 +528,11 @@ def _build_end_state_gap(
         "unaccepted_goal_items": unaccepted_goal_items,
         "unsatisfied_acceptance_dependencies": unsat_acc,
         "unsatisfied_conditional_dependencies": unsat_cond,
-        "unreachable_contract_references": diag["missing_links"],
+        "unreachable_contract_references": high_missing_links,
         "omitted_goal_tasks": diag["omitted_tasks"],
+        "assigned_other_milestone_tasks": diag.get("assigned_other_milestone_tasks", []),
         "justified_standalone_tasks": diag["justified_standalone_tasks"],
+        "diagnostics_summary": dict(diag["summary"]),
         "optional_open_tasks": [
             {"task_id": it["task_id"], "state": it["state"], "non_gating": True}
             for it in optional_items
@@ -548,7 +553,8 @@ def _build_shadow_comparison(
 ) -> dict[str, Any]:
     legacy_set = set(legacy_ids)
     hard_set = set(hard_ids)
-    missing_ref_ids = sorted({m["referenced_task_id"] for m in diag["missing_links"]})
+    missing_ref_ids = sorted({m["referenced_task_id"] for m in diag["missing_links"] if m.get("affects_health")})
+    review_ref_ids = sorted({m["referenced_task_id"] for m in diag["missing_links"] if m.get("severity") == "medium"})
     in_flight_states = {"ready", "claimed", "verifying", "awaiting_acceptance", "blocked", "escalated"}
     return {
         "read_only": True,
@@ -558,6 +564,8 @@ def _build_shadow_comparison(
         "newly_visible_hard_task_ids": sorted(hard_set - legacy_set),
         "newly_visible_optional_task_ids": sorted(optional_ids),
         "missing_contract_task_ids": missing_ref_ids,
+        "review_reference_task_ids": review_ref_ids,
+        "diagnostics_summary": dict(diag["summary"]),
         "legacy_in_flight_count": sum(1 for tid in legacy_ids if tid in tasks_by_id and tasks_by_id[tid].state in in_flight_states),
         "typed_hard_in_flight_count": sum(1 for tid in hard_ids if tid in tasks_by_id and tasks_by_id[tid].state in in_flight_states),
         "typed_tracked_in_flight_count": sum(1 for tid in tracked_ids if tid in tasks_by_id and tasks_by_id[tid].state in in_flight_states),
@@ -601,13 +609,18 @@ def _build_goal_view(
     shadow_compare: bool,
     legacy_board_fallback: bool,
     now: float,
+    precomputed_diag: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     task_list = list(tasks_by_id.values())
-    diag = diagnose_goal_graph(
-        task_list,
-        anchor_ids=view.anchor_tasks,
-        include_labels=view.include_labels,
-        exclude_labels=view.exclude_labels,
+    diag = (
+        precomputed_diag
+        if precomputed_diag is not None
+        else diagnose_goal_graph(
+            task_list,
+            anchor_ids=view.anchor_tasks,
+            include_labels=view.include_labels,
+            exclude_labels=view.exclude_labels,
+        )
     )
     closure = diag["closure"]
     anchor_set = set(view.anchor_tasks)
@@ -664,11 +677,12 @@ def _build_goal_view(
             key=lambda it: (_ACTION_RANK.get(it["next_action"]["action"], 99), it["non_gating"], it["priority"], it["task_id"]),
         )
     ]
-    if diag["missing_links"]:
+    high_missing_links = [m for m in diag["missing_links"] if m.get("affects_health")]
+    if high_missing_links:
         goal_actions.insert(0, {
             "action": "link_unreachable_contract_tasks",
-            "target_task_ids": sorted({m["referenced_task_id"] for m in diag["missing_links"]}),
-            "summary": f"{len(diag['missing_links'])} contract-referenced task(s) are unreachable from goal anchors",
+            "target_task_ids": sorted({m["referenced_task_id"] for m in high_missing_links}),
+            "summary": f"{len(high_missing_links)} contract-referenced task(s) are unreachable from goal anchors",
         })
 
     out: dict[str, Any] = {
@@ -700,15 +714,7 @@ def _build_goal_view(
             alignments=alignments,
             diag=diag,
         ),
-        "diagnostics": {
-            "missing_links": diag["missing_links"],
-            "omitted_tasks": diag["omitted_tasks"],
-            "justified_standalone_tasks": diag["justified_standalone_tasks"],
-            "cycles": diag["cycles"],
-            "broken_dependencies": diag["broken_dependencies"],
-            "conditional_evaluations": diag["conditional_evaluations"],
-            "summary": diag["summary"],
-        },
+        "diagnostics": format_goal_diagnostics(diag),
     }
     if shadow_compare:
         out["shadow_comparison"] = _build_shadow_comparison(
@@ -783,6 +789,10 @@ def compute_goal_orchestration(
             )
         ]
 
+    precomputed_by_id: dict[str, dict[str, Any]] = {}
+    if configured and not (anchors or include_labels or exclude_labels):
+        precomputed_by_id = diagnose_milestone_views(list(tasks_by_id.values()), configured)["by_view_id"]
+
     goals = [
         _build_goal_view(
             project=project,
@@ -795,6 +805,7 @@ def compute_goal_orchestration(
             shadow_compare=shadow_compare,
             legacy_board_fallback=legacy_fallback,
             now=ts,
+            precomputed_diag=precomputed_by_id.get(v.id),
         )
         for v in selected_views
     ]

@@ -20,7 +20,7 @@ from ..core.tasks.models import (
     has_active_delivery_fence, is_shared_non_exclusive_path,
     remaining_claim_paths, resolve_shared_non_exclusive_paths,
 )
-from ..core.tasks.typed_dependencies import diagnose_goal_graph
+from ..core.tasks.typed_dependencies import build_goal_graph_index, diagnose_milestone_views
 from ..executors.acceptance_reviewer import evaluate_batch_trigger
 from .goal_catalog import (
     catalog_bound_task_ids, compute_goal_alignment, is_task_orphaned_gate,
@@ -376,10 +376,10 @@ def _typed_dependency_findings(spec: ProjectSpec, conn, active_tasks):
         }
         for r in rows
     ]
+    graph_index = build_goal_graph_index(diag_tasks)
     seen_broken: set[tuple[str, str, str]] = set()
     if has_typed:
-        global_diag = diagnose_goal_graph(diag_tasks)
-        for broken in global_diag["broken_dependencies"]:
+        for broken in graph_index["broken_dependencies"]:
             if broken["kind"] == "start" or broken["severity"] != "high":
                 continue
             key = (broken["task_id"], broken["target_task_id"], broken["issue"])
@@ -392,23 +392,62 @@ def _typed_dependency_findings(spec: ProjectSpec, conn, active_tasks):
                 f"{broken['task_id']} 的 {broken['kind']} 依赖 {broken['target_task_id']}（{issue_zh}）",
                 [broken["task_id"]], None, 0, _details(pid, broken["task_id"]),
             )
+        for group in graph_index["cycles"]["hard_cycles"]:
+            group_set = set(group)
+            uses_typed_edge = any(
+                edge["kind"] != "start" and edge["hard"] and edge["task_id"] in group_set
+                for tid in group
+                for edge in graph_index["edges_by_task"].get(tid, ())
+            )
+            if uses_typed_edge and any(tid in active_tasks for tid in group):
+                yield _finding(
+                    pid, "dependency_or_uncertain_block", ["typed_cycle", group], "high", "类型化循环依赖",
+                    "硬依赖环中的任务：" + "、".join(group),
+                    group, None, 0, _details(pid, group[0]),
+                )
+    if not views:
+        return
+    diags_by_view_id = diagnose_milestone_views((), views, graph_index=graph_index)["by_view_id"]
     for view in views:
-        v_diag = diagnose_goal_graph(
-            diag_tasks,
-            anchor_ids=view.anchor_tasks,
-            include_labels=view.include_labels,
-            exclude_labels=view.exclude_labels,
-        )
+        v_diag = diags_by_view_id[view.id]
+        missing_anchors = v_diag["closure"]["missing_anchor_ids"]
+        if missing_anchors:
+            yield _finding(
+                pid, "dependency_or_uncertain_block", ["missing_anchor", view.id, missing_anchors], "high",
+                "里程碑锚点缺失",
+                f"里程碑 {view.id} 缺失锚点任务：" + "、".join(missing_anchors),
+                missing_anchors, None, 0,
+                dict(
+                    action_type="open_settings",
+                    label="检查里程碑配置",
+                    href=f"/ui/projects/{quote(pid, safe='')}?view=settings",
+                ),
+            )
         for miss in v_diag["missing_links"]:
+            sev = str(miss.get("severity") or "info")
+            if sev not in ("high", "medium"):
+                continue
             src, ref = miss["source_task_id"], miss["referenced_task_id"]
             if src not in active_tasks:
                 continue
-            yield _finding(
-                pid, "dependency_or_uncertain_block", ["missing_link", view.id, src, ref], "high",
-                "目标合同引用不可达",
-                f"里程碑 {view.id} 中 {src} 的合同引用了 {ref}，但在目标依赖图上不可达",
-                [src, ref], None, 0, _details(pid, src),
-            )
+            if sev == "high":
+                if miss.get("classification") == "cancelled_contract_reference":
+                    summary = f"里程碑 {view.id} 中 {src} 的验收条件引用了已取消任务 {ref}"
+                else:
+                    summary = f"里程碑 {view.id} 中 {src} 的合同引用了 {ref}，但在目标依赖图上不可达"
+                yield _finding(
+                    pid, "dependency_or_uncertain_block", ["missing_link", view.id, src, ref], "high",
+                    "目标合同引用不可达",
+                    summary,
+                    [src, ref], None, 0, _details(pid, src),
+                )
+            else:
+                yield _finding(
+                    pid, "dependency_or_uncertain_block", ["prose_ref", view.id, src, ref], "medium",
+                    "正文引用待复查",
+                    f"里程碑 {view.id} 中 {src} 的正文引用了视图外在途任务 {ref}（需复查是否为前置）",
+                    [src, ref], None, 0, _details(pid, src),
+                )
 
 
 def board_health(db: StateDB, spec: ProjectSpec, *, now: float | None = None) -> dict:
