@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from ..conflict_context import latest_delivery_conflict
 from ..review_policy import review_post_land_cfg
 from ..projects import ProjectRegistry
 from ..schema import loads_strict_json
@@ -327,8 +328,11 @@ class TaskBoardViewsMixin:
         """Produce a focused context packet with the full task contract for a worker thread."""
         task = self.get(project_id, task_id)
         dep_summaries: dict[str, Any] = {}
+        delivery_conflict = None
         with self.db.read() as conn:
             interfaces = interface_view(conn, task) if author_view else None
+            if author_view or full:
+                delivery_conflict = latest_delivery_conflict(conn, self.db, project_id, task)
             for dep_id in task.depends_on:
                 drow = conn.execute(
                     "SELECT state, title, context_json FROM tasks WHERE project_id = ? AND task_id = ?",
@@ -433,6 +437,8 @@ class TaskBoardViewsMixin:
                 packet["exclusive_paths"] = list(exclusive)
         if interfaces is not None:
             packet["interface_contracts"] = interfaces
+        if delivery_conflict is not None:
+            packet["delivery_conflict"] = delivery_conflict
         if self.land_checklist is not None:
             packet["land_checklist"] = self.land_checklist(task)
         if full or not author_view:

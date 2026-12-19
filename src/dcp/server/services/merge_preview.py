@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 from . import path_delivery
+from ...core.conflict_context import CONFLICT_ERROR_CODES, build_conflict_context
 from ...core.contracts import WakeSignal
 from ...core.errors import ConflictError, ValidationError
 from ...core.schema import check_git_sha
@@ -36,9 +37,35 @@ def _base(app, spec, payload, pr, repo, branch):
     return _git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}")
 
 
-def _stop(payload, base, code, message, **detail):
+def conflict_detail(app, spec, payload, base, code, *, conflict_paths=()):
+    """Best-effort intervening task context for merge/integration conflict receipts."""
+    if code not in CONFLICT_ERROR_CODES or not isinstance(payload, dict):
+        return {}
+    repo = (spec.config.get("verify") or {}).get("repo_path")
+    if not repo or not base or not payload.get("commit_sha"):
+        return {}
+    try:
+        ctx = build_conflict_context(
+            app.db,
+            spec.project_id,
+            repo_path=repo,
+            live_base_sha=base,
+            candidate_head_sha=payload["commit_sha"],
+            exclude_task_id=payload.get("task_id"),
+            conflict_paths=conflict_paths,
+            secret_tokens=(payload.get("claim_token"),),
+        )
+    except Exception:
+        return {}
+    return {"conflict_context": ctx} if ctx else {}
+
+
+def _stop(payload, base, code, message, *, app=None, spec=None, **detail):
+    extra = dict(detail)
+    if app is not None and spec is not None and "conflict_context" not in extra:
+        extra.update(conflict_detail(app, spec, payload, base, code, conflict_paths=extra.get("conflict_paths") or ()))
     return ("failed", {"delivered": False, "task_id": payload.get("task_id"), "error_code": code,
-                       "base_sha": base, "commit_sha": payload["commit_sha"], **detail}, message)
+                       "base_sha": base, "commit_sha": payload["commit_sha"], **extra}, message)
 
 
 def preview(app, spec, op, pr, observations, *, strategy=None):
@@ -58,26 +85,26 @@ def preview(app, spec, op, pr, observations, *, strategy=None):
     try:
         base = _base(app, spec, payload, pr, repo, branch)
         if payload.get("expected_base_sha") and base != payload["expected_base_sha"]:
-            return _stop(payload, base, "base_branch_moved", "base branch moved", base_branch_moved=True)
+            return _stop(payload, base, "base_branch_moved", "base branch moved", app=app, spec=spec, base_branch_moved=True)
         prev = observations.get("merge_preview", {})
         if prev.get("base_sha") == base and prev["strategy"] == strategy:
             return None
         source = _git(repo, "rev-parse", "--verify", "--end-of-options", head + "^{tree}")
         if strategy == "ff-only" and not is_commit_ancestor(repo, base, head):
-            return _stop(payload, base, "requires_rebase", f"cannot fast-forward {branch}: update the candidate")
+            return _stop(payload, base, "requires_rebase", f"cannot fast-forward {branch}: update the candidate", app=app, spec=spec)
         tree = source if strategy == "ff-only" else projected_pr_tree(repo, base, head, strategy)
         paths, added = task_delivery_path_changes(repo, base, tree)
         original = set(payload.get("changed_files", ())) | set(payload.get("delivery_sources", ()))
         if set(paths) - original:
             return _stop(payload, base, "requires_rebase", "merge introduces new paths; update the candidate",
-                         projected_paths=sorted(set(paths) - original)[:64])
+                         app=app, spec=spec, projected_paths=sorted(set(paths) - original)[:64])
         path_delivery.validate(app, spec, op, paths, added)
         observations["merge_preview"] = {
             "base_sha": base, "commit_sha": head, "strategy": strategy, "tree_oid": tree,
             "candidate_tree_oid": source, "path_count": len(paths), "attempt": prev.get("attempt", 0) + 1,
         }
     except MergeConflict as exc:
-        return _stop(payload, base, exc.code, str(exc), conflict_paths=list(exc.paths[:64]),
+        return _stop(payload, base, exc.code, str(exc), app=app, spec=spec, conflict_paths=list(exc.paths[:64]),
                      conflict_paths_complete=len(exc.paths) <= 64)
     except (GitRefMissing, GitMergeTreeUnsupported) as exc:
         return _stop(payload, base, exc.code, str(exc))
@@ -114,7 +141,7 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
             changed_files=changed, source_repo_path=str(repo), mode=mode,
         )
         if plan.executor not in ("local_sandbox", "docker_host") or plan.commit_sha != candidate:
-            return _stop(payload, base, "requires_rebase", "integration tree requires CI on an updated candidate")
+            return _stop(payload, base, "requires_rebase", "integration tree requires CI on an updated candidate", app=app, spec=spec)
         with app.lifecycle.cancellation(cancel):
             result = app.verifier.execute_spec(
                 spec, plan, allow_reuse=False, cancel_event=cancel, mode=mode,
@@ -127,7 +154,7 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
     state, error = operation_outcome(result, cancel)
     if state != "succeeded" or result.commit_sha != candidate:
         _, receipt, _ = _stop(payload, base, "integration_check_failed", error,
-                               verification=result.to_dict())
+                               app=app, spec=spec, verification=result.to_dict())
         return ("failed" if state == "succeeded" else state, receipt, error or "integration commit mismatch")
     return None
 

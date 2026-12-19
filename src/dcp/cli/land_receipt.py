@@ -72,17 +72,41 @@ def describe_operation(args, pid, receipt):
                 receipt[key] = result[key]
         if op.get("kind") == "deliver" and op["state"] == "failed" and result.get("delivered") is False:
             recovery = result.get("recovery")
+            conflict_ctx = result.get("conflict_context")
+            if isinstance(conflict_ctx, dict):
+                receipt["conflict_context"] = conflict_ctx
             if (result.get("error_code") == "merge_conflict" and isinstance(recovery, dict)
                     and recovery.get("kind") == "resolve_merge_conflict" and recovery.get("task_id")):
                 receipt["operation_id"] = op["operation_id"]
                 receipt["recovery"] = recovery
                 receipt["next_action"] = command(args, "task", "context", "--project", pid,
                                                   "--id", recovery["task_id"])
+            elif result.get("error_code") == "integration_check_failed" and result.get("task_id"):
+                receipt["operation_id"] = op["operation_id"]
+                receipt["recovery"] = {
+                    "kind": "resolve_integration_conflict",
+                    "task_id": result["task_id"],
+                    "base_sha": result.get("base_sha"),
+                    "commit_sha": result.get("commit_sha"),
+                    "next_action": (
+                        conflict_ctx.get("resolution_guidance")
+                        if isinstance(conflict_ctx, dict) and conflict_ctx.get("resolution_guidance")
+                        else "Combined integration verification failed against the latest target. Read both "
+                             "your contract and intervening task contracts, reconcile the behavior in the "
+                             "original worktree, retest and submit a new commit."
+                    ),
+                }
+                receipt["next_action"] = command(args, "task", "context", "--project", pid,
+                                                  "--id", result["task_id"])
             elif result.get("error_code") == "requires_rebase" and result.get("task_id"):
                 receipt["operation_id"] = op["operation_id"]
                 receipt["recovery"] = {"kind": "refresh_candidate", "task_id": result["task_id"],
-                                       "next_action": "Preserve local work, update the candidate against the current "
-                                                      "target, rerun checks and submit a new commit."}
+                                       "next_action": (
+                                           conflict_ctx.get("resolution_guidance")
+                                           if isinstance(conflict_ctx, dict) and conflict_ctx.get("resolution_guidance")
+                                           else "Preserve local work, update the candidate against the current "
+                                                "target, rerun checks and submit a new commit."
+                                       )}
                 receipt["next_action"] = command(args, "task", "context", "--project", pid,
                                                   "--id", result["task_id"])
     if op["state"] == "uncertain":
@@ -119,7 +143,7 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
                     raise InvalidResponse("Unexpected operation ID in delivery poll")
                 # A retry can succeed, be cancelled or find a Git conflict.
                 # Never leak a previous poll's wait guidance into that receipt.
-                for key in ("path_wait", "path_conflict", "recovery", "next_action"):
+                for key in ("path_wait", "path_conflict", "conflict_context", "recovery", "next_action"):
                     receipt.pop(key, None)
                 receipt.update(observed)
             except BOUNDARY_ERRORS as exc:

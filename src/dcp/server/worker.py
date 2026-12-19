@@ -1643,7 +1643,9 @@ def _execute_operation(
                     )
                 except (GitMergeTreeUnsupported, GitRefMissing, MergeConflict) as exc:
                     _release_fence_best_effort()
-                    return "failed", {"delivered": False, "task_id": task_id, "error_code": exc.code}, str(exc)
+                    cpaths = list(getattr(exc, "paths", ())[:64])
+                    extra = merge_preview.conflict_detail(app, proj.spec, payload, merge_preview.expected_base(payload, observations), exc.code, conflict_paths=cpaths)
+                    return "failed", {"delivered": False, "task_id": task_id, "error_code": exc.code, **({"conflict_paths": cpaths} if cpaths else {}), **extra}, str(exc)
                 except StaleClaimError as exc:
                     _release_fence_best_effort()
                     return "failed", {"delivered": False, "ownership_lost": True, "task_id": task_id}, f"task_ownership_lost: {exc}"

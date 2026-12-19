@@ -5,6 +5,7 @@ import logging
 import re
 import time
 
+from .conflict_context import compact_recovery_tasks
 from .schema import canonical_text, sha256_json
 from .tasks.models import TaskRecord, get_task_spec_rev, has_active_delivery_fence
 
@@ -13,8 +14,9 @@ MAX_NOTICES = 3
 _WINDOW = 3600
 _INSTRUCTIONS = (
     "Recheck the current claim and candidate in the original worktree. Preserve uncommitted changes. "
-    "Inspect the latest target and both versions, integrate compatible behavior, rerun affected tests, "
-    "then stage a new commit and land it under the current claim. Escalate incompatible requirements only."
+    "Read both your task contract and the attached intervening task contracts, reconcile compatible behavior "
+    "from both sides against the latest target, rerun affected tests, then stage a new commit and land it "
+    "under the current claim. Escalate via `dcp task escalate` with both contracts if requirements contradict."
 )
 # Bound both the task generation and the particular author. Use the caller's
 # transaction clock, including when the lease has expired before maintenance.
@@ -50,11 +52,17 @@ def recovery_for(op, outcome, result):
                 or op.payload.get("claim_token") and op.payload["claim_token"] in path):
             break
         selected.append(path)
-    return {"kind": "resolve_merge_conflict", "task_id": tid, "base_sha": base, "commit_sha": head,
-            "owner_gen": op.payload.get("expected_owner_gen"), "target_branch": op.payload.get("target_branch"),
-            "conflict_paths": selected,
-            "conflict_paths_complete": result.get("conflict_paths_complete") is True and len(selected) == len(paths),
-            "next_action": _INSTRUCTIONS}
+    recovery = {"kind": "resolve_merge_conflict", "task_id": tid, "base_sha": base, "commit_sha": head,
+                "owner_gen": op.payload.get("expected_owner_gen"), "target_branch": op.payload.get("target_branch"),
+                "conflict_paths": selected,
+                "conflict_paths_complete": result.get("conflict_paths_complete") is True and len(selected) == len(paths),
+                "next_action": _INSTRUCTIONS}
+    tasks, commits = compact_recovery_tasks(result.get("conflict_context"), secret_tokens=(op.payload.get("claim_token"),))
+    if tasks:
+        recovery["intervening_tasks"] = tasks
+    if commits:
+        recovery["intervening_commits"] = commits
+    return recovery
 
 
 def _key(pid, recovery):
