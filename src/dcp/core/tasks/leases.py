@@ -51,6 +51,7 @@ from .models import (
 )
 from .path_reservations import _PathReservations, bind_delivery_attempt, load_project_config, operation_snapshot
 from .path_observations import discard_observations, invalidate_observations
+from .dag_priority import load_open_dag_state
 from .selection import goal_critical, rank_candidates
 from . import scheduling
 from .path_scope import find_paths_outside_owned, resolve_path_scope_policy
@@ -483,20 +484,7 @@ class TaskLeasesMixin:
                 ).fetchall()
             }
             reservations = _PathReservations(conn, project_id)
-            dependents: dict[str, set[str]] = defaultdict(set)
-            goal_ids: set[str] = set()
-            for row in conn.execute(
-                "SELECT task_id, depends_on_json, context_json FROM tasks "
-                "WHERE project_id = ? AND state IN ('pending', 'blocked')", (project_id,),
-            ):
-                ctx = loads_strict_json(row["context_json"])
-                if goal_critical(ctx.get("goal_alignment")):
-                    goal_ids.add(row["task_id"])
-                deps = loads_strict_json(row["depends_on_json"])
-                if ctx.get("consolidated_into"):
-                    deps.append(ctx["consolidated_into"])
-                for dep in deps:
-                    dependents[dep].add(row["task_id"])
+            dependents, goal_ids, dag_priorities = load_open_dag_state(conn, project_id, reservations.config)
             backpressure = False
             if max_awaiting_acceptance is not None and max_awaiting_acceptance > 0:
                 count = conn.execute(
@@ -509,12 +497,13 @@ class TaskLeasesMixin:
             if scheduling.enabled(reservations.config):
                 since = {r["task_id"]: r["updated_at"] for r in ready_rows
                          if allowed_task_ids is None or r["task_id"] in allowed_task_ids}
-                impact = scheduling.impacts(conn, project_id, since, now_ts)
+                impact = scheduling.impacts(conn, project_id, since, now_ts, dag_priorities=dag_priorities)
         candidates = (TaskRecord.from_row(row) for row in ready_rows
                       if allowed_task_ids is None or row["task_id"] in allowed_task_ids)
         ranked = rank_candidates(
             (t for t in candidates if is_task_ready_for_claim(t, done_ids=done_ids, now_ts=now_ts)),
             dependents, goal_ids, is_rework=self._is_effective_rework_priority, impacts=impact,
+            dag_priorities=dag_priorities,
             backpressure=backpressure, urgent_priority_cutoff=urgent_priority_cutoff,
             match_labels=match_labels, avoid_labels=avoid_labels, env_tag=env_tag, exclude_env_tags=exclude_env_tags,
         )

@@ -1,6 +1,7 @@
 """Read-only impact of completing one task, shared by the three existing queue selectors."""
 from collections.abc import Mapping
 from sqlite3 import Connection
+from typing import Any
 
 from ..schema import canonical_text
 
@@ -12,7 +13,14 @@ def enabled(config: dict) -> bool:
     return isinstance(tasks, dict) and tasks.get("impact_scheduling") is True
 
 
-def impacts(conn: Connection, pid: str, since: Mapping[str, float], now: float) -> dict[str, dict]:
+def impacts(
+    conn: Connection,
+    pid: str,
+    since: Mapping[str, float],
+    now: float,
+    *,
+    dag_priorities: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, dict]:
     """Project only the candidates and pending dependencies. Missing prerequisites count as open."""
     if not since:
         return {}
@@ -29,8 +37,24 @@ def impacts(conn: Connection, pid: str, since: Mapping[str, float], now: float) 
     for tid, start in since.items():
         priority, goal = facts.get(tid, (100, False))
         queued = float(start)
-        result[tid] = dict(priority=priority, goal=goal, direct_unlocks=0, goal_unlocks=0,
-                           queued_at=queued, age_seconds=max(0, int(now - queued)))
+        dag = dag_priorities.get(tid) if dag_priorities else None
+        eff_prio = int(dag["effective_priority"]) if dag and "effective_priority" in dag else priority
+        inherited_from = dag.get("priority_inherited_from") if dag else None
+        blocks_gate = bool(dag.get("blocks_gate")) if dag else False
+        trans_gate_unlocks = int(dag.get("transitive_gate_unlocks") or 0) if dag else 0
+        is_gate = bool(dag.get("is_gate")) if dag else False
+        result[tid] = dict(
+            priority=priority,
+            effective_priority=eff_prio,
+            priority_inherited_from=inherited_from,
+            goal=goal or is_gate,
+            blocks_gate=blocks_gate,
+            transitive_gate_unlocks=trans_gate_unlocks,
+            direct_unlocks=0,
+            goal_unlocks=0,
+            queued_at=queued,
+            age_seconds=max(0, int(now - queued)),
+        )
     # Restrict to pending rows before expanding edges. Filtering upstream IDs before the
     # HAVING clause would hide additional blockers outside the current candidate window.
     for tid, goal in conn.execute(
@@ -49,6 +73,7 @@ def impacts(conn: Connection, pid: str, since: Mapping[str, float], now: float) 
             "aged" if fact["age_seconds"] >= AGING_SECONDS else
             "last_goal_prerequisite" if fact["goal_unlocks"] else
             "goal" if fact["goal"] else
+            "gate_upstream" if fact["blocks_gate"] else
             "last_prerequisite" if fact["direct_unlocks"] else "ordinary"
         )
     return result
@@ -58,4 +83,17 @@ def order_key(fact: dict, fallback: tuple) -> tuple:
     """An aged lane gets FIFO service. Equal impact falls back to the stage's own tie-breaks."""
     if fact["age_seconds"] >= AGING_SECONDS:
         return (0, fact["queued_at"], fallback)
-    return (1, -fact["goal_unlocks"], not fact["goal"], -fact["direct_unlocks"], fact["priority"], fallback)
+    eff = fact.get("effective_priority", fact["priority"])
+    blocks_gate = bool(fact.get("blocks_gate"))
+    trans_gates = int(fact.get("transitive_gate_unlocks") or 0)
+    return (
+        1,
+        -fact["goal_unlocks"],
+        not fact["goal"],
+        not blocks_gate,
+        -fact["direct_unlocks"],
+        eff,
+        -trans_gates,
+        fact["priority"],
+        fallback,
+    )

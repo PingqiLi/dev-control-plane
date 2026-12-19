@@ -16,6 +16,7 @@ from ..core.db import StateDB
 from ..core.errors import ValidationError
 from ..core.projects import RegisteredProject
 from ..core.review_policy import review_post_land_cfg
+from ..core.tasks.dag_priority import project_gate_markers, propagate_dag_priorities
 from ..core.tasks.fsm import (
     TERMINAL_TASK_STATES,
     get_effective_block_kind,
@@ -624,6 +625,17 @@ def _build_goal_view(
     )
     closure = diag["closure"]
     anchor_set = set(view.anchor_tasks)
+    anchor_ids, gate_labels = project_gate_markers(project.spec.config)
+    dag_priorities = propagate_dag_priorities(
+        task_list,
+        gate_task_ids=anchor_ids | anchor_set,
+        gate_labels=gate_labels,
+    )
+
+    def _eff_prio(tid: str) -> int:
+        info = dag_priorities.get(tid)
+        return int(info["effective_priority"]) if info else tasks_by_id[tid].priority
+
     if legacy_board_fallback:
         hard_ids = sorted(tid for tid, t in tasks_by_id.items() if t.state != "cancelled")
         optional_ids: list[str] = []
@@ -638,15 +650,19 @@ def _build_goal_view(
 
         hard_dag = _keep(closure["hard_task_ids"])
         label_only_ids = _keep(closure["label_only_task_ids"])
-        hard_ids = sorted(set(hard_dag) | set(label_only_ids), key=lambda tid: (tasks_by_id[tid].priority, tid))
+        hard_ids = sorted(
+            set(hard_dag) | set(label_only_ids),
+            key=lambda tid: (_eff_prio(tid), tasks_by_id[tid].priority, tid),
+        )
         hard_set = set(hard_ids)
         optional_ids = [tid for tid in _keep(closure["optional_task_ids"]) if tid not in hard_set]
         tracked_ids = [*hard_ids, *optional_ids]
         legacy_ids = _keep(closure["legacy_depends_on_ids"])
 
     hard_cycle_ids = {tid for group in diag["cycles"]["hard_cycles"] for tid in group}
-    items = [
-        _analyze_task_item(
+    items = []
+    for tid in tracked_ids:
+        item = _analyze_task_item(
             project=project,
             task=tasks_by_id[tid],
             role=(
@@ -661,20 +677,30 @@ def _build_goal_view(
             hard_cycle_ids=hard_cycle_ids,
             now=now,
         )
-        for tid in tracked_ids
-    ]
+        pinfo = dag_priorities.get(tid)
+        item["effective_priority"] = int(pinfo["effective_priority"]) if pinfo else item["priority"]
+        item["priority_inherited_from"] = pinfo.get("priority_inherited_from") if pinfo else None
+        item["blocks_gate"] = bool(pinfo.get("blocks_gate")) if pinfo else False
+        items.append(item)
 
     hard_items = [it for it in items if not it["non_gating"]]
     optional_items = [it for it in items if it["non_gating"]]
     parallelizable = sorted(
         [it for it in items if it["parallelizable"]],
-        key=lambda it: (it["non_gating"], it["priority"], it["task_id"]),
+        key=lambda it: (it["non_gating"], not it["blocks_gate"], it["effective_priority"], it["priority"], it["task_id"]),
     )
     goal_actions = [
         it["next_action"]
         for it in sorted(
             [it for it in items if it["next_action"]["action"] != "none"],
-            key=lambda it: (_ACTION_RANK.get(it["next_action"]["action"], 99), it["non_gating"], it["priority"], it["task_id"]),
+            key=lambda it: (
+                _ACTION_RANK.get(it["next_action"]["action"], 99),
+                it["non_gating"],
+                not it["blocks_gate"],
+                it["effective_priority"],
+                it["priority"],
+                it["task_id"],
+            ),
         )
     ]
     high_missing_links = [m for m in diag["missing_links"] if m.get("affects_health")]
@@ -698,6 +724,9 @@ def _build_goal_view(
                 "task_id": it["task_id"],
                 "title": it["title"],
                 "priority": it["priority"],
+                "effective_priority": it["effective_priority"],
+                "priority_inherited_from": it["priority_inherited_from"],
+                "blocks_gate": it["blocks_gate"],
                 "role": it["role"],
                 "non_gating": it["non_gating"],
                 "unsatisfied_acceptance_dependencies": it["unsatisfied_acceptance_dependencies"],

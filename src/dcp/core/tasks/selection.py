@@ -23,6 +23,7 @@ def rank_candidates(
     is_rework: Callable[[dict[str, Any]], bool], backpressure: bool, urgent_priority_cutoff: int,
     match_labels: tuple[str, ...], avoid_labels: tuple[str, ...], env_tag: str | None,
     exclude_env_tags: tuple[str, ...], impacts: Mapping[str, dict] | None = None,
+    dag_priorities: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[TaskRecord]:
     """Honor the existing rework, goal, ordinary priority layers and backlog exceptions."""
     if env_tag and env_tag.strip():
@@ -40,13 +41,16 @@ def rank_candidates(
                 waiting.add(child)
                 stack.extend(dependents.get(child, ()))
         alignment = task.context.get("goal_alignment")
-        blocks_goal = goal_critical(alignment) or not waiting.isdisjoint(goal_ids)
+        dag = dag_priorities.get(task.task_id) if dag_priorities else None
+        eff_priority = int(dag["effective_priority"]) if dag and "effective_priority" in dag else task.priority
+        dag_gate = bool(dag and (dag.get("blocks_gate") or dag.get("is_gate")))
+        blocks_goal = goal_critical(alignment) or not waiting.isdisjoint(goal_ids) or dag_gate
         rework = is_rework(task.context)
-        if backpressure and not (rework or blocks_goal or waiting or task.priority <= urgent_priority_cutoff):
+        if backpressure and not (rework or blocks_goal or waiting or eff_priority <= urgent_priority_cutoff):
             continue
         weight = int(alignment.get("remaining_weight", 0)) if isinstance(alignment, dict) else 0
         layer = 0 if rework else (1 if blocks_goal else 2)
-        key = (layer, task.priority > 15, -weight, task.priority, -len(waiting), task.created_at, task.task_id)
+        key = (layer, eff_priority > 15, -weight, eff_priority, task.priority, -len(waiting), task.created_at, task.task_id)
         if impacts is not None:
             fact = impacts[task.task_id]
             key = order_key(fact, (not rework, task.created_at, task.task_id))
