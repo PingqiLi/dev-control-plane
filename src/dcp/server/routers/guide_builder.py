@@ -255,8 +255,14 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "**NEVER** bypass `task add` / `task update` by calling raw external Issue CLIs (e.g. `gh issue create`/`edit`).",
         f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[], the claim token from task.claim_token, and the author packet from context. If context.spec_changed, read the revised contract before acknowledging it.",
         "On `task update`, `--add-label`/`--remove-label`/`--track` edit labels incrementally; `--label` replaces ALL existing labels (including category prefix labels).",
-        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. `--paths` is an optional starting "
-        "reference (not a file fence); use `dcp task orchestrate` / `dcp task next` to identify independent top-level "
+        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. "
+        + (
+            "Ordinary code paths need no `--paths` declaration (lean author context omits ordinary paths and lists "
+            "only authorized protected/sensitive paths); "
+            if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True and caps.get("parallel_paths") is True
+            else "`--paths` is an optional starting reference (not a file fence where adaptive rules apply); "
+        )
+        + "use `dcp task orchestrate` / `dcp task next` to identify independent top-level "
         "DAG tasks for parallel execution (gate/high-priority goal prerequisites automatically inherit priority). "
         + scope_rule +
         f" Inspect `global_conventions`, `upstream_dependencies`, and `downstream_dependents` in task context, trace "

@@ -862,7 +862,8 @@ class TasksRouterMixin:
         if rule_eval is not None:
             ctx["acceptance_rule"] = rule_eval
         if not full and query.get("view") == "author" and query.get("paths") == "lean":
-            body = {"context": lean_author_packet(ctx, db=self.db), **({"author_read": read} if read else {})}
+            body = {"context": lean_author_packet(ctx, db=self.db, config=proj.spec.config),
+                    **({"author_read": read} if read else {})}
             return with_observation_offer(self, task_rec, body) if present else HttpResponse(200, body)
         return HttpResponse(200, {"context": ctx})
 

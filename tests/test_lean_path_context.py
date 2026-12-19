@@ -222,3 +222,65 @@ def test_operation_occupancy_is_inspected_instead_of_messaging_a_fake_task():
     args = release_args({"project_id": "demo", "task_id": "T"},
                         {"holder_task_id": "operation:land:pr:35", "path": "src/shared"})
     assert args == ("status", "--project", "demo", "--operation", "land:pr:35")
+
+
+def test_adaptive_parallel_lean_context_hides_ordinary_paths_and_keeps_authorized_ones(tmp_path):
+    cfg = {
+        "tasks": {
+            "path_mode": "adaptive",
+            "parallel_paths": True,
+            "adaptive_paths": ["src", "tests"],
+        },
+        "protected_paths": ["src/protected"],
+    }
+    app = make_app(tmp_path, cfg)
+    add(
+        app.tasks,
+        "T-1",
+        "src/feature.py",
+        "tests/unit/test_feature.py",
+        "tests/conftest.py",
+        "src/protected/catalog.json",
+        "scripts/deploy.py",
+    )
+    add(app.tasks, "T-2", "src/only_ordinary.py", "tests/unit/test_only.py")
+    client = _LocalAppClient(app)
+
+    lean1 = read_author_packet(client.request, "demo", "T-1")
+    full1 = read_author_packet(client.request, "demo", "T-1", full=True)
+    assert lean1["paths"] == ["tests/conftest.py", "src/protected/catalog.json", "scripts/deploy.py"]
+    assert full1["owned_paths"] == [
+        "src/feature.py",
+        "tests/unit/test_feature.py",
+        "tests/conftest.py",
+        "src/protected/catalog.json",
+        "scripts/deploy.py",
+    ]
+    lean2 = read_author_packet(client.request, "demo", "T-2")
+    assert lean2["paths"] == []
+
+
+@pytest.mark.parametrize("mode,parallel", [
+    ("legacy", False),
+    ("strict", False),
+    ("adaptive", False),
+])
+def test_non_parallel_or_non_adaptive_lean_context_retains_full_paths(tmp_path, mode, parallel):
+    app = make_app(tmp_path, {"tasks": {"path_mode": mode, "parallel_paths": parallel}})
+    add(app.tasks, "T-1", "src/feature.py", "scripts/deploy.py")
+    client = _LocalAppClient(app)
+    lean = read_author_packet(client.request, "demo", "T-1")
+    assert lean["paths"] == ["src/feature.py", "scripts/deploy.py"]
+
+
+def test_legacy_pre_parallel_claim_retains_paths_after_enabling_parallel_paths(tmp_path):
+    app = make_app(tmp_path, {"tasks": {"path_mode": "adaptive", "parallel_paths": False}})
+    add(app.tasks, "T-1", "src/common.py")
+    claim(app.tasks, "T-1")
+    spec_obj = app.projects.get("demo").spec
+    app.projects.update_config(
+        replace(spec_obj, config={"tasks": {"path_mode": "adaptive", "parallel_paths": True}})
+    )
+    client = _LocalAppClient(app)
+    lean = read_author_packet(client.request, "demo", "T-1")
+    assert lean["paths"] == ["src/common.py"]

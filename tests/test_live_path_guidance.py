@@ -76,7 +76,7 @@ def test_no_parallel_promise_for_non_parallel_projects(tmp_path, mode):
 
 def test_headless_claim_rework_and_ui_use_the_current_instruction(tmp_path):
     app = make_app(tmp_path, {"tasks": {"path_mode": "adaptive", "parallel_paths": True}})
-    add(app.tasks, "T", "src/common")
+    add(app.tasks, "T", "src/common", "tests/conftest.py")
     finding = {"finding_id": "f", "file": "src/common", "detail": "missing check"}
     app.tasks.update_task_context("demo", "T", {
         "review_reject_count": 1, "locked_rework_findings": [finding],
@@ -97,7 +97,7 @@ def test_headless_claim_rework_and_ui_use_the_current_instruction(tmp_path):
     registry.register(replace(registry.resolve("codex"), headless_run=Runner()))
     app.tasks.dispatch_ready("demo", registry=registry, request=_LocalAppClient(app).request, max_concurrent=1)
     packet, = captured
-    assert packet["path_guidance"] == instruction and packet["paths"] == ["src/common"]
+    assert packet["path_guidance"] == instruction and packet["paths"] == ["tests/conftest.py"]
     assert "exclusive_paths" not in packet and "reserved_paths" not in packet
     assert not app.tasks.active_leases("demo")
     caps = {"instruction": instruction, "exclusive_path_prefixes": ["src/generator-private"]}

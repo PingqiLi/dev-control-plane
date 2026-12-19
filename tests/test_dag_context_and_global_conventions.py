@@ -131,9 +131,10 @@ def test_task_context_exposes_dag_upstream_downstream_contracts_and_global_conve
     assert "dcp task orchestrate" in guide["markdown"]
 
     # Refreshed guidance breaks the file-fence mindset without losing parallel invariants.
-    assert "参考入口" in packet["path_guidance"]
+    assert "免声明" in packet["path_guidance"]
     assert "对端任务契约" in packet["path_guidance"]
     assert "普通文件可并行修改" in packet["path_guidance"]
+    assert packet["paths"] == []
     assert "按任务声明范围预估" not in " ".join(packet["land_checklist"]["summary"])
 
 

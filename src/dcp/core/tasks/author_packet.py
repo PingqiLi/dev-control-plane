@@ -10,6 +10,7 @@ from urllib.parse import quote
 from ..schema import canonical_bytes
 from .models import paths_overlap
 from .path_reservations import _PathReservations
+from .path_scope import ADAPTIVE_DELIVERY_ENABLED, requires_path_declaration, resolve_path_scope_policy
 
 
 # Apply this at the output boundary, after policy selection and card attribution.
@@ -61,12 +62,34 @@ def _blocking_path(packet, paths, db):
     return None
 
 
-def lean_author_packet(packet, *, db=None):
+def _resolve_author_path_policy(packet, *, db=None, config=None):
+    if config is not None:
+        return resolve_path_scope_policy(config)
+    project_id = packet.get("project_id")
+    if db is not None and isinstance(project_id, str) and project_id:
+        with db.read() as conn:
+            return _PathReservations(conn, project_id).policy
+    return None
+
+
+def _author_visible_paths(packet, owned, *, policy=None):
+    if (policy is None or policy.mode != "adaptive"
+            or not ADAPTIVE_DELIVERY_ENABLED or not policy.parallel_paths):
+        return owned
+    # Keep legacy pre-parallel claims intact; explicit parallel leases live in exclusive_paths.
+    if packet.get("reserved_paths") and "exclusive_paths" not in packet:
+        return owned
+    return [path for path in owned if requires_path_declaration(path, policy, added=False)]
+
+
+def lean_author_packet(packet, *, db=None, config=None):
     """Project an enriched legacy packet without mutating the record or its evidence."""
-    paths = list(packet.get("owned_paths") or ())
+    policy = _resolve_author_path_policy(packet, db=db, config=config)
+    owned = list(packet.get("owned_paths") or ())
+    paths = _author_visible_paths(packet, owned, policy=policy)
     result = {k: v for k, v in packet.items() if k not in _PATH_DIAGNOSTICS}
     result["paths"] = paths
-    if blocked := _blocking_path(packet, paths, db):
+    if blocked := _blocking_path(packet, owned, db):
         requested, held, holder = blocked
         conflict = {"path": requested, "holder_task_id": holder, "reason": "path_lease_conflict"}
         if requested != held:

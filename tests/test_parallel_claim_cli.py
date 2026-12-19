@@ -67,7 +67,9 @@ def test_worktree_claim_confirms_lock_without_expanding_author_plan(tmp_path, mo
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["claim_bound"] and Path(receipt["worktree_path"]).is_dir()
     assert receipt["exclusive_paths"] == ["src/generated"]
-    assert receipt["context"]["paths"] == ["README.md"]
+    assert receipt["context"]["exclusive_paths"] == ["src/generated"]
+    assert receipt["context"]["paths"] == []
+    assert app.tasks.get("demo", "T-1").planned_paths == ("README.md",)
 
 
 @pytest.mark.parametrize("caps", [None, {}, {"parallel_paths": False}, {"parallel_paths": "true"},

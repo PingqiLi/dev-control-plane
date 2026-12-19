@@ -50,10 +50,16 @@ holds. The task plan and permission checks are independent of that release.
 ## Author context
 
 The CLI, automatic worktree claim and unattended dispatcher request
-`GET /v1/projects/{p}/tasks/{t}/context?view=author&paths=lean`. The only
-editable path list is `context.paths`. It can be empty. Project rules still
-control changes outside that plan. Verification, acceptance, interface and
-experience-card checks retain their own references to relevant files.
+`GET /v1/projects/{p}/tasks/{t}/context?view=author&paths=lean`. Under
+adaptive parallel paths (`path_mode = "adaptive"` with `parallel_paths = true`),
+`context.paths` omits ordinary adaptive code paths to avoid file-list anchoring
+and lists only paths requiring explicit declaration (protected, sensitive, or
+outside `adaptive_paths`; legacy pre-parallel claims retain their full plan,
+while explicit parallel leases remain solely in `context.exclusive_paths`).
+Other modes retain the full planned list in `context.paths`, and `?full=true`
+always retains the full `owned_paths`. Project rules still control changes
+outside that list. Verification, acceptance, interface and experience-card
+checks retain their own references to relevant files.
 
 An explicit reservation still held by this author appears in
 `context.exclusive_paths`. Ordinary parallel claims omit this field.

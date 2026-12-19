@@ -42,7 +42,8 @@ def test_no_false_patrol_or_author_release_prompt_and_no_lease_injection(tmp_pat
                                      {"owner": {"src/entry", "src/y"}}, {}, 1))
     for _ in range(2):
         packet = read_author_packet(read, "demo", "peer")
-        assert packet["paths"] == ["src/entry"]
+        assert packet["paths"] == []
+        assert read_author_packet(read, "demo", "peer", full=True)["owned_paths"] == ["src/entry"]
         assert {"exclusive_paths", "path_conflict", "reserved_paths"}.isdisjoint(packet)
         if not packet["claim_token"]:
             claim(board, "peer")

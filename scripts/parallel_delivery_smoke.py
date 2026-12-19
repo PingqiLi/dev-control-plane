@@ -156,8 +156,9 @@ class Rehearsal:
         if self.parallel_plans:
             require(r["task"]["reserved_paths"] == list(exclusive_paths), "unexpected claim reservation")
         ctx = self.cli(work, "task", "context", "--id", tid)["context"]
+        expected_paths = [] if self.parallel_plans else list(paths)
         require(
-            ctx["paths"] == list(paths) and "active_other_leases" not in ctx, "unexpected path context"
+            ctx["paths"] == expected_paths and "active_other_leases" not in ctx, "unexpected path context"
         )
         return work
 
