@@ -157,7 +157,7 @@ def test_copyable_prompts_and_guides_distinguish_recovery_from_an_operator_decis
                    build_worker_prompt("demo", task_id="T", path_capabilities=caps),
                    build_goal_prompt("demo", anchor_task_ids=("T",), path_capabilities=caps)):
         assert "重试仍失败" not in prompt
-        for text in ("等锁", "主干推进", "内容冲突", "可复现的返工", "基础设施", "按预算", "停止重试",
+        for text in ("等待超时", "主干推进", "并行合并冲突", "对端任务契约", "可复现的返工", "基础设施", "按预算", "停止重试",
                      "需求矛盾", "授权", "人工签收", "uncertain", "dcp status --project demo --operation"):
             assert text in prompt
         assert ("DCP 在交付时自动检查" in prompt) == (mode == "adaptive")

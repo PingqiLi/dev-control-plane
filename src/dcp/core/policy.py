@@ -98,6 +98,13 @@ def validate_policy(config, provider, adapter):
         for path in roots:
             path = check_safe_relpath(path, "tasks.adaptive_paths")
             require(not any(c in path for c in "*?[\\"), "tasks.adaptive_paths must contain literal paths")
+    if "global_conventions" in tasks:
+        convs = tasks["global_conventions"]
+        require(isinstance(convs, list) and len(convs) <= 16,
+                "tasks.global_conventions must be a list of at most 16 entries")
+        for idx, item in enumerate(convs):
+            require(isinstance(item, str) and 0 < len(item.strip()) <= 320,
+                    f"tasks.global_conventions[{idx}] must be a non-empty string (<= 320 chars)")
     if "verify" in config:
         validate_verify(config["verify"], generic=adapter == "generic.v1")
     if "mode" in review:

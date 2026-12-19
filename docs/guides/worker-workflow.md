@@ -12,15 +12,9 @@ dcp task next --limit 1
 dcp task claim --id <TASK_ID> --harness human --worktree
 ```
 
-Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, planned `paths`, dependencies, any injected `compound_lessons` and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
+Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, optional reference `paths`, `global_conventions`, DAG `upstream_dependencies` and `downstream_dependents`, any injected `compound_lessons`, active `delivery_conflict` contracts, and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
 
-Each worker claims its own task in a separate worktree. If the live guide
-permits parallel plans, use the ordinary claim above even when two tasks
-plan the same file. Shared interfaces, registries and broad refactors can
-overlap. That overlap alone needs no extra reservation, plan edit or wait.
-The current claim receipt identifies any actual reservations. When resuming
-an existing claim, refresh the guide and task context before relying on a
-saved instruction.
+Each worker claims its own task in a separate worktree. Independent top-level DAG tasks can start together without artificial file splitting (`dcp task orchestrate` and `dcp task next` automatically elevate upstream prerequisites of high-priority gates/goals). If the live guide permits parallel plans, use the ordinary claim above even when two tasks touch the same file, shared interface, or refactor. That overlap alone needs no extra reservation, plan edit or wait. If parallel submissions collide on `dcp land` (text conflict or combined integration check failure), DCP attaches the intervening tasks' contracts (`conflict_context` / `delivery_conflict`) so the submitting author can reconcile both sides' requirements in the original worktree and land both changes cleanly. The current claim receipt identifies any actual reservations. When resuming an existing claim, refresh the guide and task context before relying on a saved instruction.
 
 Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID> --claim-token <TOKEN>`. [Coordination](coordination.md)
 
@@ -84,7 +78,7 @@ dcp task decision --id <TASK_ID> --decision-id <DECISION_ID> --answer '{"questio
 dcp task ack --id <TASK_ID> --rev <REV> --claim-token <TOKEN>
 ```
 
-If an external dependency is not ready, park or block the task so its claim and any path leases are released cleanly:
+If an external dependency is not ready, park or block the task so its claim and any explicit leases are released cleanly:
 
 ```sh
 dcp task block --id <TASK_ID> --claim-token <TOKEN> --reason "Waiting for upstream schema migration"

@@ -45,6 +45,12 @@ Key guarantees:
 
 - **Strictly read-only**: `GET /v1/projects/{pid}/goals/orchestration` and `dcp task orchestrate`
   never modify tasks, leases, operations, or project configuration.
+- **DAG priority propagation & top-level parallelism**: Upstream hard prerequisites (`depends_on`,
+  `acceptance`, and active `conditional` links, excluding `optional`/`affiliation`) automatically
+  inherit the highest priority (lowest numeric value) and gate urgency of their open downstream
+  goals/anchors (`effective_priority`, `priority_inherited_from`, `blocks_gate`). Independent
+  top-level `ready` tasks are surfaced directly in `parallelizable_tasks` in effective-priority
+  order so coordinators can launch them concurrently without artificial file splitting.
 - **Formal acceptance separated from task `done`**: `end_state_gap.all_hard_tasks_done` and
   `end_state_gap.all_subtasks_done` are reported separately from `end_state_gap.formal_acceptance_ready`.
   Completing sub-tasks never bypasses `requires_acceptance`, `requires_human_signoff`,

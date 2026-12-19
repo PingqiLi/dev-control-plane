@@ -14,8 +14,10 @@ def path_instruction(caps):
         return "修改和新增文件都要在声明的 `paths` 范围内。受保护路径仍须授权。"
     if mode == "adaptive" and caps.get("automatic_delivery") is True:
         if caps.get("parallel_paths") is True:
-            return ("`paths` 是预计修改计划。普通文件可并行修改，即使涉及同一文件，也各自在独立工作树正常认领，无需因重叠而等锁或改计划。"
-                    "DCP 在交付时自动检查实际改动与最新主干。受保护路径仍须授权。")
+            return ("`paths` 仅为可选参考入口，不是修改边界；按业务契约与真实调用链完整交付。"
+                    "普通文件可并行修改，即使涉及同一文件，也各自在独立工作树正常认领，无需因重叠而等锁或改计划。"
+                    "DCP 在交付时自动检查实际改动与最新主干；若遇并行冲突，会附带对端任务契约，请在原工作树结合双方规约整合后复测提交。"
+                    "受保护路径仍须授权。")
         return "新认领按项目规则预留 `paths`。DCP 在交付时自动检查相关改动，受保护路径仍须授权。"
     if mode == "adaptive":
         return "路径观测仅供参考。请按实时指南核对许可范围。"

@@ -54,6 +54,11 @@ parallel claim, overlapping plans can run together. No planned path creates a
 reservation. Check `dcp guide --json` for the registered policy and the
 current task receipt for actual reservations.
 
+Optional `tasks.global_conventions` accepts up to 16 concise strings (each <= 320
+characters) declaring project-wide cross-layer invariants or runtime rules. DCP
+injects them into `dcp guide` and `dcp task context --id <TASK_ID>` (`global_conventions`) so
+every worker sees global rules without relying on fragmented per-task file lists.
+
 Use literal repository-relative paths. An omitted `adaptive_paths` permits ordinary files throughout the repository. An empty list disables expansion. Protected prefixes, migration and serialized paths, the goal catalog, root dotfiles and dot-directories, CI entrypoints, shared test configuration and package initializers require an explicit declaration. Explicit declarations still respect review, verification, serialization and governance rules. Under adaptive coordination `allow_new_test_files = false` disables implicit additions under the test prefixes and `allow_new_sibling_splits = false` disables other implicit additions. Verify the service capability before relying on automatic expansion.
 
 Reports contain up to 256 files and 32 KiB per snapshot. They carry paths only, with added files marked separately. Identical reports keep their revision. Overlapping observations warn both authors when they next report. A conflicting exclusive reservation or an unauthorized file rejects the entire update. A complete empty report withdraws the author's suggestions. Missing or partial reports leave existing records intact.

@@ -8,6 +8,7 @@ from ..review_policy import review_post_land_cfg
 from ..projects import ProjectRegistry
 from ..schema import loads_strict_json
 from .review_feedback import cleared, open_items, select_feedback
+from .dag_context import build_dag_contracts, resolve_global_conventions
 from .interface_contracts import interface_view
 from .path_guidance import author_path_guidance
 from .fsm import get_blocked_since, get_effective_block_kind, get_escalation_kind, get_escalation_source
@@ -327,24 +328,12 @@ class TaskBoardViewsMixin:
     ) -> dict[str, Any]:
         """Produce a focused context packet with the full task contract for a worker thread."""
         task = self.get(project_id, task_id)
-        dep_summaries: dict[str, Any] = {}
         delivery_conflict = None
         with self.db.read() as conn:
             interfaces = interface_view(conn, task) if author_view else None
             if author_view or full:
                 delivery_conflict = latest_delivery_conflict(conn, self.db, project_id, task)
-            for dep_id in task.depends_on:
-                drow = conn.execute(
-                    "SELECT state, title, context_json FROM tasks WHERE project_id = ? AND task_id = ?",
-                    (project_id, dep_id),
-                ).fetchone()
-                if drow is not None:
-                    dctx = loads_strict_json(drow["context_json"])
-                    dep_summaries[dep_id] = {
-                        "title": drow["title"],
-                        "state": drow["state"],
-                        "summary": dctx.get("completion_summary") if drow["state"] == "done" else None,
-                    }
+            dep_summaries, downstream_dependents = build_dag_contracts(conn, project_id, task)
         goal_al = task.context.get("goal_alignment") if isinstance(task.context.get("goal_alignment"), dict) else None
         goal_packet = None
         if goal_al is not None:
@@ -431,6 +420,10 @@ class TaskBoardViewsMixin:
         }
         config = ProjectRegistry(self.db).get(project_id).spec.config
         packet["path_guidance"] = author_path_guidance(config, task)
+        if downstream_dependents:
+            packet["downstream_dependents"] = downstream_dependents
+        if conventions := resolve_global_conventions(config):
+            packet["global_conventions"] = list(conventions)
         if task._holds_claim and task.context.get("claim_exclusive_paths"):
             # Do not expose internal delivery fences as user-requested leases.
             if exclusive := remaining_claim_paths(task.planned_paths, task.context):

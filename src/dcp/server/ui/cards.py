@@ -46,8 +46,8 @@ from .md_frontmatter import build_issue_task_map, frontmatter_issue_task_map
 
 DECISION_CONSEQUENCES = {
     "cancel": "取消任务", "cancel_task": "取消任务",
-    "release_lock": "释放路径锁", "release_paths": "释放路径锁",
-    "block_and_release_lease": "挂起任务并释放路径锁",
+    "release_lock": "释放排他租约", "release_paths": "释放排他租约",
+    "block_and_release_lease": "挂起任务并释放认领",
     "waive": "豁免预审", "skip_review": "跳过预审", **WAIVER_LABELS,
     "allow_land_and_split_followup": "授权经 CI 合入并拆分后续任务",
     "accept_and_split_followup": "验收通过主单并拆分后续任务",
@@ -266,7 +266,7 @@ def render_attention_section(
                 "allow_land_and_split_followup": "授权经 CI 合入并拆 P2 follow-up",
                 "lock_rework_checklist": "锁定缺陷清单放回返工",
                 "apply_guidance_and_requeue": "应用指导并放回继续",
-                "block_and_release_lease": "挂起任务并释放路径锁",
+                "block_and_release_lease": "挂起任务并释放认领",
                 "keep_current_plan": "维持原方案继续",
                 "rerun_acceptance": "重新运行验收",
                 "requeue": "提交决策并放回待开发",

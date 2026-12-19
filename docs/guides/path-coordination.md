@@ -28,9 +28,12 @@ for reservations retained through a policy change.
 
 At land, DCP checks actual writes against current reservations and tries the
 merge against the latest target. Compatible edits can proceed after verification.
-For a content conflict, the submitting author reconciles both changes in the
-original worktree, tests and submits a new commit. DCP never picks one version
-automatically when Git reports a conflict.
+For a content conflict or combined integration check failure, DCP attaches the
+intervening tasks' contracts (`conflict_context` / `delivery_conflict`) to the
+receipt, conflict notice, and `dcp task context --id <TASK_ID>` so the submitting author can
+reconcile both tasks' requirements in the original worktree, retest and submit
+a new commit (or escalate genuine requirement contradictions). DCP never picks
+one version automatically when Git reports a conflict.
 
 If an actual write encounters an exclusive reservation, follow the original
 operation. When a release needs coordination, use the current receipt's

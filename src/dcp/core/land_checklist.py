@@ -4,7 +4,7 @@
 def land_checklist(verify, review, protected, signoff, route, *, basis):
     reasons = {r["command"]: r for r in verify.get("reasons", ()) if isinstance(r, dict) and "command" in r}
     commands = []
-    summary = [] if basis == "changed_files" else ["按任务声明范围预估，合入时以实际改动文件为准"]
+    summary = [] if basis == "changed_files" else ["按任务参考路径预估，合入时以实际改动文件为准"]
     for cmd in verify["commands"]:
         name = cmd["name"]
         rule = reasons.get(name, {})

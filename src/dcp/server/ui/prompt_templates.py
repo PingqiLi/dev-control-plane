@@ -54,9 +54,10 @@ def _path_instruction(capabilities):
 
 def _recovery_instruction(pid):
     return (
-        f"查看 `dcp status --project {pid} --operation <OP_ID>`。等锁或等待超时跟踪原操作，勿重复提交。"
+        f"查看 `dcp status --project {pid} --operation <OP_ID>`。等待超时或排队时跟踪原操作，勿重复提交。"
         "结果未明（`uncertain`）先核实外部效果，再按原回执处理。\n"
-        "   - 主干推进后先看自动复查结果。要求更新时同步主干。内容冲突由当前作者在原工作树整合双方改动。"
+        "   - 主干推进后先看自动复查结果。遇到并行合并冲突或组合验证失败时，先读取回执或任务上下文中附带的对端任务契约"
+        "（`conflict_context` / `delivery_conflict`），在原工作树结合双方规约整合改动、复测后提交新版本；若双方规约存在真实矛盾，带双方契约发起 `escalate`。"
         "可复现的返工按问题清单修复，复测后提交新版本。\n"
         "   - 基础设施故障先排查，恢复后按预算重试。相同错误且无新证据时停止重试，记录恢复点，继续其他可做任务。"
         "仅需求矛盾、缺少授权或必须人工签收时请求决策。已有仲裁沿用原决策单。"
@@ -101,8 +102,8 @@ def build_worker_prompt(
         intro = f"你是 `{pid}` 项目的并行执行 Worker。按契约完成最多 4 项就绪任务后汇总结果并退出："
         step1_head = "1. 读契约与并行领单"
         queue_lines = (
-            f"   - 获取待执行队列：`dcp task next --project {pid} --limit 4`（为空直接说明并退出）。\n"
-            f"   - 队列中有多项可并行的就绪任务时，并行派发子代理/Worker 各自在独立 worktree 认领执行；单代理环境则逐项串行：\n"
+            f"   - 获取待执行队列：`dcp task next --project {pid} --limit 4`（为空直接说明并退出；DAG 中 Gate 上游前置任务会自动继承高优先级，彼此无依赖的顶层 `ready` 任务可直接并行）。\n"
+            f"   - 队列中有多项无依赖顶层就绪任务时，并行派发子代理/Worker 各自在独立 worktree 认领执行（无需因文件可能重叠而串行等待或切碎任务）；单代理环境则逐项串行：\n"
             f"     `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS> --author-model <MODEL>`\n"
         )
 
@@ -140,8 +141,8 @@ def build_worker_prompt(
         f"{queue_lines}"
         f"   - 进入 `cd <worktree_path>` 后读取任务上下文（严禁在主检出目录改代码）：\n"
         f"     `dcp task context --project {pid} --id {target_id}`\n\n"
-        f"2. 按契约实现与本地自测\n"
-        f"   - {_path_instruction(path_capabilities)}核对真实运行入口和验收标准（AC）。"
+        f"2. 按全局规约与业务契约实现并自测\n"
+        f"   - {_path_instruction(path_capabilities)}核对 `global_conventions`、DAG 上下游契约（`upstream_dependencies` / `downstream_dependents`）、真实运行入口和验收标准（AC）。"
         f"{compound_line}{catalog_line}\n"
         f"   - 在任务 worktree 内通过针对性自测再提交 commit（严禁直接推送 `{branch}`）。\n\n"
         f"3. 交付合入与确认回执\n"
@@ -151,7 +152,7 @@ def build_worker_prompt(
         f"4. 遇阻规范上报（禁止猜测需求或越界修改；操作已领取任务时必须携带本 Worker `task claim` 回执中的 `task.claim_token`，防止陈旧会话误伤其他 Worker 接管的任务）\n"
         f"   - {_recovery_instruction(pid)}\n"
         f"   - 需要新决策时执行 `dcp task escalate --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\" --option \"选项A::apply_guidance_and_requeue\"`。\n"
-        f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"` 挂起并释放已持有的租约。"
+        f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"` 挂起并释放当前认领。"
     )
 
 
@@ -382,7 +383,7 @@ def build_goal_prompt(
         f"- 接管疑似陈旧认领或重排队前，先核查原会话活性、未推送提交及在途操作（`dcp status --project {pid} --operation <OP_ID>`），避免抢单或覆盖未合入进展。\n\n"
         f"## 3. Controller（调度与 Multi-Agent 并行执行）\n"
         f"{controller_scope_line}\n"
-        f"- 只要{fanout_scope}存在多项可并行的 `ready` 任务，并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS> --author-model <MODEL>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。\n"
+        f"- 只要{fanout_scope}存在多项无依赖的顶层 `ready` 任务（可结合 `dcp task orchestrate --project {pid}` 识别并行前沿；Gate 上游前置已自动继承高优），并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS> --author-model <MODEL>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。不要为了规避文件重叠而人为把业务闭环按文件切碎；并行提交若触发冲突，由提交作者带着双方任务契约整合合入。\n"
         f"{delivery_line}\n"
         f"- {_recovery_instruction(pid)}\n\n"
         f"## 4. Constraints（运行约束）\n"

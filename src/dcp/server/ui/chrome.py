@@ -804,7 +804,7 @@ def render_modals(
         <label class="field"><span>延后小时数（可选）</span><input name="defer_hours" type="number" min="0" step="any" class="text-input"></label>
         <label class="{gh_complete_wrap_cls}"><input type="checkbox" name="sync_github"> 同步 GitHub Issue</label>
         <label class="field"><span>前置依赖任务 ID（逗号分隔，可选）</span><input name="depends_on" class="text-input" placeholder="T-1, gh-101"></label>
-        <label class="field"><span>预计修改路径（每行一条）</span><textarea name="owned_paths" class="text-input" rows="3"></textarea>{plan_note}</label>
+        <label class="field"><span>参考入口路径（可选，每行一条，非修改边界）</span><textarea name="owned_paths" class="text-input" rows="3"></textarea>{plan_note}</label>
         <label class="field"><span>探索性关注项（每行一条，可选 · 非阻断但须给结论）</span><textarea name="exploratory_acceptance" class="text-input" rows="2" placeholder="可选：记录附带观察/验证点，允许给出负结论或留待后续单"></textarea></label>
       </details>
       <div class="actions-row">
@@ -836,7 +836,7 @@ def render_modals(
       <details><summary>高级设置</summary>
       <label class="field"><span>自动重试上限</span><input name="max_auto_retries" type="number" required min="0" max="50" class="text-input"></label>
       <label class="field"><span>前置依赖任务 ID（逗号分隔，留空则清空依赖）</span><input name="depends_on" id="edit-task-depends" class="text-input" placeholder="T-1, gh-101"></label>
-      <label class="field"><span>预计修改路径（每行一条）</span><textarea name="owned_paths" id="edit-task-paths" class="text-input" rows="3"></textarea>{plan_note}</label>
+      <label class="field"><span>参考入口路径（可选，每行一条，非修改边界）</span><textarea name="owned_paths" id="edit-task-paths" class="text-input" rows="3"></textarea>{plan_note}</label>
       <label class="field"><span>探索性关注项（每行一条，可选 · 非阻断但须给结论）</span><textarea name="exploratory_acceptance" id="edit-task-exploratory-acceptance" class="text-input" rows="3"></textarea></label>
       <label class="field"><span>变更理由（写入审计日志，可选）</span><input name="reason" id="edit-task-reason" class="text-input" placeholder="例如：拆分观察窗后更新验收口径"></label>
       </details>
@@ -885,7 +885,7 @@ def render_modals(
       <label class="field"><span>决策类型</span><select name="escalation_kind" class="select-input"><option value="human_decision">需要人工业务 / 方案决策</option><option value="retry_exhausted">重试耗尽需人工介入</option></select></label>
       <label class="field"><span>具体决策问题（可选）</span><input name="question" maxlength="500" class="text-input" placeholder="例如：是否批准放弃旧输入并解锁下游执行？"></label>
       <label class="field"><span>推荐选项标题（可选）</span><input name="option_label" maxlength="120" class="text-input" placeholder="例如：批准并解除阻塞"></label>
-      <label class="field"><span>推荐选项动作（填写选项标题时生效）</span><select name="option_action" class="select-input"><option value="approve_and_unblock">批准并解除阻塞 (approve_and_unblock)</option><option value="requeue">放回待开发 (requeue)</option><option value="block_and_release_lease">挂起并释放路径锁 (block_and_release_lease)</option><option value="cancel_task">放弃并取消任务 (cancel_task)</option></select></label>
+      <label class="field"><span>推荐选项动作（填写选项标题时生效）</span><select name="option_action" class="select-input"><option value="approve_and_unblock">批准并解除阻塞 (approve_and_unblock)</option><option value="requeue">放回待开发 (requeue)</option><option value="block_and_release_lease">挂起任务并释放认领 (block_and_release_lease)</option><option value="cancel_task">放弃并取消任务 (cancel_task)</option></select></label>
       <div class="actions-row"><button type="submit" class="btn btn-primary">提交上报</button>
       <button type="button" class="btn btn-ghost js-close-dialog">取消</button></div>
     </form>

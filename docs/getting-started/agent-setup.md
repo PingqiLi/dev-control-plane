@@ -29,7 +29,8 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
    If `compound_lessons` are returned, read every lesson's `mechanism` and `check` before writing code and re-verify them before landing.
 
 3. **Implement and test in the bound worktree**
-   - Treat `paths` as the plan. When the live guide permits parallel plans, use the ordinary claim above even if another task plans the same file, shared interface or refactor. Use separate worktrees. Check the current claim receipt for actual reservations.
+   - Treat `paths` as an optional starting reference, not a file fence. Read `global_conventions`, `upstream_dependencies`, and `downstream_dependents` in task context to preserve cross-layer contracts end-to-end.
+   - When the live guide permits parallel plans, independent top-level DAG tasks can run concurrently in separate worktrees even if they touch the same file, shared interface, or refactor (upstream prerequisites of high-priority goals/gates automatically inherit priority in `dcp task next` and `dcp task orchestrate`). Check the current claim receipt for actual reservations.
    - When the guide confirms automatic delivery, related changes need no extra path commands or hooks. Read any `path_advisory`. Protected files still require explicit authorization. Otherwise follow the declared scope and the guide's listed exceptions.
    - Run targeted tests inside the worktree and commit your changes.
 
@@ -38,7 +39,7 @@ This repository is coordinated through Dev Control Plane (DCP). Do not edit code
    ```sh
    dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
    ```
-   Wait until `operation.state` is `succeeded` and inspect `task_completion.state` (`done` or `awaiting_acceptance`). Follow the original operation during a path wait. If a wait times out, run the receipt's `follow_up_command`. For a merge conflict, reconcile both changes in the original worktree, retest and submit a new commit.
+   Wait until `operation.state` is `succeeded` and inspect `task_completion.state` (`done` or `awaiting_acceptance`). Follow the original operation during a path wait. If a wait times out, run the receipt's `follow_up_command`. For a parallel merge conflict or combined integration failure, read the attached intervening task contracts (`conflict_context` / `delivery_conflict`) and reconcile both tasks' requirements in the original worktree before retesting and resubmitting (escalate genuine contradictions).
 
 5. **Escalate or block instead of guessing:**
    - Ambiguous requirement or design choice:

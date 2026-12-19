@@ -290,7 +290,7 @@ def _render_props_card(
     plan = t.get("owned_paths") or ()
     plan_note = "" if plan else "未填写"
     if plan and info.get("parallel_paths") is True and st not in ("done", "cancelled", "awaiting_acceptance"):
-        plan_note = "填写计划不会自动锁定文件"
+        plan_note = "仅作参考入口（非修改边界），填写计划不会自动锁定文件"
     path_row("预计修改", plan, note=plan_note)
     if "exclusive" in info and not det_lease_expired:
         exclusive = info["exclusive"]

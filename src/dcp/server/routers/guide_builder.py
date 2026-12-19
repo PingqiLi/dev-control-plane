@@ -7,6 +7,7 @@ from ...core.policy import delivery_mode_for
 from ...core.projects import resolve_compound_summary_language, resolve_project_summary_language
 from ...core.review_policy import public_review_settings
 from ...core.tasks import resolve_prefix_for_labels
+from ...core.tasks.dag_context import resolve_global_conventions
 from ...core.tasks.path_guidance import agent_path_capabilities, path_instruction
 from ...core.tasks.path_scope import resolve_path_scope_policy
 from ...pipeline import resolve_goal_catalog_track_policy
@@ -61,13 +62,22 @@ def _recovery_rule(commands):
     return (
         f"Check `{commands['status_operation']}` after a wait timeout or a path wait. Track the existing operation. "
         "When the base advances, let Core recheck and update the branch if required. "
-        "Resolve merge conflicts in the original worktree, preserving both changes. Reproduce review findings, "
+        "For parallel merge conflicts or combined integration failures, read the attached intervening task contracts "
+        "(`conflict_context` / `delivery_conflict`) and reconcile both sides' requirements in the original worktree "
+        "before retesting and resubmitting; escalate genuine requirement contradictions. Reproduce review findings, "
         "repair the checklist and retest before submitting a new commit. For infrastructure failures, retry only "
         "after recovery and within budget. Stop identical retries without new evidence and record a resume point. "
         "Escalate only unresolved requirements, authorization or mandatory signoff. For rework_arbitration read the "
         "current decision_id. For an uncertain operation verify external side effects, then settle the observed "
         f"version with `{commands['resolve']}`."
     )
+
+
+def _append_global_conventions(md_lines, conventions):
+    if not conventions:
+        return
+    md_lines.extend(["", "## Global Conventions"])
+    md_lines.extend(f"- {rule}" for rule in conventions)
 
 
 def _summary_language_meta(config):
@@ -245,9 +255,12 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "**NEVER** bypass `task add` / `task update` by calling raw external Issue CLIs (e.g. `gh issue create`/`edit`).",
         f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[], the claim token from task.claim_token, and the author packet from context. If context.spec_changed, read the revised contract before acknowledging it.",
         "On `task update`, `--add-label`/`--remove-label`/`--track` edit labels incrementally; `--label` replaces ALL existing labels (including category prefix labels).",
-        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. Record planned paths "
-        "with `--paths`. The author view shows the plan in `paths`. " + scope_rule +
-        f" Trace callers and reproduce failures. Before landing, check interfaces and recovery with `{commands['candidate_checks']}`.",
+        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. `--paths` is an optional starting "
+        "reference (not a file fence); use `dcp task orchestrate` / `dcp task next` to identify independent top-level "
+        "DAG tasks for parallel execution (gate/high-priority goal prerequisites automatically inherit priority). "
+        + scope_rule +
+        f" Inspect `global_conventions`, `upstream_dependencies`, and `downstream_dependents` in task context, trace "
+        f"real callers/consumers end-to-end, and check candidate impact with `{commands['candidate_checks']}` before landing.",
         f"**Lifecycle FSM & Human Decisions**: When blocked by missing operator authorization, policy trade-off, or scope exception, **NEVER** bury it silently with `{commands['block']}`; call `task escalate` with structured options so it enters the human decision inbox immediately (automatically tagging the active session; pass `--harness` when multiple session env vars exist, or `--session`/`--session-label` if needed). Use `task block --kind external_wait` only for objective external waits (and `--kind parked` for long-term deferred items). Use `{commands['evidence_wait']}` after landing code that only awaits runtime evidence, and `{commands['rebuttal']}` to attach structured counter-evidence to an acceptance finding.",
         "**Hard vs Exploratory Criteria**: Use `--ac` for hard, blocking acceptance criteria that must be delivered and verified. Use optional `--exploratory-ac` for side-by-side discovery/observation items that require an evidence-backed conclusion (or a concrete negative/no-action/deferred rationale) without blocking the main task on honest negative findings.",
     ]
@@ -409,6 +422,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
             "```",
         ]
     )
+    conventions = list(resolve_global_conventions(cfg))
+    _append_global_conventions(md_lines, conventions)
     public_review = public_review_settings(cfg)
     post_land = public_review["post_land"]
     public_rubrics = {key: post_land[key] for key in ("rubric_notes", "path_rubrics") if key in post_land}
@@ -432,6 +447,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "harness_options": harness_options, "path_capabilities": caps,
         "goal_catalog_policy": goal_catalog_policy,
         "milestone_views": milestone_views_dicts,
+        "global_conventions": conventions,
         "review": {**public_review, "mode": effective_review_mode(spec, review_gate),
                    "pre_land": review_routing or {"mode": pre_cfg.get("mode", "off")}},
         "commands": commands,
