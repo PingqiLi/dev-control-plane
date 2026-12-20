@@ -288,10 +288,31 @@ def _render_props_card(
                     f'{count}</dt><dd>{values}{caption}</dd></div>')
 
     plan = t.get("owned_paths") or ()
-    plan_note = "" if plan else "未填写"
-    if plan and info.get("parallel_paths") is True and st not in ("done", "cancelled", "awaiting_acceptance"):
-        plan_note = "仅作参考入口（非修改边界），填写计划不会自动锁定文件"
-    path_row("预计修改", plan, note=plan_note)
+    if info.get("parallel_paths") is True and "authorized_paths" in info:
+        authorized = info.get("authorized_paths") or ()
+        ordinary = info.get("ordinary_plan_paths") or ()
+        active_task = st not in ("done", "cancelled", "awaiting_acceptance")
+        if authorized:
+            auth_note = "受保护 / 敏感 / 非 adaptive 授权"
+        elif active_task:
+            auth_note = "无（普通代码免声明，填写计划不会自动锁定文件）"
+        else:
+            auth_note = "无"
+        path_row("授权路径", authorized, note=auth_note)
+        if ordinary:
+            ord_chips = [f'<code class="path-chip">{_esc(path)}</code>' for path in ordinary]
+            ord_note = "执行上下文已过滤，填写计划不会自动锁定文件" if active_task else "历史参考路径"
+            rows.append(
+                f'<div class="detail-prop-row detail-path"><dt><span class="row-label">参考路径</span></dt>'
+                f'<dd><details class="detail-path-legacy"><summary class="muted">历史参考 {len(ordinary)} 条（{ord_note}）</summary>'
+                f'<div style="margin-top:6px">{_render_chip_overflow(ord_chips, limit=6, more_label="条路径")}</div>'
+                f'</details></dd></div>'
+            )
+    else:
+        plan_note = "" if plan else "未填写"
+        if plan and info.get("parallel_paths") is True and st not in ("done", "cancelled", "awaiting_acceptance"):
+            plan_note = "仅作参考入口（非修改边界），填写计划不会自动锁定文件"
+        path_row("预计修改", plan, note=plan_note)
     if "exclusive" in info and not det_lease_expired:
         exclusive = info["exclusive"]
         path_row("排他占用", exclusive, note="" if exclusive else "暂无排他占用")

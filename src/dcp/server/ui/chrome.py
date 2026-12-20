@@ -804,7 +804,7 @@ def render_modals(
         <label class="field"><span>延后小时数（可选）</span><input name="defer_hours" type="number" min="0" step="any" class="text-input"></label>
         <label class="{gh_complete_wrap_cls}"><input type="checkbox" name="sync_github"> 同步 GitHub Issue</label>
         <label class="field"><span>前置依赖任务 ID（逗号分隔，可选）</span><input name="depends_on" class="text-input" placeholder="T-1, gh-101"></label>
-        <label class="field"><span>参考入口路径（可选，每行一条，非修改边界）</span><textarea name="owned_paths" class="text-input" rows="3"></textarea>{plan_note}</label>
+        <label class="field"><span>参考入口路径（可选，普通代码可留空，仅受保护/敏感路径需声明）</span><textarea name="owned_paths" class="text-input" rows="3"></textarea>{plan_note}</label>
         <label class="field"><span>探索性关注项（每行一条，可选 · 非阻断但须给结论）</span><textarea name="exploratory_acceptance" class="text-input" rows="2" placeholder="可选：记录附带观察/验证点，允许给出负结论或留待后续单"></textarea></label>
       </details>
       <div class="actions-row">
@@ -836,7 +836,7 @@ def render_modals(
       <details><summary>高级设置</summary>
       <label class="field"><span>自动重试上限</span><input name="max_auto_retries" type="number" required min="0" max="50" class="text-input"></label>
       <label class="field"><span>前置依赖任务 ID（逗号分隔，留空则清空依赖）</span><input name="depends_on" id="edit-task-depends" class="text-input" placeholder="T-1, gh-101"></label>
-      <label class="field"><span>参考入口路径（可选，每行一条，非修改边界）</span><textarea name="owned_paths" id="edit-task-paths" class="text-input" rows="3"></textarea>{plan_note}</label>
+      <label class="field"><span>参考入口路径（可选，普通代码可留空，仅受保护/敏感路径需声明）</span><textarea name="owned_paths" id="edit-task-paths" class="text-input" rows="3"></textarea>{plan_note}</label>
       <label class="field"><span>探索性关注项（每行一条，可选 · 非阻断但须给结论）</span><textarea name="exploratory_acceptance" id="edit-task-exploratory-acceptance" class="text-input" rows="3"></textarea></label>
       <label class="field"><span>变更理由（写入审计日志，可选）</span><input name="reason" id="edit-task-reason" class="text-input" placeholder="例如：拆分观察窗后更新验收口径"></label>
       </details>

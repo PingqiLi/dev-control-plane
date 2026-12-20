@@ -96,7 +96,9 @@ def _build_guide_commands(
     has_catalog_path: bool,
     github_sync_enabled: bool,
     delivery_mode: str,
+    omit_ordinary_paths: bool = False,
 ) -> dict[str, str]:
+    paths_flag = "" if omit_ordinary_paths else " --paths <path>"
     commands: dict[str, str] = {
         "guide": f"dcp guide --project {pid}",
         "candidate_checks": f"dcp project explain --project {pid} --task <TASK_ID> --base <BASE_SHA> --commit HEAD",
@@ -105,13 +107,13 @@ def _build_guide_commands(
         "next": f"dcp task next --project {pid} --limit 5",
         "add": (
             f'dcp task add --project {pid} --title "<title>"{category}{track_flag} '
-            f'--priority 20 --paths <path> --ac "<criterion>"'
+            f'--priority 20{paths_flag} --ac "<criterion>"'
         ),
         **(
             {
                 "add_gate": (
                     f'dcp task add --project {pid} --title "<title>"{category} --track gate '
-                    f'--priority 10 --paths <path> --ac "<criterion>"'
+                    f'--priority 10{paths_flag} --ac "<criterion>"'
                 ),
             }
             if gc_enabled
@@ -125,9 +127,9 @@ def _build_guide_commands(
             f'dcp task add --project {pid} --title "<title>"{category}{track_flag} --sync-github'
         ),
         "update": (
-            f'dcp task update --project {pid} --id <TASK_ID> --add-label <label> --paths <path> --reason "<reason>"'
+            f'dcp task update --project {pid} --id <TASK_ID> --add-label <label>{paths_flag} --reason "<reason>"'
             if not gc_enabled
-            else f'dcp task update --project {pid} --id <TASK_ID> --track <bug|roadmap|chore|post-gate|gate> --paths <path> --reason "<reason>"'
+            else f'dcp task update --project {pid} --id <TASK_ID> --track <bug|roadmap|chore|post-gate|gate>{paths_flag} --reason "<reason>"'
         ),
         "claim": f"dcp task claim --project {pid} --id <TASK_ID> --harness <HARNESS> --author-model <model>",
         "claim_worktree": (
@@ -189,14 +191,12 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
     has_catalog_path = bool(
         gc_enabled and isinstance(cfg.get("goal_catalog"), dict) and cfg["goal_catalog"].get("repo_relpath")
     )
+    caps = agent_path_capabilities(cfg)
+    omit_paths = bool(caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True and caps.get("parallel_paths") is True)
     commands = _build_guide_commands(
-        pid,
-        category=category,
-        track_flag=track_flag,
-        gc_enabled=gc_enabled,
-        has_catalog_path=has_catalog_path,
-        github_sync_enabled=github_sync_enabled,
-        delivery_mode=delivery_mode,
+        pid, category=category, track_flag=track_flag, gc_enabled=gc_enabled,
+        has_catalog_path=has_catalog_path, github_sync_enabled=github_sync_enabled,
+        delivery_mode=delivery_mode, omit_ordinary_paths=omit_paths,
     )
     delivery_rule = ("Confirm the candidate commit is pushed to the authoritative repository/staging ref "
                      "(for remote canonical repos push first, e.g. `git push <remote> HEAD:refs/staging/<TASK_ID>`; "
@@ -205,7 +205,6 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
                      "Check operation.state and task_completion.state (done or awaiting_acceptance). "
                      "On timeout retain and run follow_up_command.")
     recovery_rule = _recovery_rule(commands)
-    caps = agent_path_capabilities(cfg)
     scope_rule = _path_scope_rule(cfg, caps)
     prefix_summary = (
         ", ".join(f"`{it['label']}`->`{it['prefix']}`" for it in category_labels)
@@ -405,10 +404,11 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
                 md_lines.extend(["", review_routing["exempt_guidance"]])
             md_lines.extend(["", "After a review rejection, adding an exempt label requires operator "
                              "(`projects:write`) authority.", "```bash"])
+            exempt_paths = "" if omit_paths else '--paths "<path>" '
             for label in review_routing["exempt_labels"]:
                 quoted = shlex.quote(label)
                 md_lines.extend([f'dcp task add --project {pid} --title "<title>"{category}{track_flag} '
-                                 f'--paths "<path>" --ac "<criterion>" --label {quoted}',
+                                 f'{exempt_paths}--ac "<criterion>" --label {quoted}',
                                  f'dcp task update --project {pid} --id <TASK_ID> --add-label {quoted} --reason "<reason>"'])
             md_lines.append("```")
     md_lines.extend(

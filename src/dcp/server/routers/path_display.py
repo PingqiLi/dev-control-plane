@@ -5,7 +5,7 @@ import time
 
 from ...core.path_wait import matches_claim
 from ...core.tasks.models import active_delivery_fence, get_task_spec_rev
-from ...core.tasks.path_scope import path_capabilities
+from ...core.tasks.path_scope import path_capabilities, requires_path_declaration, resolve_path_scope_policy
 from ...pipeline.review_paths import landed_evidence
 
 
@@ -46,6 +46,12 @@ def add_path_details(app, task, row, operations, config, leases):
     caps = path_capabilities(config)
     if caps.get("parallel_paths") and (not task.claim_token or "claim_exclusive_paths" in task.context):
         info["parallel_paths"] = True
+        if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True:
+            policy = resolve_path_scope_policy(config)
+            authorized = [p for p in task.owned_paths if requires_path_declaration(p, policy, added=False)]
+            auth_set = set(authorized)
+            info["authorized_paths"] = authorized
+            info["ordinary_plan_paths"] = [p for p in task.owned_paths if p not in auth_set]
     if task.state in ("done", "awaiting_acceptance") or (
         task.state == "escalated" and not task.claim_token and task.context.get("completion_summary")
     ):

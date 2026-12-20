@@ -164,3 +164,56 @@ def test_refreshed_prompts_and_ui_remove_stale_path_lock_wording(tmp_path):
     board_html = app.dispatch("GET", "/ui/projects/demo", query={"view": "infra"}).raw_bytes.decode()
     assert "挂起并释放路径锁" not in board_html
     assert "参考入口路径（可选" in board_html
+
+
+def test_adaptive_parallel_guide_omits_paths_placeholder_and_ui_splits_authorized_vs_legacy_paths(tmp_path):
+    cfg = {
+        "tasks": {
+            "path_mode": "adaptive",
+            "parallel_paths": True,
+            "adaptive_paths": ["src", "tests"],
+        },
+        "protected_paths": ["alembic/versions"],
+        "review": {
+            "pre_land": {
+                "mode": "shadow",
+                "exempt_labels": ["review:exempt"],
+            }
+        },
+    }
+    app = _make_app(tmp_path, config=cfg)
+    guide = app.dispatch("GET", "/v1/projects/demo/guide").body
+    assert "--paths" not in guide["commands"]["add"]
+    assert "--paths" not in guide["commands"]["update"]
+    assert '--paths "<path>"' not in guide["markdown"]
+
+    # Non-parallel project retains explicit --paths placeholder in standard commands.
+    strict_app = _make_app(tmp_path / "strict", config={"tasks": {"path_mode": "strict"}})
+    strict_guide = strict_app.dispatch("GET", "/v1/projects/demo/guide").body
+    assert "--paths <path>" in strict_guide["commands"]["add"]
+    assert "--paths <path>" in strict_guide["commands"]["update"]
+
+    # Detail view separates authorized paths from folded legacy/ordinary paths.
+    app.tasks.add_task(
+        "demo",
+        TaskSpec(
+            "T-MIX",
+            "Mixed paths",
+            owned_paths=("src/ordinary.py", "tests/unit/test_a.py", "scripts/deploy.py", "tests/conftest.py"),
+        ),
+    )
+    app.tasks.add_task("demo", TaskSpec("T-EMPTY", "No paths"))
+
+    mix = app.dispatch("GET", "/ui/api/projects/demo/tasks/T-MIX/detail").body
+    assert "预计修改" not in mix["html"]
+    assert "授权路径" in mix["html"]
+    assert "scripts/deploy.py" in mix["html"] and "tests/conftest.py" in mix["html"]
+    assert "detail-path-legacy" in mix["html"] and "历史参考 2 条" in mix["html"]
+    assert mix["task"]["owned_paths"] == [
+        "src/ordinary.py", "tests/unit/test_a.py", "scripts/deploy.py", "tests/conftest.py"
+    ]
+
+    empty = app.dispatch("GET", "/ui/api/projects/demo/tasks/T-EMPTY/detail").body
+    assert "预计修改" not in empty["html"]
+    assert "授权路径" in empty["html"] and "普通代码免声明" in empty["html"]
+    assert "detail-path-legacy" not in empty["html"]
