@@ -5,6 +5,7 @@ from ..core.tasks.author_packet import release_args
 from .client import InvalidResponse, _q, _with_request_timeout
 from .errors import BOUNDARY_ERRORS, emit_error, report_exception
 from .hints import command
+from .output_views import format_operation_receipt
 
 
 _PENDING = ("queued", "running", "cancel_requested")
@@ -117,6 +118,7 @@ def describe_operation(args, pid, receipt):
 
 
 def finish_land(client, args, pid, receipt, emit, *, clock=time):
+    raw = bool(getattr(args, "raw", False))
     op = describe_operation(args, pid, receipt)
     oid = op["operation_id"]
     status = command(args, "status", "--project", pid, "--operation", oid)
@@ -129,7 +131,8 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
                                operation_state=op["state"], pre_land_phase=op.get("pre_land_phase") or op["state"],
                                follow_up_command=status)
                 message = (receipt.get("recovery") or {}).get("next_action") or "Delivery continues. Check the operation receipt."
-                return emit_error("wait_timeout", message, retryable=True, next_action=status, details=receipt)
+                return emit_error("wait_timeout", message, retryable=True, next_action=status,
+                                  details=format_operation_receipt(args, pid, receipt, raw=raw))
             waiting = (receipt.get("path_wait") or {}).get("status") == "waiting"
             clock.sleep(min(remaining, 2.0 if waiting else 0.5))
             remaining = deadline - clock.monotonic()
@@ -148,15 +151,17 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
                 receipt.update(observed)
             except BOUNDARY_ERRORS as exc:
                 receipt["follow_up_command"] = status
-                return report_exception(exc, args, receipt=receipt, follow_up=status)
+                return report_exception(exc, args, receipt=format_operation_receipt(args, pid, receipt, raw=raw),
+                                        follow_up=status)
     state = op["state"]
+    view = format_operation_receipt(args, pid, receipt, raw=raw)
     if state == "uncertain":
         return emit_error(state, "Read the operation receipt, verify external side effects, then use resolve_command.",
-                          next_action=status, details=receipt)
+                          next_action=status, details=view)
     if state in ("failed", "cancelled"):
-        recovery = receipt.get("recovery") or {}
+        recovery = view.get("recovery") or {}
         return emit_error(state, recovery.get("next_action") or f"Delivery {state}",
-                          next_action=receipt.get("next_action") or status, details=receipt)
+                          next_action=view.get("next_action") or status, details=view)
     if state == "succeeded":
         from .worktree_gc import mark_landed_worktree
 
@@ -167,5 +172,5 @@ def finish_land(client, args, pid, receipt, emit, *, clock=time):
         )
         if landed_sha:
             mark_landed_worktree(pid, str(landed_sha), task_id=getattr(args, "task_id", None))
-    emit(receipt)
+    emit(view)
     return 0

@@ -34,7 +34,9 @@ Plain `dcp status` falls back to the global `/health` receipt only when none of 
 | 5 | Connection failure, request timeout or wait timeout. |
 | 6 | Uncertain outcome requiring reconciliation. |
 
-Machine-readable errors on stderr include `{code, http_status, message, retryable, next_action}`. The status and next action can be null. Successful JSON receipts go to stdout. Keep an operation's ID and poll its receipt if the wait times out.
+Machine-readable errors on stderr include `{code, http_status, message, retryable, next_action}`. The status and next action can be null. Successful JSON receipts go to stdout (pretty-printed on interactive terminals and compact single-line JSON when stdout is redirected or piped). Keep an operation's ID and poll its receipt if the wait times out.
+
+High-frequency inspection and receipt commands (`task list`, `task show`, `task add`, `task update`, `task note`, `task claim`, `operations list`, `status`, `land`, and `msg send|inbox|read|reply|ack`) emit compact default JSON views that preserve active workflow, verification and recovery semantics while omitting bulk historical logs, duplicated fields and static configuration trees. Pass `--raw` on any of these commands to emit the unmodified server JSON payload. Use `dcp task list --query <TEXT> --limit 20` to filter task listings directly and `dcp operations list --text` for a tabular queue summary.
 
 ## Commands
 

@@ -74,7 +74,7 @@ from .patrol import run_patrol_command
 from .pre_land_worker import candidate_checkout, drain_pre_land_slots, maybe_compact_preland_workdir
 from .preview import local_preview_client
 from .serve_config import load_webhook_secrets
-from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, path_observation, project_policy, quickstart
+from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, output_views, path_observation, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
 from .hints import CLI_HELP_EPILOG, ack_command, task_command
 from .land_receipt import describe_operation, finish_land
@@ -122,8 +122,7 @@ _UNIFIED_COMMANDS = frozenset({"operations", "status", "guide", "pr", "verify", 
 
 
 def _emit(data: Any) -> int:
-    print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
-    return 0
+    return output_views.emit_json(data)
 
 
 def _task_state(value: str) -> str:
@@ -183,6 +182,7 @@ def _register_task_claim(p_task_sub):
         help="advanced: reserve only explicitly permitted project prefixes for this claim. "
              "Disabled by default. Ordinary work needs no reservation. A lease grants no write permission.",
     )
+    output_views.add_raw_arg(t_claim)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -646,6 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
     t_list.add_argument("--state", type=_task_state, choices=TASK_STATES, help="task lifecycle state (filter the TaskBoard rework view)")
     t_list.add_argument("--label", dest="match_labels", action="append", default=[], help="only include tasks having label")
     t_list.add_argument("--exclude-label", dest="avoid_labels", action="append", default=[], help="exclude tasks having label")
+    output_views.add_task_list_args(t_list)
 
     t_con = p_task_sub.add_parser("consolidate", help="group compatible ready tasks under umbrella tasks")
     _add_project_arg(t_con)
@@ -663,6 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     note_source.add_argument("--text", help="worklog text")
     note_source.add_argument("--file", type=Path, help="read worklog text from a UTF-8 file")
     t_note.add_argument("--kind", default="note")
+    output_views.add_raw_args(p_status, p_land, t_add, t_show, t_upd, t_note)
 
     register_selection_commands(p_task_sub, _add_project_arg)
 
@@ -1399,7 +1401,7 @@ def _claim_task(pid: str, args: argparse.Namespace, client: CliClient) -> int:
                                  resp.pop("path_observation", None), cwd=args.worktree, initialize=True)
     else:
         resp["next_action"] = task_command(args, pid, args.task_id, "context", "--bind")
-    return _emit(resp)
+    return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
 
 
 def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient) -> int:
@@ -1418,8 +1420,8 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
                 text = args.file.expanduser().read_text(encoding="utf-8")
             except (OSError, UnicodeError) as exc:
                 raise ValidationError(f"cannot read note file {args.file}: {exc}") from exc
-        return _emit(client.request("POST", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/notes",
-                                           {"text": text, "kind": args.kind}))
+        resp = client.request("POST", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/notes", {"text": text, "kind": args.kind})
+        return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "decision":
         body = {}
         if args.decision_action:
@@ -1451,7 +1453,8 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
     if act == "progress":
         return _emit(client.request("GET", f"/v1/projects/{_q(pid)}/progress"))
     if act == "show":
-        return _emit(client.request("GET", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}"))
+        resp = client.request("GET", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}")
+        return _emit(output_views.format_task_show(resp, raw=output_views.is_raw(args)))
     if act == "wait":
         result = wait_for_task(args, client, pid)
         if result["wait_status"] == "timeout":
@@ -1475,7 +1478,8 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
             if vals:
                 q[key] = ",".join(vals)
         suffix = f"?{urlencode(q)}" if q else ""
-        return _emit(client.request("GET", f"/v1/projects/{_q(pid)}/tasks{suffix}"))
+        resp = client.request("GET", f"/v1/projects/{_q(pid)}/tasks{suffix}")
+        return _emit(output_views.format_task_list(resp, query=args.query, limit=args.limit, raw=output_views.is_raw(args)))
     if act == "add":
         payload: dict[str, Any] = {
             "title": args.title,
@@ -1525,7 +1529,8 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
         want_sync_gh = bool(getattr(args, "sync_github", False))
         if want_sync_gh:
             payload["sync_github"] = True
-        return _emit(client.request("POST", f"/v1/projects/{_q(pid)}/tasks", payload))
+        resp = client.request("POST", f"/v1/projects/{_q(pid)}/tasks", payload)
+        return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "update":
         existing_labels: list[str] | None = None
         if (
@@ -1539,13 +1544,8 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
                 cur_ctx = cur_task.get("context") if isinstance(cur_task.get("context"), dict) else {}
                 raw_cur_lbls = list(cur_task.get("labels") or ()) + list(cur_ctx.get("labels") or ())
                 existing_labels = [str(x).strip() for x in raw_cur_lbls if isinstance(x, str) and str(x).strip()]
-        return _emit(
-            client.request(
-                "PATCH",
-                f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}",
-                _build_task_update_payload(args, existing_labels=existing_labels),
-            ),
-        )
+        resp = client.request("PATCH", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}", _build_task_update_payload(args, existing_labels=existing_labels))
+        return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "claim":
         return _claim_task(pid, args, client)
     if act == "heartbeat":
@@ -1555,7 +1555,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
             resp["next_action"] = ack_command(args, pid, args.task_id, resp["spec_rev"], args.claim_token)
         if hint := path_observation.refresh(client, pid, args.task_id, args.claim_token, resp.pop("path_observation", None)):
             resp["path_advisory"] = hint
-        return _emit(resp)
+        return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "ack":
         ct = str(getattr(args, "claim_token", None) or "").strip()
         if not ct:
@@ -1570,7 +1570,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
             {"claim_token": ct, "expected_rev": int(args.expected_rev)},
         )
         update_local_claim_ack_rev(pid, args.task_id, int(args.expected_rev), claim_token=ct)
-        return _emit(resp)
+        return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "release-paths":
         ct = str(getattr(args, "claim_token", None) or "").strip()
         if not ct:
@@ -1587,7 +1587,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
         )
         if isinstance(resp, dict) and isinstance(resp.get("acked_spec_rev"), int):
             update_local_claim_ack_rev(pid, args.task_id, int(resp["acked_spec_rev"]), claim_token=ct)
-        return _emit(resp)
+        return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "complete":
         payload = {"claim_token": args.claim_token}
         if args.sync_github:
@@ -1834,12 +1834,13 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
     if cmd in _COORD_COMMANDS:
         return dispatch_coord_command(args, client, emit=_emit)
     if cmd == "status":
+        raw = output_views.is_raw(args)
         if getattr(args, "operation", None):
             pid = _resolve_project_id(args, client)
             receipt = client.request("GET", f"/v1/projects/{_q(pid)}/operations/{_q(args.operation)}")
             describe_operation(args, pid, receipt)
-            return _emit(receipt)
-        return _emit(quickstart.status(args, client))
+            return _emit(output_views.format_operation_receipt(args, pid, receipt, raw=raw))
+        return _emit(output_views.format_project_status(quickstart.status(args, client), raw=raw))
 
     if cmd == "land":
         wait_seconds = getattr(args, "wait", None)

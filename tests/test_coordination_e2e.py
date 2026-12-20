@@ -133,12 +133,13 @@ def test_local_coordination_lifecycle(local, adapters, tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_THREAD_ID", CODEX_THREAD)
     sent = run(*request_cmd)["message"]
     assert (sent["kind"], sent["from_harness"], sent["from_thread"]) == ("request", "codex", CODEX_THREAD)
+    assert "body" not in sent and "delivery_state" not in sent
     relay = CoordRelayRunner(client, registry=registry, observe_wait_seconds=0)
     assert relay.run_once()["results"][0]["outcome"] == "turn_started"
     inbox = ("msg", "inbox", "--task", "holder", "--harness", "antigravity", "--thread", AGY_THREAD)
     ref, = run(*inbox)["messages"]
     read = run(*shlex.split(ref["read_cmd"])[1:], "--ack")["message"]
-    assert read["body"] == sent["body"] and read["state"] == "acked"
+    assert read["body"] == app.coordination.read_message("demo", "question")["body"] and read["state"] == "acked"
     assert run(*inbox)["messages"] == []
     assert run(*inbox, "--include-read")["messages"][0]["message_id"] == "question"
     assert run("msg", "inbox", "--thread", CODEX_THREAD)["messages"] == []
@@ -152,8 +153,9 @@ def test_local_coordination_lifecycle(local, adapters, tmp_path, monkeypatch):
                 "--scope", "device", "--not-before", (now - timedelta(minutes=1)).isoformat(),
                 "--not-after", (now + timedelta(minutes=10)).isoformat(), "--timezone", "UTC",
                 "--verify-cmd", "check-device")["message"]
-    assert reply["body"] == body.read_text() and reply["in_reply_to"] == "question"
+    assert "body" not in reply and reply["in_reply_to"] == "question"
     assert reply["from_thread"] == AGY_THREAD and reply["commitment"]["verify_cmd"] == "check-device"
+    assert app.coordination.read_message("demo", "promise")["body"] == body.read_text()
     assert relay.run_once()["results"][0]["outcome"] == "turn_started"
     assert deliveries == [("antigravity", AGY_THREAD, "question"), ("codex", CODEX_THREAD, "promise")]
     check = ("msg", "check-window", "--id", "promise", "--min-minutes", "5")
@@ -165,7 +167,7 @@ def test_local_coordination_lifecycle(local, adapters, tmp_path, monkeypatch):
     assert run("msg", "ack", "--id", "promise")["message"]["state"] == "acked"
     waited = run(*request_cmd, "--harness", "codex", "--wait", "1")
     assert waited["message"]["idempotent_replay"] and waited["wait_status"] == "replied"
-    assert waited["reply"]["body"] == reply["body"]
+    assert waited["reply"]["body"] == body.read_text()
 
     run("msg", "send", "--to-task", "holder", "--body", "old notice", "--id", "old", "--harness", "codex")
     token = app.tasks.get("demo", "holder").claim_token
@@ -307,7 +309,8 @@ def test_sender_identity_stdin_and_wait_timeout(local, monkeypatch):
     run("msg", "send", "--to-task", "asker", "--body", "unrelated")
     # One-way messages without --from-task omit reply_cmd, direct next_action to ack, and reject --wait > 0.
     one_way_send = run("msg", "send", "--to-task", "holder", "--body", "fyi", "--id", "fyi-1")
-    assert one_way_send["message"]["reply_cmd"] is None
+    assert "reply_cmd" not in one_way_send["message"] and "body" not in one_way_send["message"]
+    assert run("msg", "send", "--to-task", "holder", "--body", "fyi", "--id", "fyi-1", "--raw")["message"]["reply_cmd"] is None
     one_way_read = run("msg", "read", "--id", "fyi-1")
     assert "reply_cmd" not in one_way_read["message"]
     assert one_way_read["next_action"].find(" msg ack ") > 0
@@ -397,7 +400,7 @@ def test_scoped_http_cli_and_relay(cli, adapters, monkeypatch, tmp_path):
         result = run("res", "acquire", "--resource", "device", "--task", "sender", status=4)
         assert result["conflicts"][0]["task_id"] == "target" and result["suggested_msg_cmd"]
         send = [*shlex.split(result["suggested_msg_cmd"])[1:], "--from-task", "sender", "--id", "request"]
-        msg = run(*send)["message"]
+        msg = run(*send, "--raw")["message"]
         assert msg["from_principal"] == "member"
         receipt = run("coord", "relay", "--harness", "codex", "--once", "--observe-wait", "0", "--relay-id", "worker")
         assert receipt["results"][0]["outcome"] == "turn_started"
@@ -581,6 +584,20 @@ def test_msg_read_inbox_ack_compact_by_default_and_raw_opt_in(local, monkeypatch
     assert "delivery_state" in raw_acked and "payload_sha256" in raw_acked
 
 
+    # 5) Compact send & reply omit echoed body & internal metadata; --raw preserves full payload.
+    send_internal = internal_keys - {"from_thread"}
+    compact_send = run("msg", "send", "--to-task", "holder", "--from-task", "asker", "--id", "cmp-s", "--body", "echo check")
+    assert "body" not in compact_send["message"] and not (set(compact_send["message"]) & send_internal)
+    assert compact_send["message"]["message_id"] == "cmp-s" and compact_send["next_action"]
+    raw_send = run("msg", "send", "--to-task", "holder", "--from-task", "asker", "--id", "cmp-s", "--body", "echo check", "--raw")
+    assert raw_send["message"]["body"] == "echo check" and "delivery_state" in raw_send["message"]
+    compact_reply = run("msg", "reply", "--id", "cmp-s", "--reply-id", "cmp-r", "--body", "reply body")
+    assert "body" not in compact_reply["message"] and not (set(compact_reply["message"]) & send_internal)
+    assert compact_reply["message"]["in_reply_to"] == "cmp-s"
+    raw_reply = run("msg", "reply", "--id", "cmp-s", "--reply-id", "cmp-r", "--body", "reply body", "--raw")
+    assert raw_reply["message"]["body"] == "reply body" and "delivery_state" in raw_reply["message"]
+
+
 def test_direct_thread_cli_dual_harness_bidirectional_and_indexed_queries(local, adapters, tmp_path, monkeypatch, capsys):
     run, app = local
     registry, deliveries = adapters
@@ -625,10 +642,11 @@ def test_direct_thread_cli_dual_harness_bidirectional_and_indexed_queries(local,
     # 1) Codex session sends directly to an idle Antigravity thread (auto-detected locally as antigravity).
     monkeypatch.setenv("CODEX_THREAD_ID", codex_idle)
     sent = run("msg", "send", "--to-thread", agy_idle, "--id", "c2a-1", "--subject", "Sync", "--body", "Ping AGY")["message"]
-    assert sent["target_task_id"] is None
+    assert "target_task_id" not in sent and "body" not in sent
     assert (sent["target_owner_thread"], sent["target_harness"]) == (agy_idle, "antigravity")
     assert (sent["from_thread"], sent["from_harness"]) == (codex_idle, "codex")
     assert sent["reply_cmd"] is not None
+    assert run("msg", "send", "--to-thread", agy_idle, "--id", "c2a-1", "--subject", "Sync", "--body", "Ping AGY", "--raw")["message"]["target_task_id"] is None
 
     relay = CoordRelayRunner(client, registry=registry, observe_wait_seconds=0)
     assert relay.run_once()["results"][0]["outcome"] == "turn_started"
@@ -653,8 +671,9 @@ def test_direct_thread_cli_dual_harness_bidirectional_and_indexed_queries(local,
     monkeypatch.delenv("CODEX_THREAD_ID")
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_idle)
     reply = run("msg", "reply", "--id", "c2a-1", "--reply-id", "a2c-1", "--body", "Pong Codex")["message"]
-    assert reply["target_task_id"] is None
+    assert "target_task_id" not in reply and "body" not in reply
     assert (reply["target_owner_thread"], reply["target_harness"]) == (codex_idle, "codex")
+    assert run("msg", "reply", "--id", "c2a-1", "--reply-id", "a2c-1", "--body", "Pong Codex", "--raw")["message"]["target_task_id"] is None
     assert relay.run_once()["results"][0]["outcome"] == "turn_started"
     assert deliveries[-1] == ("codex", codex_idle, "a2c-1")
 

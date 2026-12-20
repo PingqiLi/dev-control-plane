@@ -16,6 +16,7 @@ from ..core.service_presence import live_service
 from .client import (_LocalAppError, _check_origin, _default_db_path, _q,
                      _resolve_optional_project_id)
 from .errors import UsageError
+from .output_views import add_raw_arg, format_operations_list, print_operations_text
 
 
 def register(sub):
@@ -47,6 +48,7 @@ def register(sub):
     listing.add_argument("--kind")
     listing.add_argument("--limit", type=int, default=50)
     listing.add_argument("--text", action="store_true")
+    add_raw_arg(listing)
 
 
 def checkout_env():
@@ -183,11 +185,9 @@ def operations(args, client, pid, emit):
     query = urlencode({k: v for k, v in vars(args).items() if k in ("state", "kind", "limit") and v is not None})
     result = client.request("GET", f"/v1/projects/{_q(pid)}/operations?{query}")
     if args.text:
-        print("STATE\tKIND\tOPERATION")
-        for op in result["operations"]:
-            print(op["state"], op["kind"], op["operation_id"], sep="\t")
+        print_operations_text(result["operations"])
         return 0
-    return emit(result)
+    return emit(format_operations_list(result, raw=bool(getattr(args, "raw", False))))
 
 
 def demo(args, remote, emit):

@@ -134,7 +134,7 @@ def register_coord_subcommands(
     add_project_arg(reconcile)
     for parser in (read, reply, ack, check, reconcile):
         parser.add_argument("--id", required=True, help="existing message ID")
-    for parser in (inbox, read, ack):
+    for parser in (send, inbox, read, reply, ack):
         parser.add_argument("--raw", action="store_true", help="emit full unmodified server JSON payload")
     for parser in (send, inbox, read, reply, ack, check):
         add_project_arg(parser)
@@ -240,10 +240,17 @@ def _message_payload(args: argparse.Namespace, registry) -> dict[str, Any]:
                      ttl_seconds=args.ttl, commitment=window or None)
 
 
-def _wait_for_reply(client: CliClient, path: str, message: dict[str, Any], seconds: float) -> dict[str, Any]:
+def _wait_for_reply(
+    client: CliClient, path: str, message: dict[str, Any], seconds: float, *, raw: bool = False,
+) -> dict[str, Any]:
     result = _wait(client, f"{path}/{_q(message['message_id'])}/reply", key="reply", matches=bool,
                    timeout=seconds, interval=0.5)
-    return dict(message=message, reply=result["reply"], wait_status="replied" if result["reply"] else "pending")
+    reply = result["reply"]
+    if not raw:
+        message = _compact_view(message, "sent")
+        if isinstance(reply, dict):
+            reply = _compact_view(reply, "read")
+    return dict(message=message, reply=reply, wait_status="replied" if reply else "pending")
 
 
 _COMPACT_READ_REQUIRED = ("message_id", "project_id", "target_task_id", "kind", "state", "body")
@@ -251,6 +258,11 @@ _COMPACT_READ_OPTIONAL = ("subject", "from_task_id", "from_harness", "in_reply_t
 _COMPACT_INBOX_REQUIRED = ("message_id", "project_id", "target_task_id", "kind", "state", "read_cmd")
 _COMPACT_INBOX_OPTIONAL = ("subject", "from_task_id", "from_harness", "in_reply_to")
 _COMPACT_ACK_REQUIRED = ("message_id", "project_id", "target_task_id", "state")
+_COMPACT_SENT_REQUIRED = ("message_id", "project_id", "target_task_id", "kind", "state")
+_COMPACT_SENT_OPTIONAL = (
+    "subject", "from_task_id", "from_harness", "from_thread", "in_reply_to",
+    "commitment", "reply_cmd", "read_cmd", "sender_attested",
+)
 
 _COMPACT_SESSION_READ_REQUIRED = (
     "message_id", "project_id", "target_owner_thread", "target_harness", "kind", "state", "body",
@@ -266,6 +278,9 @@ _COMPACT_SESSION_INBOX_OPTIONAL = (
 )
 _COMPACT_SESSION_ACK_REQUIRED = (
     "message_id", "project_id", "target_owner_thread", "target_harness", "state",
+)
+_COMPACT_SESSION_SENT_REQUIRED = (
+    "message_id", "project_id", "target_owner_thread", "target_harness", "kind", "state",
 )
 
 
@@ -296,6 +311,15 @@ def _compact_view(message: dict[str, Any], view: str) -> dict[str, Any]:
             _COMPACT_SESSION_INBOX_REQUIRED if is_session else _COMPACT_INBOX_REQUIRED,
             _COMPACT_SESSION_INBOX_OPTIONAL if is_session else _COMPACT_INBOX_OPTIONAL,
         )
+    if view == "sent":
+        compact = _compact_message(
+            message,
+            _COMPACT_SESSION_SENT_REQUIRED if is_session else _COMPACT_SENT_REQUIRED,
+            _COMPACT_SENT_OPTIONAL,
+        )
+        if message.get("idempotent_replay"):
+            compact["idempotent_replay"] = True
+        return compact
     return _compact_message(
         message,
         _COMPACT_SESSION_ACK_REQUIRED if is_session else _COMPACT_ACK_REQUIRED,
@@ -347,7 +371,7 @@ def _messages(args: argparse.Namespace, client: CliClient, path: str, registry) 
             ))
         result = client.request("POST", path, payload)
         if args.wait:
-            return _wait_for_reply(client, path, result["message"], args.wait)
+            return _wait_for_reply(client, path, result["message"], args.wait, raw=raw)
     else:
         path += "/" + _q(args.id)
         if args.action == "reply":
@@ -395,6 +419,8 @@ def _messages(args: argparse.Namespace, client: CliClient, path: str, registry) 
                                         "--id", message["message_id"])
     if args.action == "read" and not raw:
         result["message"] = _compact_view(message, "read")
+    elif args.action in ("send", "reply") and not raw:
+        result["message"] = _compact_view(message, "sent")
     return result
 
 
