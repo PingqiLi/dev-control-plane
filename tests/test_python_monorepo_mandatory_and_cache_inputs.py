@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
-from dcp.core import ProjectSpec
+from dcp.core import ProjectSpec, StateDB
 from dcp.executors.workspace import WorkspaceManager
 from dcp.plugins.python_monorepo import (
     DEFAULT_MONOREPO_PRESET,
@@ -15,6 +16,7 @@ from dcp.plugins.python_monorepo import (
     classify_monorepo_changes,
 )
 from dcp.plugins.python_test_inputs import collect_test_cache_inputs, merge_tiered_targets
+from dcp.server import ControlPlaneApp
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -435,3 +437,49 @@ def test_ast_test_input_collector_handles_relative_recursive_cycles_conftest_and
     assert ws.subtree_hash("demo-mono", repo, c1, integ1.input_paths) != ws.subtree_hash(
         "demo-mono", repo, c2, integ2.input_paths
     )
+
+
+def test_truncated_import_chain_reruns_only_affected_lane(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    files = {
+        "src/pkg/mod.py": "VALUE = 1\n",
+        "tests/__init__.py": "",
+        "tests/unit/__init__.py": "",
+        "tests/unit/test_mod.py": (
+            "from pkg.mod import VALUE\nfrom tests.unit.helper0 import EXPECTED\n"
+            "def test_value(): assert VALUE == EXPECTED\n"
+        ),
+        "tests/unit/helper9.py": "EXPECTED = 1\n",
+        "tests/governance/test_policy.py": "def test_policy(): assert True\n",
+    }
+    for i in range(9):
+        files[f"tests/unit/helper{i}.py"] = f"from tests.unit.helper{i + 1} import EXPECTED\n"
+    first = _commit_files(repo, files, "deep dependency")
+    moved = _commit_files(repo, {"tests/unit/helper9.py": "EXPECTED = 2\n"}, "advance beyond scan depth")
+    spec = _make_spec(repo, {
+        "pytest_argv": [sys.executable, "-m", "pytest", "-q"],
+        "governance_dir": "tests/governance",
+        "core_governance_tests": ["tests/governance/test_policy.py"],
+    })
+    db = StateDB(tmp_path / "cache.sqlite3")
+    app = ControlPlaneApp(db)
+    app.projects.register(spec)
+    plugin = app.plugins.get(spec.adapter)
+
+    def verify(sha):
+        return app.verifier.run_for_project(
+            spec, plugin, aggregate_key="task:cache", commit_sha=sha, changed_files=("src/pkg/mod.py",),
+        )
+
+    try:
+        initial = verify(first)
+        assert initial.status == "passed", initial.error
+        result = verify(moved)
+        steps = {s.name: s for s in result.steps}
+        assert result.status == "failed"
+        assert not steps["fast"].cached and steps["fast"].exit_code == 1
+        assert steps["governance"].cached
+    finally:
+        app.workspaces.close()
+        db.close()

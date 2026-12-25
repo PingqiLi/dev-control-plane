@@ -1303,3 +1303,23 @@ def test_pull_runner_scheduled_cursor_skips_only_successful_unchanged_head(sched
     assert work["commit_sha"] == new_sha != sha
     assert settle(work, "succeeded").status == 200
     assert app.schedules.get("svc", "hourly").cursor["last_commit_sha"] == new_sha
+
+
+def test_lane_inputs_track_file_mode_and_only_selected_paths(tmp_path: Path) -> None:
+    repo, first = _init_repo(tmp_path / "repo")
+    manager = WorkspaceManager(tmp_path / "ws")
+    path = "backend/app.py"
+    inputs = (path, "frontend", "frontend/index.txt", "optional file")
+
+    def digest(commit):
+        return manager.subtree_hash("mono", repo, commit, inputs)
+
+    (repo / "backend" / "other.py").touch()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "unrelated sibling")
+    sibling = _git(repo, "rev-parse", "HEAD")
+    assert digest(first) == digest(sibling)
+    _git(repo, "update-index", "--chmod=+x", path)
+    _git(repo, "commit", "-m", "same blob, executable")
+    executable = _git(repo, "rev-parse", "HEAD")
+    assert digest(sibling) != digest(executable)

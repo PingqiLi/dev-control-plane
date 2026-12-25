@@ -1435,56 +1435,44 @@ def _compute_lane_inputs(
     src_inputs = tuple(dict.fromkeys((*(r.rstrip("/") for r in eff.legacy_src_roots if r), "src")))
     targeted_shared = (*src_inputs, "tests/conftest.py", "tests/unit/conftest.py", "pyproject.toml", "uv.lock")
     test_roots = tuple(dict.fromkeys(("tests", *eff.legacy_test_roots, *layout.member_tests)))
-    fast_extra_deps: tuple[str, ...] = ()
-    integ_extra_deps: tuple[str, ...] = ()
-    if not plan.full_suite and repo is not None and commit_sha:
-        if plan.targeted_tests:
-            fast_extra_deps = collect_test_cache_inputs(
-                repo, commit_sha, plan.targeted_tests, test_roots=test_roots
-            )
-        if plan.targeted_integration_tests:
-            integ_extra_deps = collect_test_cache_inputs(
-                repo, commit_sha, plan.targeted_integration_tests, test_roots=test_roots
-            )
-    fast_inputs: tuple[str, ...] = (
-        _derive_fast_full_inputs(eff)
-        if plan.full_suite
-        else tuple(
-            sorted(set(changed_files) | set(plan.targeted_tests) | set(fast_extra_deps) | set(targeted_shared))
+
+    def with_shared(paths: Sequence[str]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*paths, *layout.shared_inputs)))
+
+    def targeted_inputs(tests: Sequence[str], extra: Sequence[str] = ()) -> tuple[str, ...]:
+        deps = collect_test_cache_inputs(
+            repo, commit_sha, tests, test_roots=test_roots, require_complete=True,
         )
-    )
-    integ_inputs: tuple[str, ...] = (
-        tuple(
-            dict.fromkeys(
-                (*top_src_inputs, *mig_input_roots, *eff.legacy_integration_roots, "pyproject.toml", "uv.lock")
-            )
+        if deps is None:
+            return ()  # No lane reuse, even when shared inputs are available.
+        return with_shared(sorted({*changed_files, *tests, *deps, *targeted_shared, *extra}))
+
+    if plan.full_suite:
+        fast_inputs = with_shared(_derive_fast_full_inputs(eff))
+        integ_inputs = with_shared(
+            (*top_src_inputs, *mig_input_roots, *eff.legacy_integration_roots, "pyproject.toml", "uv.lock")
         )
-        if plan.full_suite
-        else tuple(
-            sorted(
-                set(changed_files)
-                | set(plan.targeted_integration_tests)
-                | set(integ_extra_deps)
-                | set(mig_input_roots)
-                | set(targeted_shared)
-                | {"tests/integration/conftest.py"}
-            )
+    else:
+        fast_inputs = targeted_inputs(plan.targeted_tests)
+        integ_inputs = targeted_inputs(
+            plan.targeted_integration_tests, (*mig_input_roots, "tests/integration/conftest.py")
         )
-    )
-    gov_inputs: tuple[str, ...] = _derive_governance_inputs(eff)
-    if not plan.full_suite and not eff.governance_input_paths and plan.targeted_governance_tests and repo and commit_sha:
-        gov_extra_deps = collect_test_cache_inputs(
-            repo, commit_sha, plan.targeted_governance_tests, test_roots=test_roots
+
+    gov_inputs = _derive_governance_inputs(eff)
+    if not plan.full_suite and not eff.governance_input_paths and plan.targeted_governance_tests:
+        deps = collect_test_cache_inputs(
+            repo, commit_sha, plan.targeted_governance_tests, test_roots=test_roots, require_complete=True,
         )
-        if gov_extra_deps:
-            gov_inputs = tuple(dict.fromkeys((*gov_inputs, *gov_extra_deps)))
+        gov_inputs = () if deps is None else with_shared((*gov_inputs, *deps))
+    else:
+        gov_inputs = with_shared(gov_inputs)
     fe_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.frontend_prefixes if p))
     wf_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.workflow_prefixes if p))
     return {
-        "fast": tuple(dict.fromkeys((*fast_inputs, *layout.shared_inputs))),
-        "integration": tuple(dict.fromkeys((*integ_inputs, *layout.shared_inputs))),
+        "fast": fast_inputs,
+        "integration": integ_inputs,
         "frontend": fe_inputs,
-        "governance": tuple(dict.fromkeys((*gov_inputs, *layout.shared_inputs))),
+        "governance": gov_inputs,
         "workflow": wf_inputs,
     }
 

@@ -1,6 +1,10 @@
 """Real task-linked Land, with no editor hooks and no pre-recorded path observations."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
 import time
 from urllib.parse import quote
 
@@ -311,3 +315,158 @@ assert release.exists()
     final = d.run(oid)
     assert final.state == "succeeded" and d.counts()[2] == 1, final.error
     assert _git(d.bare, "show", "main:" + SHARED) == UPDATED.strip()
+
+
+def _prepare_benchmark(d):
+    checks = [("fast", 60), ("integration", 20)]
+    files = {f"{name}/{i}.txt": str(i) for name, n in checks for i in range(n)}
+    d.base = _push_branch_commit(d.work, d.base, "main", files, "inputs")
+    spec = d.app.projects.get("demo").spec
+    commands = []
+    for stage, (name, n) in enumerate(checks):
+        inputs = [f"{name}/{i}.txt" for i in range(n)]
+        code = (
+            "from pathlib import Path; from left import left; from right import right; "
+            f"assert all(Path(f'{name}/{{i}}.txt').read_text() == str(i) for i in range({n})); "
+            "assert min(left, right) >= 0 and not Path('src/bad.py').exists()"
+        )
+        commands.append(
+            {
+                "name": name,
+                "stage": stage,
+                "cmd": [sys.executable, "-c", code],
+                "input_paths": [
+                    *inputs,
+                    "src/left.py",
+                    "src/right.py",
+                    "src/bad.py",
+                    "pyproject.toml",
+                ],
+            }
+        )
+    commands.append(
+        {
+            "name": "stable",
+            "stage": 1,
+            "input_paths": ["init.txt"],
+            "cmd": [sys.executable, "-c", "assert open('init.txt').read().strip() == 'v0'"],
+        }
+    )
+    spec.config["verify"].update(commands=commands, fail_fast=True)
+    d.app.projects.update_config(spec)
+    seed = d.app.verifier.run_for_project(
+        spec, d.app.plugins.get(spec.adapter), aggregate_key="seed", commit_sha=d.base
+    )
+    assert seed.status == "passed", seed.error
+    changes = {
+        "A": {"src/left.py": "left = 1"},
+        "B": {"src/right.py": "right = 1"},
+        "C": {"src/bad.py": "invalid = True"},
+        "D": {"note.txt": "docs"},
+    }
+    candidates = [(d.claim(t), d.commit(t, change)) for t, change in changes.items()]
+    _push_branch_commit(d.work, d.base, "main", {"other.txt": "advance"}, "advance")
+    return [
+        d.submit(task, head, **({"skip_ci_reason": "docs"} if task.task_id == "D" else {}))
+        for task, head in candidates
+    ]
+
+
+def _benchmark_parallel_land(d):
+    """Opt-in replay. Run with PYTHONPATH=src python3 tests/test_parallel_land_lifecycle.py [rounds].
+
+    Use the same driver with each revision's src on PYTHONPATH. No timed assertions.
+    Two workers start from a moved base. Rendezvous after their first integration
+    runs so exactly one must reverify. A failing candidate and an authorized skip
+    wait for the second wave. All times are seconds since operation submission
+    or durations. Each run records feedback when verification returns. Step
+    times exclude cached work and may overlap. Finish is relative to the first
+    submission in a round, for measuring throughput across concurrent operations.
+    """
+    ids = _prepare_benchmark(d)
+    origin = d.app.ops.get("demo", ids[0]).created_at
+    verifier = d.app.verifier
+    execute, hashes = verifier.execute_spec, verifier._lane_tree_shas
+    barrier = threading.Barrier(2, timeout=30)
+    local = threading.local()
+
+    def measure_hashes(*args):
+        start = time.perf_counter()
+        result = hashes(*args)
+        local.hash_s = time.perf_counter() - start
+        return result
+
+    def measure_run(spec, plan, **kwargs):
+        local.hash_s = 0
+        start = time.perf_counter()
+        result = execute(spec, plan, **kwargs)
+        elapsed = time.perf_counter() - start
+        steps = result.steps
+        kind = "candidate"
+        if kwargs.get("integration_tree_sha"):
+            kind = "integration" if len(local.runs) == 1 else "recheck"
+        local.runs.append(
+            dict(
+                kind=kind,
+                status=result.status,
+                feedback=time.time() - local.created,
+                verify=elapsed,
+                hashes=local.hash_s,
+                checkout=result.workspace_prep_seconds,
+                steps={s.name: s.duration_seconds for s in steps if not s.cached},
+                hits=[s.name for s in steps if s.cached],
+                skipped=len(plan.commands) - len(steps),
+            )
+        )
+        if kind == "integration":
+            before = time.perf_counter()
+            barrier.wait()
+            local.runs[-1]["barrier"] = time.perf_counter() - before
+        return result
+
+    def run(oid):
+        local.created = d.app.ops.get("demo", oid).created_at
+        local.runs = []
+        op = d.run(oid)
+        with d.app.db.read() as conn:
+            started = conn.execute(
+                "SELECT started_at FROM execution_attempts WHERE operation_id=?", (oid,)
+            ).fetchone()[0]
+        proof = op.result.get("merge_preview", {})
+        if local.runs and op.state == "succeeded":
+            merged = op.result["merge"]["new_head_sha"]
+            assert proof["tree_oid"] == _git(d.bare, "rev-parse", merged + "^{tree}")
+        return dict(
+            state=op.state,
+            basis=proof.get("basis"),
+            queue=started - op.created_at,
+            total=op.updated_at - op.created_at,
+            finish=op.updated_at - origin,
+            runs=local.runs,
+        )
+
+    verifier.execute_spec, verifier._lane_tree_shas = measure_run, measure_hashes
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = list(workers.map(run, ids[:2]))
+        second = list(workers.map(run, ids[2:]))
+    assert all(
+        row["state"] == "succeeded" and row["basis"] == "integration_tree" for row in first
+    ), first
+    assert sorted(len(row["runs"]) for row in first) == [2, 3], first
+    assert second[0]["state"] == "failed" and [r["status"] for r in second[0]["runs"]] == [
+        "failed"
+    ], second
+    assert second[1]["state"] == "succeeded" and second[1]["basis"] == "authorized_skip_ci", second
+    assert not second[1]["runs"], second
+    return first + second
+
+
+if __name__ == "__main__":
+    for _ in range(int(sys.argv[1]) if len(sys.argv) > 1 else 1):
+        with tempfile.TemporaryDirectory() as tmp:
+            delivery = Delivery(Path(tmp))
+            try:
+                print(json.dumps(_benchmark_parallel_land(delivery)), flush=True)
+            finally:
+                delivery.app.workspaces.close()
+                delivery.app.db.close()

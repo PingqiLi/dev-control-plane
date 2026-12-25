@@ -329,21 +329,20 @@ class WorkspaceManager:
         input_paths: tuple[str, ...],
     ) -> str:
         """Compute deterministic Git tree digest for selected subtrees (powers lane incremental reuse)."""
+        paths = {check_safe_relpath(p, "input_path") for p in input_paths}
+        # A directory OID already covers every descendant. Passing both to
+        # ls-tree would expand the directory and enumerate unrelated siblings.
+        roots = sorted(p for p in paths if not any(a.as_posix() in paths for a in Path(p).parents))
         mirror = self.ensure_commit(project_id, source_repo, commit_sha)
+        git = ["--git-dir", str(mirror)]
         with self._mirror_locked(project_id):
-            if not input_paths:
-                return _run_git(["--git-dir", str(mirror), "rev-parse", f"{commit_sha}^{{tree}}"])
-            entries: list[str] = []
-            for p in sorted(set(check_safe_relpath(x, "input_path") for x in input_paths)):
-                rev = f"{commit_sha}^{{tree}}" if p == "." else f"{commit_sha}:{p}"
-                proc = subprocess.run(
-                    ["git", "--git-dir", str(mirror), "rev-parse", rev],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                entries.append(f"{p}={proc.stdout.strip() if proc.returncode == 0 else 'ABSENT'}")
-            return sha256_json(entries)
+            if not paths or "." in paths:
+                return _run_git([*git, "rev-parse", f"{commit_sha}^{{tree}}"])
+            listing = _run_git([*git, "--literal-pathspecs", "ls-tree", "-z", commit_sha, "--", *roots])
+
+        # Include absent names and the exact Git records (mode, type, OID, path).
+        # A failed lookup propagates to the verifier's per-lane cache miss.
+        return sha256_json([roots, listing])
 
     def shared_cache_path(self, project_id: str, cache_key: str) -> Path:
         """Return project-isolated cache directory, guaranteed inside `self.caches_dir`."""

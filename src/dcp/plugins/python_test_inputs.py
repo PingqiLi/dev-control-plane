@@ -361,12 +361,14 @@ def collect_test_cache_inputs(
     test_roots: Sequence[str] = (),
     max_depth: int = 8,
     max_files: int = 256,
-) -> tuple[str, ...]:
+    require_complete: bool = False,
+) -> tuple[str, ...] | None:
     """Collect in-repo test helper modules imported by `selected_tests` and ancestor `conftest.py` files.
 
     Reads files directly from `repo_path` at `commit_sha` (works with bare repos), performs
     bounded BFS AST import resolution with cycle protection, and degrades safely on syntax
-    errors or Git failures. Returns a deterministically sorted, deduplicated tuple of repo-relative paths.
+    errors or Git failures. For lane caching, require_complete returns None if
+    any selected or discovered file could not be examined within the bounds.
     """
     if (
         not selected_tests
@@ -375,11 +377,11 @@ def collect_test_cache_inputs(
         or not commit_sha
         or commit_sha.startswith("-")
     ):
-        return ()
+        return None if require_complete else ()
 
     norm_selected = tuple(dict.fromkeys(p.strip("/") for p in selected_tests if p and p.strip("/")))
     if not norm_selected:
-        return ()
+        return None if require_complete else ()
 
     root_candidates: list[str] = [r.strip("/") for r in (*test_roots, "tests") if r and r.strip("/")]
     for test_path in norm_selected:
@@ -396,7 +398,7 @@ def collect_test_cache_inputs(
         (*eff_test_roots, *norm_selected, *ancestor_conftests),
     )
     if not known_py_files:
-        return ()
+        return None if require_complete else ()
 
     existing_conftests = [p for p in ancestor_conftests if p in known_py_files]
     discovered: set[str] = set(existing_conftests)
@@ -418,11 +420,15 @@ def collect_test_cache_inputs(
         for path in batch:
             raw = blobs.get(path)
             if raw is None:
+                if require_complete:
+                    return None
                 continue
             try:
                 source = raw.decode("utf-8")
                 tree = ast.parse(source, filename=path)
             except (UnicodeDecodeError, SyntaxError, ValueError):
+                if require_complete:
+                    return None
                 continue
             deps = _resolve_imports_from_ast(path, tree, known_py_files, eff_test_roots)
             for dep in deps:
@@ -431,6 +437,8 @@ def collect_test_cache_inputs(
                     next_frontier.append(dep)
         frontier = next_frontier
 
+    if require_complete and not {*norm_selected, *discovered} <= visited:
+        return None
     return tuple(sorted(discovered))
 
 
