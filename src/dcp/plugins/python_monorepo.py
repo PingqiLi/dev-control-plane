@@ -34,6 +34,7 @@ from ..core.contracts import CheckCommand, RunSpec
 from ..core.errors import ValidationError
 from ..core.projects import ProjectSpec
 from ..core.verify_policy import require_selected_commands, select_commands, validate_verify, verify_executor
+from .python_test_inputs import collect_test_cache_inputs, merge_tiered_targets
 from .python_wiring import _WIRING_ENTRYPOINT_GLOBS, _hollow_call_kwargs, inspect_python_wiring_in_git
 
 DEFAULT_WORKSPACE_ROOTS: tuple[str, ...] = ("packages", "domains", "apps")
@@ -266,6 +267,21 @@ class SelectionPlan:
     targeted_governance_tests: tuple[str, ...] = ()
     targeted_frontend_tests: tuple[str, ...] = ()
     full_recommended: bool = False
+    mandatory_tests: tuple[str, ...] = ()
+    mandatory_integration_tests: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _DiscoveredTargets:
+    unit_targets: tuple[str, ...] = ()
+    integ_targets: tuple[str, ...] = ()
+    mandatory_unit_tests: tuple[str, ...] = ()
+    mandatory_integ_tests: tuple[str, ...] = ()
+    gov_targets: tuple[str, ...] = ()
+    fe_targets: tuple[str, ...] = ()
+    full_recommended: bool = False
+    reasons: tuple[str, ...] = ()
+    index_ok: bool = False
 
 
 @dataclass(frozen=True)
@@ -746,16 +762,8 @@ def _discover_targets_from_repo(
     workspace_roots: tuple[str, ...],
     migration_paths: tuple[str, ...] = (),
     preset: PythonMonorepoPreset = DEFAULT_MONOREPO_PRESET,
-) -> tuple[
-    tuple[str, ...],
-    tuple[str, ...],
-    tuple[str, ...],
-    tuple[str, ...],
-    bool,
-    list[str],
-    bool,
-]:
-    """Return `(unit_targets, integ_targets, gov_targets, fe_targets, full_recommended, reasons, index_ok)`."""
+) -> _DiscoveredTargets:
+    """Discover mandatory and heuristic targeted test sets from `repo_path` at `commit_sha`."""
     extra_members = preset.extra_member_prefixes
     gov_dir = preset.governance_dir.strip("/")
     fe_prefixes = tuple(f"{fp.rstrip('/')}/" for fp in preset.frontend_prefixes if fp)
@@ -788,10 +796,11 @@ def _discover_targets_from_repo(
         preset=preset,
     )
     if idx is None:
-        return (), (), (), (), False, [], False
+        return _DiscoveredTargets()
 
-    unit_t0: list[str] = []  # directly modified unit/property/member tests (uncapped)
-    unit_t1: list[str] = []  # explicit ownership_map + migration/schema contracts
+    unit_t0: list[str] = []  # directly modified unit/property/member tests (mandatory, uncapped)
+    unit_ownership: list[str] = []  # explicit ownership_map hits (mandatory, uncapped)
+    unit_t1: list[str] = []  # migration/schema contracts (heuristic priority tier)
     unit_direct_same: list[str] = []  # direct reverse-importers in same subsystem
     unit_direct_cross: list[str] = []  # direct reverse-importers across subsystems
     unit_hop_same: list[str] = []  # 1-hop transitive reverse-importers in same subsystem
@@ -799,6 +808,7 @@ def _discover_targets_from_repo(
     unit_stem: list[str] = []  # filename stem mirrors
 
     integ_t0: list[str] = []
+    integ_ownership: list[str] = []
     integ_t1: list[str] = []
     integ_direct_same: list[str] = []
     integ_direct_cross: list[str] = []
@@ -841,9 +851,9 @@ def _discover_targets_from_repo(
             if path.startswith(prefix):
                 for m in mapped:
                     if m in idx.unit_tests:
-                        unit_t1.append(m)
+                        unit_ownership.append(m)
                     elif m in idx.integration_tests:
-                        integ_t1.append(m)
+                        integ_ownership.append(m)
         if schema_triggers and path.startswith(schema_triggers):
             for st in preset.schema_unit_tests:
                 if st in idx.unit_tests:
@@ -935,6 +945,7 @@ def _discover_targets_from_repo(
     # Subsystem fallback ONLY if changed source files produced zero unit targets
     if changed_source_files and not (
         unit_t0
+        or unit_ownership
         or unit_t1
         or unit_direct_same
         or unit_direct_cross
@@ -958,62 +969,9 @@ def _discover_targets_from_repo(
             if len(fallback) > max_unit_tests:
                 full_recommended = True
 
-    def _merge_and_cap(
-        t0: list[str],
-        t1: list[str],
-        direct_same: list[str],
-        direct_cross: list[str],
-        hop_same: list[str],
-        hop_cross: list[str],
-        stem_mirrors: list[str],
-        cap: int,
-        label: str,
-    ) -> tuple[str, ...]:
-        nonlocal full_recommended
-        ordered: list[str] = []
-        seen: set[str] = set()
-        # Tier 0 (directly edited test files) is NEVER truncated
-        t0_u = sorted(set(t0))
-        for item in t0_u:
-            seen.add(item)
-            ordered.append(item)
-
-        def _dedupe(items: list[str]) -> list[str]:
-            out: list[str] = []
-            for item in sorted(set(items)):
-                if item not in seen:
-                    seen.add(item)
-                    out.append(item)
-            return out
-
-        t1_u = _dedupe(t1)
-        direct_u = _dedupe(direct_same) + _dedupe(direct_cross)
-        hop_u = _dedupe(hop_same) + _dedupe(hop_cross)
-        stem_u = _dedupe(stem_mirrors)
-
-        rest = t1_u + direct_u + hop_u + stem_u
-        budget = max(0, cap - len(ordered))
-        total_candidates = len(ordered) + len(rest)
-        if total_candidates > 0:
-            reasons.append(
-                f"targeted_{label}_tiers:t0={len(t0_u)},t1={len(t1_u)},direct={len(direct_u)},hop={len(hop_u)},stem={len(stem_u)}"
-            )
-        if len(rest) > budget:
-            selected_rest = rest[:budget]
-            ordered.extend(selected_rest)
-            full_recommended = True
-            reasons.append(f"targeted_{label}_capped:{len(ordered)}/{total_candidates}")
-            # Explicitly flag when direct/contract hits themselves were truncated past cap!
-            high_priority_count = len(t1_u) + len(direct_u)
-            if high_priority_count > budget:
-                dropped_direct = high_priority_count - budget
-                reasons.append(f"targeted_{label}_direct_truncated:{dropped_direct}")
-        else:
-            ordered.extend(rest)
-        return tuple(ordered)
-
-    unit_targets = _merge_and_cap(
+    unit_merged = merge_tiered_targets(
         unit_t0,
+        unit_ownership,
         unit_t1,
         unit_direct_same,
         unit_direct_cross,
@@ -1023,8 +981,9 @@ def _discover_targets_from_repo(
         max_unit_tests,
         "unit",
     )
-    integ_targets = _merge_and_cap(
+    integ_merged = merge_tiered_targets(
         integ_t0,
+        integ_ownership,
         integ_t1,
         integ_direct_same,
         integ_direct_cross,
@@ -1034,6 +993,9 @@ def _discover_targets_from_repo(
         max_integration_tests,
         "integration",
     )
+    full_recommended = full_recommended or unit_merged.full_recommended or integ_merged.full_recommended
+    reasons.extend(unit_merged.reasons)
+    reasons.extend(integ_merged.reasons)
 
     # Core product governance guards that actually exist at commit_sha
     gov_core = tuple(p for p in preset.core_governance_tests if p in idx.governance_tests)
@@ -1071,14 +1033,16 @@ def _discover_targets_from_repo(
         if not all_mapped:
             fe_targets = []
 
-    return (
-        unit_targets,
-        integ_targets,
-        gov_core,
-        tuple(sorted(set(fe_targets))),
-        full_recommended,
-        reasons,
-        True,
+    return _DiscoveredTargets(
+        unit_targets=unit_merged.selected,
+        integ_targets=integ_merged.selected,
+        mandatory_unit_tests=unit_merged.mandatory,
+        mandatory_integ_tests=integ_merged.mandatory,
+        gov_targets=gov_core,
+        fe_targets=tuple(sorted(set(fe_targets))),
+        full_recommended=full_recommended,
+        reasons=tuple(reasons),
+        index_ok=True,
     )
 
 
@@ -1186,6 +1150,8 @@ def classify_monorepo_changes(
     ownership_map: dict[str, list[str]] | None = None,
     discovered_unit_tests: tuple[str, ...] = (),
     discovered_integration_tests: tuple[str, ...] = (),
+    discovered_mandatory_unit_tests: tuple[str, ...] = (),
+    discovered_mandatory_integration_tests: tuple[str, ...] = (),
     discovered_core_governance_tests: tuple[str, ...] | None = None,
     discovered_frontend_tests: tuple[str, ...] = (),
     existing_tests_checked: bool = False,
@@ -1299,6 +1265,16 @@ def classify_monorepo_changes(
 
     unique_unit = tuple(dict.fromkeys(targeted_unit))
     unique_integ = tuple(dict.fromkeys(targeted_integ))
+    mandatory_unit = (
+        tuple(dict.fromkeys(discovered_mandatory_unit_tests))
+        if existing_tests_checked
+        else unique_unit
+    )
+    mandatory_integ = (
+        tuple(dict.fromkeys(discovered_mandatory_integration_tests))
+        if existing_tests_checked
+        else unique_integ
+    )
 
     docs_only = all(
         p.endswith(".md") or (bool(preset.docs_prefixes) and p.startswith(preset.docs_prefixes))
@@ -1388,6 +1364,8 @@ def classify_monorepo_changes(
         has_migration=has_migration,
         full_recommended=full_recommended,
         reasons=tuple(dict.fromkeys(reasons)) or ("targeted_source_selection",),
+        mandatory_tests=mandatory_unit,
+        mandatory_integration_tests=mandatory_integ,
     )
 
 
@@ -1447,16 +1425,33 @@ def _compute_lane_inputs(
     plan: SelectionPlan,
     layout: _WorkspaceLayout,
     changed_files: tuple[str, ...],
+    *,
+    repo: Path | None = None,
+    commit_sha: str = "",
 ) -> dict[str, tuple[str, ...]]:
     """Compute deterministic per-lane cache input paths for full and targeted runs."""
     mig_input_roots = _derive_migration_input_roots(eff)
     top_src_inputs = tuple(r.rstrip("/") for r in eff.legacy_src_roots if r and "/" not in r)
     src_inputs = tuple(dict.fromkeys((*(r.rstrip("/") for r in eff.legacy_src_roots if r), "src")))
     targeted_shared = (*src_inputs, "tests/conftest.py", "tests/unit/conftest.py", "pyproject.toml", "uv.lock")
+    test_roots = tuple(dict.fromkeys(("tests", *eff.legacy_test_roots, *layout.member_tests)))
+    fast_extra_deps: tuple[str, ...] = ()
+    integ_extra_deps: tuple[str, ...] = ()
+    if not plan.full_suite and repo is not None and commit_sha:
+        if plan.targeted_tests:
+            fast_extra_deps = collect_test_cache_inputs(
+                repo, commit_sha, plan.targeted_tests, test_roots=test_roots
+            )
+        if plan.targeted_integration_tests:
+            integ_extra_deps = collect_test_cache_inputs(
+                repo, commit_sha, plan.targeted_integration_tests, test_roots=test_roots
+            )
     fast_inputs: tuple[str, ...] = (
         _derive_fast_full_inputs(eff)
         if plan.full_suite
-        else tuple(sorted(set(changed_files) | set(plan.targeted_tests) | set(targeted_shared)))
+        else tuple(
+            sorted(set(changed_files) | set(plan.targeted_tests) | set(fast_extra_deps) | set(targeted_shared))
+        )
     )
     integ_inputs: tuple[str, ...] = (
         tuple(
@@ -1469,6 +1464,7 @@ def _compute_lane_inputs(
             sorted(
                 set(changed_files)
                 | set(plan.targeted_integration_tests)
+                | set(integ_extra_deps)
                 | set(mig_input_roots)
                 | set(targeted_shared)
                 | {"tests/integration/conftest.py"}
@@ -1476,6 +1472,12 @@ def _compute_lane_inputs(
         )
     )
     gov_inputs: tuple[str, ...] = _derive_governance_inputs(eff)
+    if not plan.full_suite and not eff.governance_input_paths and plan.targeted_governance_tests and repo and commit_sha:
+        gov_extra_deps = collect_test_cache_inputs(
+            repo, commit_sha, plan.targeted_governance_tests, test_roots=test_roots
+        )
+        if gov_extra_deps:
+            gov_inputs = tuple(dict.fromkeys((*gov_inputs, *gov_extra_deps)))
     fe_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.frontend_prefixes if p))
     wf_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.workflow_prefixes if p))
     return {
@@ -1516,31 +1518,24 @@ class PythonMonorepoVerifyProvider:
         max_unit = int(vcfg.get("max_targeted_unit_tests", 60))
         max_integ = int(vcfg.get("max_targeted_integration_tests", 20))
 
-        disc_unit: tuple[str, ...] = ()
-        disc_integ: tuple[str, ...] = ()
+        discovered = _DiscoveredTargets()
         disc_gov: tuple[str, ...] = eff.core_governance_tests
-        disc_fe: tuple[str, ...] = ()
-        disc_full_rec = False
-        disc_reasons: list[str] = []
-        index_ok = False
 
         if mode == "targeted" and repo_str and changed_files:
-            disc_unit, disc_integ, repo_gov, disc_fe, disc_full_rec, disc_reasons, index_ok = (
-                _discover_targets_from_repo(
-                    Path(str(repo_str)),
-                    commit_sha,
-                    changed_files,
-                    ownership_map=omap,
-                    max_unit_tests=max_unit,
-                    max_integration_tests=max_integ,
-                    migration_paths=eff.migration_prefixes,
-                    workspace_roots=eff.workspace_roots,
-                    layout=layout,
-                    preset=eff,
-                )
+            discovered = _discover_targets_from_repo(
+                Path(str(repo_str)),
+                commit_sha,
+                changed_files,
+                ownership_map=omap,
+                max_unit_tests=max_unit,
+                max_integration_tests=max_integ,
+                migration_paths=eff.migration_prefixes,
+                workspace_roots=eff.workspace_roots,
+                layout=layout,
+                preset=eff,
             )
-            if repo_gov:
-                disc_gov = repo_gov
+            if discovered.gov_targets:
+                disc_gov = discovered.gov_targets
 
         plan = classify_monorepo_changes(
             changed_files,
@@ -1553,13 +1548,15 @@ class PythonMonorepoVerifyProvider:
             workflow_prefixes=eff.workflow_prefixes,
             full_governance_prefixes=eff.full_governance_prefixes,
             ownership_map=omap,
-            discovered_unit_tests=disc_unit,
-            discovered_integration_tests=disc_integ,
+            discovered_unit_tests=discovered.unit_targets,
+            discovered_integration_tests=discovered.integ_targets,
+            discovered_mandatory_unit_tests=discovered.mandatory_unit_tests,
+            discovered_mandatory_integration_tests=discovered.mandatory_integ_tests,
             discovered_core_governance_tests=disc_gov,
-            discovered_frontend_tests=disc_fe,
-            existing_tests_checked=index_ok,
-            extra_full_recommended=disc_full_rec,
-            extra_reasons=tuple(disc_reasons),
+            discovered_frontend_tests=discovered.fe_targets,
+            existing_tests_checked=discovered.index_ok,
+            extra_full_recommended=discovered.full_recommended,
+            extra_reasons=discovered.reasons,
         )
 
         raw_lane_cmds: dict[str, list[str]] = {
@@ -1693,7 +1690,7 @@ class PythonMonorepoVerifyProvider:
         )
 
         # Input paths for Git tree-SHA `lane_cache` reuse!
-        lane_inputs = _compute_lane_inputs(eff, plan, layout, changed_files)
+        lane_inputs = _compute_lane_inputs(eff, plan, layout, changed_files, repo=repo, commit_sha=commit_sha)
 
         lanes = list(plan.lanes)
         domain_inputs = (
