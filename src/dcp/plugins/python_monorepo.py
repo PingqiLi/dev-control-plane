@@ -43,6 +43,7 @@ from .python_monorepo_cache import (
     inspect_workspace_source_graph,
     partition_targeted_fast_tests,
 )
+from .python_monorepo_git import confirm_imports, import_patterns, target_blob_bytes
 from .python_test_inputs import collect_test_cache_inputs, merge_tiered_targets
 from .python_wiring import _WIRING_ENTRYPOINT_GLOBS, _hollow_call_kwargs, inspect_python_wiring_in_git
 
@@ -72,25 +73,43 @@ _GENERIC_STEMS = frozenset(
         "__init__",
         "__main__",
         "app",
+        "auth",
         "base",
+        "book",
+        "cache",
         "cli",
         "common",
         "config",
         "configs",
         "conftest",
         "constants",
+        "data",
         "deps",
         "errors",
+        "eval",
+        "events",
         "exceptions",
+        "gate",
         "helpers",
+        "live",
         "main",
         "models",
+        "node",
+        "order",
+        "paths",
+        "plan",
+        "pool",
         "protocol",
+        "report",
+        "risk",
         "routing",
+        "runs",
         "schema",
         "schemas",
         "service",
+        "state",
         "store",
+        "tasks",
         "types",
         "utils",
     }
@@ -689,20 +708,24 @@ def _grep_paths_in_commit(
     patterns: list[str],
     search_roots: tuple[str, ...],
 ) -> set[str]:
-    clean = [p for p in dict.fromkeys(patterns) if p]
-    if not clean or not search_roots:
+    modules = {m for m in patterns if all(part.isidentifier() for part in m.split("."))}
+    if not modules or not search_roots:
         return set()
-    args = ["grep", "-l", "-F"]
-    for pat in clean:
-        args.extend(["-e", pat])
-    args.append(commit_sha)
-    args.append("--")
-    args.extend(search_roots)
-    hits: set[str] = set()
-    for line in _git_paths(repo_path, args):
-        if ":" in line:
-            hits.add(line.split(":", 1)[1])
-    return hits
+    args = ["grep", "-l", "-E"]
+    for module in sorted(modules):
+        for pattern in import_patterns(module):
+            args.extend(["-e", pattern])
+    args.extend([commit_sha, "--", *search_roots])
+    hits = {
+        line.split(":", 1)[1]
+        for line in _git_paths(repo_path, args)
+        if ":" in line and line.endswith(".py")
+    }
+    return confirm_imports(repo_path, commit_sha, hits, modules)
+
+
+def _stem_matches(stem: str, candidate: str) -> bool:
+    return f"_{stem}_" in f"_{candidate}_"
 
 
 def _is_member_dir(root: str, workspace_roots: tuple[str, ...], extra_members: tuple[tuple[str, str], ...]) -> bool:
@@ -834,15 +857,7 @@ def _discover_targets_from_repo(
     candidates = unit_candidates.union(p for p in idx.integration_tests if p.startswith(scope))
     for src_path in changed_source_files:
         mod = _source_file_to_module(src_path, workspace_roots, preset=preset)
-        pats: list[str] = []
-        if mod:
-            pats.append(mod)
-            parts = mod.split(".")
-            if len(parts) >= 2 and not parts[-1].startswith("__"):
-                parent = ".".join(parts[:-1])
-                pats.append(f"from {parent} import {parts[-1]}")
-        if src_path.startswith("scripts/"):
-            pats.append(src_path)
+        pats = [mod] if mod else []
 
         sub_tokens = set(_subsystem_tokens(src_path, workspace_roots, preset=preset))
         stem = PurePosixPath(src_path).stem.lstrip("_")
@@ -872,14 +887,14 @@ def _discover_targets_from_repo(
             for cand in candidates:
                 cname = PurePosixPath(cand).stem
                 cparts = set(PurePosixPath(cand).parts)
-                if stem in cname and (not sub_tokens or (sub_tokens & cparts)):
+                if _stem_matches(stem, cname) and (not sub_tokens or (sub_tokens & cparts)):
                     stem_hits.add(cand)
 
         def _is_same_sub(candidate: str) -> bool:
             cparts = set(PurePosixPath(candidate).parts)
             cstem = PurePosixPath(candidate).stem
             return bool(sub_tokens & cparts) or (
-                len(stem) >= 4 and stem not in _GENERIC_STEMS and stem in cstem
+                len(stem) >= 4 and stem not in _GENERIC_STEMS and _stem_matches(stem, cstem)
             )
 
         for h in sorted(direct_hits):
@@ -1036,9 +1051,21 @@ def _strip_broad_pytest_paths(
     return [str(a) for a in argv if str(a) not in broad_args]
 
 
-def _maybe_tune_xdist(prefix: list[str], target_count: int) -> list[str]:
-    """Avoid spawning pytest-xdist workers for tiny 1-2 file runs (saves ~2-3s startup)."""
-    if target_count > 2:
+_XDIST_MIN_BYTES = 40 * 1024
+
+
+def _maybe_tune_xdist(
+    prefix: list[str],
+    target_count: int,
+    *,
+    repo: Path | None = None,
+    commit_sha: str = "",
+    targets: Sequence[str] = (),
+) -> list[str]:
+    """Avoid worker startup for one or two small files, retaining parallelism for large suites."""
+    if target_count > 2 or not any(arg.startswith("-n") for arg in prefix):
+        return list(prefix)
+    if repo and target_blob_bytes(repo, commit_sha, targets) >= _XDIST_MIN_BYTES:
         return list(prefix)
     out: list[str] = []
     i = 0
@@ -1582,6 +1609,12 @@ class PythonMonorepoVerifyProvider:
             integ_prefix = _docker_pytest_prefix(integ_prefix)
             gov_prefix = _docker_pytest_prefix(gov_prefix)
 
+        def targeted_pytest(prefix: list[str], targets: tuple[str, ...]) -> list[str]:
+            tuned = _maybe_tune_xdist(
+                prefix, len(targets), repo=repo, commit_sha=commit_sha, targets=targets,
+            )
+            return [*tuned, *targets]
+
         gov_dir = eff.governance_dir
         gov_dir_available = bool(gov_dir) and (layout.directories is None or gov_dir in layout.directories)
         domain_targets: dict[str, list[str]] = {}
@@ -1620,11 +1653,7 @@ class PythonMonorepoVerifyProvider:
             ):
                 fe_cmd = []
         else:
-            fast_cmd = (
-                [*_maybe_tune_xdist(fast_prefix, len(plan.targeted_tests)), *plan.targeted_tests]
-                if plan.targeted_tests
-                else []
-            )
+            fast_cmd = targeted_pytest(fast_prefix, plan.targeted_tests) if plan.targeted_tests else []
             integ_cmd = (
                 [
                     *_clamp_integration_xdist(integ_prefix, len(plan.targeted_integration_tests)),
@@ -1634,10 +1663,7 @@ class PythonMonorepoVerifyProvider:
                 else []
             )
             gov_cmd = (
-                [
-                    *_maybe_tune_xdist(gov_prefix, len(plan.targeted_governance_tests)),
-                    *plan.targeted_governance_tests,
-                ]
+                targeted_pytest(gov_prefix, plan.targeted_governance_tests)
                 if plan.targeted_governance_tests
                 else ([*gov_prefix, gov_dir] if gov_dir_available else [])
             )
@@ -1708,7 +1734,7 @@ class PythonMonorepoVerifyProvider:
             lanes[fast_idx : fast_idx + 1] = [name for name, _ in fast_shards]
             lane_cmds["fast"] = []
             for name, shard_tests in fast_shards:
-                lane_cmds[name] = [*_maybe_tune_xdist(fast_prefix, len(shard_tests)), *shard_tests]
+                lane_cmds[name] = targeted_pytest(fast_prefix, shard_tests)
             shard_reasons.append(f"targeted_fast_sharded:{len(fast_shards)}:{len(plan.targeted_tests)}")
 
         domain_inputs = (

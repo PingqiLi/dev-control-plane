@@ -125,8 +125,8 @@ def test_isolated_tray_scrolls_to_bottom_card_with_pinned_summary(tmp_path):
         app = _make_app(case_dir, _make_spec("demo"))
         try:
             if with_connected:
-                app.tasks.add_task("demo", TaskSpec(task_id="CORE-1", title="Connected root", priority=10))
-                app.tasks.add_task("demo", TaskSpec(task_id="CORE-2", title="Connected child", priority=15, depends_on=("CORE-1",)))
+                app.tasks.add_task("demo", TaskSpec(task_id="CORE-101", title="Connected root", priority=10))
+                app.tasks.add_task("demo", TaskSpec(task_id="CORE-102", title="Connected child", priority=15, depends_on=("CORE-101",)))
             for i in range(1, iso_count + 1):
                 app.tasks.add_task("demo", TaskSpec(task_id=f"ISO-{i}", title=f"Isolated task #{i} in docked tray", priority=20))
             return _html(app.dispatch("GET", "/ui/projects/demo", query={"layout": "dag"}))

@@ -23,8 +23,10 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from functools import lru_cache, wraps
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Any
 
 from .python_test_inputs import _batch_read_git_blobs, analyze_test_cache_inputs
@@ -133,26 +135,65 @@ def _list_tree_entries(
     return _parse_ls_tree_entries(res[1])
 
 
-@dataclass
+@dataclass(frozen=True)
 class WorkspaceSourceGraph:
     """Batched workspace member, package-ownership, and dependency manifest graph."""
 
     python_members: tuple[str, ...]
-    member_src_roots: dict[str, str]
-    member_non_test_entries: dict[str, tuple[str, ...]]
+    member_src_roots: Mapping[str, str]
+    member_non_test_entries: Mapping[str, tuple[str, ...]]
     legacy_non_member_src_roots: tuple[str, ...]
-    top_level_owners: dict[str, frozenset[str]]
-    members_by_dist: dict[str, str]
-    member_deps: dict[str, tuple[frozenset[str], frozenset[str]]]
+    top_level_owners: Mapping[str, frozenset[str]]
+    members_by_dist: Mapping[str, str]
+    member_deps: Mapping[str, tuple[frozenset[str], frozenset[str]]]
     members_with_manifest: frozenset[str]
     broken_manifest_members: frozenset[str]
     unknown_dist_members: frozenset[str]
     ambiguous_dist_names: bool
     unmapped_python_members: frozenset[str]
     git_ok: bool
-    _dir_scan_cache: dict[tuple[str, str, bool], tuple[frozenset[str], bool] | None] = field(
-        default_factory=dict, repr=False, compare=False,
-    )
+    unknown_by_name: Mapping[str, frozenset[str]]
+
+
+def _unknown_candidates(
+    members: set[str], packages: dict[str, set[str]],
+) -> dict[str, frozenset[str]]:
+    candidates: dict[str, set[str]] = {}
+    for member in members:
+        name = PurePosixPath(member).name
+        if re.fullmatch(_PROJECT_NAME, name):
+            candidates.setdefault(_normalized_name(name), set()).add(member)
+    for package, owners in packages.items():
+        unnamed = members & owners
+        if unnamed and re.fullmatch(_PROJECT_NAME, package):
+            candidates.setdefault(_normalized_name(package), set()).update(unnamed)
+    return {name: frozenset(matches) for name, matches in candidates.items()}
+
+
+def _cache_snapshot(maxsize: int):
+    """Cache successful inspections only for immutable Git object IDs."""
+    class ReadFailed(Exception):
+        pass
+
+    def decorate(inspect):
+        @lru_cache(maxsize=maxsize)
+        def cached(*args, **kwargs):
+            result = inspect(*args, **kwargs)
+            if result is None or (isinstance(result, WorkspaceSourceGraph) and not result.git_ok):
+                raise ReadFailed(result)
+            return result
+
+        @wraps(inspect)
+        def read(repo_path, commit_sha, *args, **kwargs):
+            if not repo_path or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit_sha or ""):
+                return inspect(repo_path, commit_sha, *args, **kwargs)
+            try:
+                return cached(repo_path.resolve(), commit_sha, *args, **kwargs)
+            except ReadFailed as failure:
+                return failure.args[0]
+
+        return read
+    return decorate
 
 
 def _record_python_child(
@@ -173,6 +214,7 @@ def _record_python_child(
     return False
 
 
+@_cache_snapshot(maxsize=32)
 def inspect_workspace_source_graph(
     repo_path: Path | None,
     commit_sha: str,
@@ -200,6 +242,7 @@ def inspect_workspace_source_graph(
         ambiguous_dist_names=False,
         unmapped_python_members=frozenset(),
         git_ok=False,
+        unknown_by_name={},
     )
     if not repo_path or not repo_path.exists() or not commit_sha or commit_sha.startswith("-"):
         return empty_failed
@@ -363,20 +406,22 @@ def inspect_workspace_source_graph(
         elif otype == "tree" and name == "scripts":
             top_level_map.setdefault("scripts", set()).add("scripts")
 
+    # Cached graphs are shared across callers. Freeze the nested mappings too.
     return WorkspaceSourceGraph(
         python_members=tuple(python_members),
-        member_src_roots=member_src_roots,
-        member_non_test_entries=member_non_test_entries,
+        member_src_roots=MappingProxyType(member_src_roots),
+        member_non_test_entries=MappingProxyType(member_non_test_entries),
         legacy_non_member_src_roots=legacy_non_member,
-        top_level_owners={k: frozenset(v) for k, v in top_level_map.items()},
-        members_by_dist=members_by_dist,
-        member_deps=member_deps,
+        top_level_owners=MappingProxyType({k: frozenset(v) for k, v in top_level_map.items()}),
+        members_by_dist=MappingProxyType(members_by_dist),
+        member_deps=MappingProxyType(member_deps),
         members_with_manifest=frozenset(members_with_manifest),
         broken_manifest_members=frozenset(broken_manifest_members),
         unknown_dist_members=frozenset(unknown_dist_members),
         ambiguous_dist_names=ambiguous_dist_names,
         unmapped_python_members=frozenset(unmapped_python_members),
         git_ok=True,
+        unknown_by_name=MappingProxyType(_unknown_candidates(unknown_dist_members, top_level_map)),
     )
 
 
@@ -434,19 +479,29 @@ def _scan_dir_imported_owners(
     check_dynamic: bool = False,
 ) -> tuple[frozenset[str], bool] | None:
     """Scan `source_dir` for static imports of other owners (with AST verification on grep hits)."""
-    cache_key = (source_dir, owner_to_ignore, check_dynamic)
-    if cache_key in graph._dir_scan_cache:
-        return graph._dir_scan_cache[cache_key]
+    return _scan_snapshot_dir(
+        repo_path, commit_sha, source_dir, tuple(graph.top_level_owners.items()),
+        owner_to_ignore, check_dynamic,
+    )
 
+
+@_cache_snapshot(maxsize=512)
+def _scan_snapshot_dir(
+    repo_path: Path,
+    commit_sha: str,
+    source_dir: str,
+    packages: tuple[tuple[str, frozenset[str]], ...],
+    owner_to_ignore: str,
+    check_dynamic: bool,
+) -> tuple[frozenset[str], bool] | None:
+    top_level_owners = dict(packages)
     candidate_pkgs = sorted(
         pkg
-        for pkg, owners in graph.top_level_owners.items()
+        for pkg, owners in top_level_owners.items()
         if any(o != owner_to_ignore for o in owners)
     )
     if not candidate_pkgs and not check_dynamic:
-        res: tuple[frozenset[str], bool] = (frozenset(), False)
-        graph._dir_scan_cache[cache_key] = res
-        return res
+        return frozenset(), False
 
     patterns: list[str] = []
     for i in range(0, len(candidate_pkgs), _GREP_CHUNK_SIZE):
@@ -454,7 +509,7 @@ def _scan_dir_imported_owners(
         alt = "|".join(re.escape(p) for p in chunk)
         patterns.append(
             rf"(^|[:;])[[:space:]]*(from[[:space:]]+({alt})([[:space:].]|$)"
-            rf"|import[[:space:]]+[^#]*([^A-Za-z0-9_]|^)({alt})([^A-Za-z0-9_]|$))"
+            rf"|import[[:space:]]+([^#]*,[[:space:]]*)?({alt})([^A-Za-z0-9_]|$))"
             rf"|(__import__|import_module)[[:space:]]*\([[:space:]]*['\"]({alt})(['\".])"
         )
     if check_dynamic:
@@ -467,13 +522,11 @@ def _scan_dir_imported_owners(
             ["grep", "-l", "-z", "-E", pat, commit_sha, "--", source_dir],
         )
         if git_res is None:
-            graph._dir_scan_cache[cache_key] = None
             return None
         rc, stdout = git_res
         if rc == 1:
             continue  # Clean no-match.
         if rc != 0:
-            graph._dir_scan_cache[cache_key] = None
             return None
         for entry in stdout.decode("utf-8", errors="surrogateescape").split("\0")[:-1]:
             if ":" in entry:
@@ -482,9 +535,7 @@ def _scan_dir_imported_owners(
                     matched_files.add(rel)
 
     if not matched_files:
-        res = (frozenset(), False)
-        graph._dir_scan_cache[cache_key] = res
-        return res
+        return frozenset(), False
 
     blobs = _batch_read_git_blobs(repo_path, commit_sha, sorted(matched_files))
     found_owners: set[str] = set()
@@ -492,18 +543,15 @@ def _scan_dir_imported_owners(
     for rel in sorted(matched_files):
         raw = blobs.get(rel)
         if raw is None:
-            graph._dir_scan_cache[cache_key] = None
             return None
         owners, dyn = _ast_extract_source_imports(
-            raw, rel, graph.top_level_owners, check_dynamic=check_dynamic,
+            raw, rel, top_level_owners, check_dynamic=check_dynamic,
         )
         found_owners.update(o for o in owners if o != owner_to_ignore)
         if dyn:
             has_dynamic = True
 
-    res = (frozenset(found_owners), has_dynamic)
-    graph._dir_scan_cache[cache_key] = res
-    return res
+    return frozenset(found_owners), has_dynamic
 
 
 def _owner_for_path(path: str, graph: WorkspaceSourceGraph) -> str | None:
@@ -664,12 +712,12 @@ def compute_targeted_lane_inputs(
                 for dep_name in names | workspace_names:
                     if dep_name in graph.members_by_dist:
                         pending.append(graph.members_by_dist[dep_name])
+                    elif dep_name in graph.unknown_by_name:
+                        pending.extend(graph.unknown_by_name[dep_name])
                     elif dep_name in workspace_names:
-                        if graph.unknown_dist_members:
-                            pending.extend(graph.unknown_dist_members)
-                        else:
+                        # An explicit workspace source may have an unrelated import name.
+                        if not graph.unknown_dist_members:
                             return ()
-                    elif graph.unknown_dist_members:
                         pending.extend(graph.unknown_dist_members)
 
             src_dir = graph.member_src_roots.get(owner, owner)
