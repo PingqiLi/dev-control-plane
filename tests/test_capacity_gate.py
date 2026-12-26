@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from dcp.core.errors import ValidationError
+from dcp.core.errors import ConflictError, ValidationError
 from dcp.executors.capacity import CapacityRejected, HostBudget, HostCapacityGate
 
 
@@ -28,6 +30,7 @@ def _start_waiter(
     memory_mb: int,
     cancel_event: threading.Event | None = None,
     poll_interval: float = 0.05,
+    priority: int = 0,
     on_acquire: list[str] | None = None,
     order_lock: threading.Lock | None = None,
     hold_event: threading.Event | None = None,
@@ -43,6 +46,7 @@ def _start_waiter(
                 memory_mb=memory_mb,
                 cancel_event=cancel_event,
                 poll_interval=poll_interval,
+                priority=priority,
             )
             box["lease"] = lease
             box["waited"] = waited
@@ -65,6 +69,118 @@ def _start_waiter(
     th = threading.Thread(target=_run, daemon=True)
     th.start()
     return th, box
+
+
+def test_gate_closes_connections_and_sets_wal_only_at_startup(tmp_path, monkeypatch):
+    connect = sqlite3.connect
+    connections = []
+
+    def track_connection(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        connections.append((conn, statements))  # Keep GC from masking leaks.
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", track_connection)
+    gate = HostCapacityGate(tmp_path / "capacity.db", HostBudget("h", 1, 1024))
+    gate.acquire("one", owner="worker", cpu_cores=1, memory_mb=512)
+    with pytest.raises(ConflictError):
+        gate.acquire("two", owner="worker", cpu_cores=1, memory_mb=512)
+    assert gate.renew("one")
+    assert gate._active_usage() == (1, 512)
+    gate.release("one", cleanup_verified=True)
+    assert gate.clear_stale_leases() == 0
+    assert gate.summary()["active_leases"] == 0
+    gate.prune_released_leases()
+
+    assert len(connections) > 1
+    for index, (conn, sql) in enumerate(connections):
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+        pragmas = [s.lower().rstrip(";") for s in sql if s.lower().startswith("pragma")]
+        expected = ["pragma busy_timeout=30000", "pragma synchronous=normal"]
+        if index == 0:
+            expected.append("pragma journal_mode=wal")
+        assert pragmas == expected
+
+
+@pytest.mark.parametrize("clear_stale", [False, True])
+def test_contended_gate_wakes_before_default_poll(tmp_path, monkeypatch, clear_stale):
+    gate = HostCapacityGate(tmp_path / "capacity.db", HostBudget("h", 2, 1024))
+    gate.acquire("holder", owner="old", cpu_cores=2, memory_mb=1024)
+    acquired = threading.Event()
+    cancel = threading.Event()
+    wait = gate._wait_cond.wait
+    timeouts = []
+
+    def record_wait(timeout):
+        timeouts.append(timeout)
+        return wait(timeout)
+
+    monkeypatch.setattr(gate._wait_cond, "wait", record_wait)
+
+    def contend(worker):
+        for turn in range(4):
+            lease, _ = gate.acquire_blocking(
+                f"{worker}-{turn}", owner="new", cpu_cores=1, memory_mb=512, cancel_event=cancel
+            )
+            assert lease is not None
+            acquired.set()
+            try:
+                assert 1 <= gate.summary()["active_leases"] <= 2
+            finally:
+                gate.release(lease.lease_id, cleanup_verified=True)
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        futures = [pool.submit(contend, worker) for worker in range(16)]
+        try:
+            _wait_until(lambda: len(timeouts) >= 16)
+            assert set(timeouts) == {2.0}
+            if clear_stale:
+                assert gate.clear_stale_leases(owner_prefix="old") == 1
+            else:
+                gate.release("holder", cleanup_verified=True)
+            assert acquired.wait(timeout=1.0)
+            for future in futures:
+                future.result(timeout=10)
+        finally:
+            cancel.set()
+    assert gate.summary()["active_leases"] == 0
+
+
+@pytest.mark.parametrize(
+    ("aging", "passes", "expected"),
+    [
+        (60, 4, ["urgent-1", "urgent-2", "first", "second"]),
+        (60, 1, ["urgent-1", "first", "second", "urgent-2"]),
+        (0, 4, ["first", "second", "urgent-1", "urgent-2"]),
+    ],
+)
+def test_priority_fifo_and_bounded_bypasses(tmp_path, aging, passes, expected):
+    gate = HostCapacityGate(
+        tmp_path / "capacity.db",
+        HostBudget("h", 2, 1024, backfill_aging_seconds=aging, max_backfill_passes=passes),
+    )
+    # Only one slot becomes available, even though two waiters fit the total budget.
+    gate.acquire("background", owner="busy", cpu_cores=1, memory_mb=512)
+    gate.acquire("holder", owner="old", cpu_cores=1, memory_mb=512)
+    order = []
+    waiters = {}
+    for name, priority in [("first", 0), ("second", 0), ("urgent-1", 10), ("urgent-2", 10)]:
+        waiters[name] = _start_waiter(
+            gate, name, cpu_cores=1, memory_mb=512, priority=priority, on_acquire=order
+        )
+        _wait_until(lambda: len(gate._waiters) == len(waiters))
+
+    gate.release("holder", cleanup_verified=True)
+    for name in expected:
+        thread, box = waiters[name]
+        assert box["acquired"].wait(timeout=2), order
+        thread.join(timeout=2)
+        gate.release(name, cleanup_verified=True)
+    assert order == expected
+    gate.release("background", cleanup_verified=True)
 
 
 def test_small_lanes_backfill_past_blocked_large_head_without_exceeding_budget(tmp_path: Path) -> None:
@@ -231,7 +347,8 @@ def test_full_host_waiter_is_not_starved_by_continuous_small_arrivals(tmp_path: 
     assert gate.summary()["active_leases"] == 0
 
 
-def test_aging_window_triggers_reservation_even_with_zero_prior_bypasses(tmp_path: Path) -> None:
+@pytest.mark.parametrize("priority", [0, 10])
+def test_aging_window_triggers_reservation_even_with_zero_prior_bypasses(tmp_path: Path, priority: int) -> None:
     gate = HostCapacityGate(
         tmp_path / "capacity.sqlite3",
         HostBudget(
@@ -253,7 +370,8 @@ def test_aging_window_triggers_reservation_even_with_zero_prior_bypasses(tmp_pat
     time.sleep(0.15)
 
     small_th, small = _start_waiter(
-        gate, "late-small", cpu_cores=1.0, memory_mb=1024, on_acquire=order, order_lock=lock
+        gate, "late-small", cpu_cores=1.0, memory_mb=1024, on_acquire=order, order_lock=lock,
+        priority=priority,
     )
     _wait_until(lambda: len(gate._waiters) == 2)
     time.sleep(0.12)
@@ -268,6 +386,30 @@ def test_aging_window_triggers_reservation_even_with_zero_prior_bypasses(tmp_pat
     gate.release(small["lease"].lease_id, cleanup_verified=True)
 
     assert order == ["aged-head", "late-small"]
+
+
+def test_priority_backfill_can_use_slack_past_multiple_reservations(tmp_path: Path) -> None:
+    gate = HostCapacityGate(
+        tmp_path / "capacity.db", HostBudget("h", 10, 1024, backfill_aging_seconds=0)
+    )
+    gate.acquire("holder", owner="old", cpu_cores=5, memory_mb=128)
+    head_thread, head = _start_waiter(gate, "head", cpu_cores=8, memory_mb=128)
+    _wait_until(lambda: len(gate._waiters) == 1)
+    # Medium fits the live budget but cannot run alongside the reserved head.
+    medium_thread, medium = _start_waiter(gate, "medium", cpu_cores=4, memory_mb=128)
+    _wait_until(lambda: len(gate._waiters) == 2)
+    tiny_thread, tiny = _start_waiter(gate, "tiny", cpu_cores=2, memory_mb=128, priority=10)
+    assert tiny["acquired"].wait(timeout=2)
+    tiny_thread.join(timeout=2)
+    gate.release("holder", cleanup_verified=True)
+    assert head["acquired"].wait(timeout=2)
+    head_thread.join(timeout=2)
+    assert not medium["acquired"].is_set()
+    gate.release("tiny", cleanup_verified=True)
+    gate.release("head", cleanup_verified=True)
+    assert medium["acquired"].wait(timeout=2)
+    medium_thread.join(timeout=2)
+    gate.release("medium", cleanup_verified=True)
 
 
 def test_reserved_corunnable_backfills_collectively_respect_head_reservation(tmp_path: Path) -> None:

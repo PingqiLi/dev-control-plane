@@ -16,6 +16,8 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -80,11 +82,12 @@ class HostBudget:
     max_backfill_passes: int = 4
 
 
-@dataclass
+@dataclass(eq=False)
 class _Waiter:
     cpu_cores: float
     memory_mb: int
     enqueued_at: float
+    priority: int = 0
     backfill_passes: int = 0
     reserved_seq: int | None = None
 
@@ -140,6 +143,7 @@ class HostCapacityGate:
         self._seq: int = 0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS host_leases (
@@ -158,13 +162,13 @@ class HostCapacityGate:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=30000;")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)) as conn:
+            conn.execute("PRAGMA busy_timeout=30000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.row_factory = sqlite3.Row
+            yield conn
 
     def _check_disk_headroom(self) -> dict[str, int]:
         free_map: dict[str, int] = {}
@@ -322,31 +326,34 @@ class HostCapacityGate:
         now_mono: float,
         now_wall: float,
     ) -> tuple[int, _Waiter] | None:
-        """Select the first waiter in queue order that fits live budget without starving reserved heads."""
+        """Select by priority, breaking ties and accounting for bypasses in arrival order."""
         self._prune_backfill_leases(now_wall)
         max_cpu = float(self.budget.max_cpu_cores)
         max_mem = int(self.budget.max_memory_mb)
         aging = float(self.budget.backfill_aging_seconds)
         max_passes = int(self.budget.max_backfill_passes)
 
+        def reserve_if_due(waiter: _Waiter) -> int | None:
+            if waiter.reserved_seq is None and (
+                now_mono - waiter.enqueued_at >= aging or waiter.backfill_passes >= max_passes
+            ):
+                waiter.reserved_seq = self._seq
+            return waiter.reserved_seq
+
         waiters = list(self._waiters)
+        highest = max((w.priority for w in waiters), default=0)
+        candidates: list[tuple[int, _Waiter]] = []
         for idx, waiter in enumerate(waiters):
             if used_cpu + waiter.cpu_cores > max_cpu or used_mem + waiter.memory_mb > max_mem:
                 continue
-            if idx == 0:
-                return idx, waiter
             allowed = True
             for earlier in waiters[:idx]:
-                if earlier.reserved_seq is None and (
-                    (now_mono - earlier.enqueued_at) >= aging
-                    or earlier.backfill_passes >= max_passes
-                ):
-                    earlier.reserved_seq = self._seq
-                if earlier.reserved_seq is not None:
+                reserved_seq = reserve_if_due(earlier)
+                if reserved_seq is not None:
                     bf_cpu = 0.0
                     bf_mem = 0
                     for rec in self._backfill_leases.values():
-                        if rec.admitted_seq > earlier.reserved_seq:
+                        if rec.admitted_seq > reserved_seq:
                             bf_cpu += rec.cpu_cores
                             bf_mem += rec.memory_mb
                     if (
@@ -356,8 +363,12 @@ class HostCapacityGate:
                         allowed = False
                         break
             if allowed:
-                return idx, waiter
-        return None
+                candidates.append((idx, waiter))
+                # A runnable reservation stops priority jumps. Blocked reservations
+                # still allow later requests that fit alongside them.
+                if waiter.priority == highest or reserve_if_due(waiter) is not None:
+                    break
+        return min(candidates, key=lambda item: (-item[1].priority, item[0]), default=None)
 
     def _record_backfill(self, idx: int, lease: HostLease) -> None:
         self._seq += 1
@@ -383,10 +394,12 @@ class HostCapacityGate:
         memory_mb: int,
         lease_seconds: float = 300.0,
         cancel_event: threading.Event | None = None,
-        poll_interval: float = 0.25,
+        poll_interval: float = 2.0,
+        priority: int = 0,
     ) -> tuple[HostLease | None, float]:
         """Bounded-backfill atomic admission wait with anti-starvation head reservation.
 
+        Higher priorities go first within this gate, subject to earlier waiters' reservations.
         Rejects requests exceeding the host's total budget instead of silently granting an under-booked lease.
         """
         req_cpu = float(cpu_cores)
@@ -402,7 +415,7 @@ class HostCapacityGate:
                 f"requested memory_mb ({req_mem}) exceeds host budget ({self.budget.max_memory_mb})"
             )
         t0 = time.monotonic()
-        waiter = _Waiter(cpu_cores=req_cpu, memory_mb=req_mem, enqueued_at=t0)
+        waiter = _Waiter(cpu_cores=req_cpu, memory_mb=req_mem, enqueued_at=t0, priority=priority)
         with self._wait_cond:
             self._waiters.append(waiter)
             try:
