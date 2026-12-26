@@ -27,6 +27,17 @@ from dcp.pipeline import CheckCommand, RunSpec
 
 
 def _rss_mb() -> float:
+    # Linux ru_maxrss can include the launcher's high-water mark across exec.
+    # VmHWM belongs to this process image, including the entire benchmark.
+    if sys.platform == "linux":
+        try:
+            lines = Path("/proc/self/status").read_text(errors="replace").splitlines()
+        except OSError:
+            lines = ()
+        for line in lines:
+            match line.split():
+                case ["VmHWM:", amount, "kB"] if amount.isdecimal() and int(amount) > 0:
+                    return int(amount) / 1024.0
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return usage / (1024 * 1024) if sys.platform == "darwin" else usage / 1024.0
 
