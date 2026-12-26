@@ -19,7 +19,10 @@ import json
 import logging
 import re
 import shutil
+import time
+import uuid
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -27,12 +30,12 @@ from typing import Any
 from ..core.cas import ContentStore
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
 from ..core.db import StateDB
-from ..core.errors import ValidationError
+from ..core.errors import ConflictError, ValidationError
 from ..core.schema import DEFAULT_JSON_MAX_BYTES, loads_strict_json
 from ..core.test_events import parse_pytest_events_dir
 from ..executors.pytest_events_runtime import is_pytest_command
 from .targeted_rerun import rewrite_command_for_targeted_nodeids, validate_targeted_nodeids
-from .verification_summary import unpack_summary
+from .verification_summary import pack_summary, unpack_summary
 
 _LOG = logging.getLogger(__name__)
 
@@ -247,6 +250,87 @@ def cleanup_live_events_runs(run_dirs: Iterable[Path]) -> None:
                 shutil.rmtree(path, ignore_errors=True)
         except OSError:
             _LOG.warning("Failed to remove harvested live-events dir %s", path, exc_info=True)
+
+
+def settle_interrupted_runs(db, workspaces, dead_runs, *, now, prune_orphans=False):
+    """Stage checkpoints before the write lock and remove live streams only after commit."""
+    interrupted = []
+    orphan_attempt = (
+        "owner_type = 'verification_attempt' AND owner_id NOT IN ("
+        "SELECT project_id || ':' || run_id FROM verification_runs WHERE status = 'running')"
+    )
+    if not dead_runs:
+        with db.read() as conn:
+            if not prune_orphans or not conn.execute(f"SELECT 1 FROM cas_pins WHERE {orphan_attempt} LIMIT 1").fetchone():
+                return []
+    harvested_live_dirs: list[Path] = []
+    with ExitStack() as publications:
+        reconciled = []
+        for pid, rid, summary, error_code in dead_runs:
+            updated = {**summary, "status": "failed", "error": error_code, "finished_at": now, "reconciled_at": now}
+            if summary.get("error"):
+                updated["lane_reuse_blocked"] = True
+            owner = uuid.uuid4().hex
+            writer = publications.enter_context(db.publication_scope(owner))
+            checkpoints, cp_digests, live_dir = harvest_run_live_events(
+                workspaces, rid, summary, error_code=error_code, cas=writer,
+            )
+            if checkpoints:
+                updated["resume_checkpoints"] = checkpoints
+            text, parts = pack_summary(updated, writer)
+            reconciled.append((pid, rid, text, owner, (*parts, *cp_digests), cp_digests, live_dir))
+        with db.write() as conn:
+            for pid, rid, summary_json, owner, pub_digests, cp_digests, live_dir in reconciled:
+                if pub_digests:
+                    db.transfer_publication(conn, owner, pub_digests)
+                # A step can fail or a user can request cancellation between
+                # classification and settlement. Keep the veto in the hot row.
+                res = conn.execute(
+                    "UPDATE verification_runs SET status='failed', summary_json=CASE "
+                    "WHEN json_extract(summary_json,'$.lane_reuse_blocked') OR EXISTS ("
+                    "SELECT 1 FROM operations o WHERE o.project_id=verification_runs.project_id "
+                    "AND o.aggregate_key=verification_runs.aggregate_key AND o.state='cancel_requested') "
+                    "THEN json_set(?,'$.lane_reuse_blocked',1) ELSE ? END, updated_at=? "
+                    "WHERE project_id = ? AND run_id = ? AND status = 'running'",
+                    (summary_json, summary_json, now, pid, rid),
+                )
+                if res.rowcount > 0:
+                    interrupted.append(rid)
+                    if cp_digests:
+                        db.pin_cas(conn, "verification_run", f"{pid}:{rid}", cp_digests, now=now)
+                    if live_dir is not None:
+                        harvested_live_dirs.append(live_dir)
+                    if not prune_orphans:
+                        conn.execute("DELETE FROM cas_pins WHERE owner_type='verification_attempt' AND owner_id=?",
+                                     (f"{pid}:{rid}",))
+            if prune_orphans:
+                conn.execute(f"DELETE FROM cas_pins WHERE {orphan_attempt}")
+    cleanup_live_events_runs(harvested_live_dirs)
+    return interrupted
+
+
+def failed_before_interrupt(step: StepResult) -> bool:
+    """An interrupted pytest process can already have reported a real failure."""
+    if not step.cancelled:
+        return not step.passed
+    counts = step.test_summary or {}
+    return bool(step.timed_out or step.oom_killed or any(
+        counts.get(key) for key in ("failed", "collect_errors", "worker_crashes")
+    ))
+
+
+def settle_maintenance_interrupted_run(
+    db, workspaces, project_id, run_id, *, initial_summary, result: VerificationResult, now=None,
+) -> VerificationResult:
+    """Keep the original plan and its completed lanes, excluding cancelled step results."""
+    ts = time.time() if now is None else now + result.duration_seconds
+    error = "interrupted_by_restart"
+    # Also cover injected executors that do not publish incremental step callbacks.
+    if result.status == "uncertain" or any(failed_before_interrupt(step) for step in result.steps):
+        initial_summary = {**initial_summary, "lane_reuse_blocked": 1}
+    if not settle_interrupted_runs(db, workspaces, [(project_id, run_id, initial_summary, error)], now=ts):
+        raise ConflictError(f"verification attempt {run_id} is no longer running")
+    return replace(result, status="failed", steps=(), evidence_cas_sha256=None, error=error)
 
 
 def _is_clean_restart_interruption(row_status: str, summary: dict[str, Any], plan_digest: str) -> bool:

@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -33,10 +33,10 @@ from ..core.test_failures import ingest_verification_result, load_step_event_pay
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
 from .checkpoint_resume import (
-    cleanup_live_events_runs,
     finalize_resumed_result,
-    harvest_run_live_events,
     plan_checkpoint_resume,
+    settle_interrupted_runs,
+    settle_maintenance_interrupted_run,
 )
 from .targeted_rerun import apply_targeted_nodeids_to_run_spec
 from .verification_reuse import build_lane_callback, ci_rows, clean_interruption, record_lane
@@ -128,7 +128,9 @@ class VerificationService:
         github_executor: GitHubActionsExecutor | None = None,
         capacity_gate=None,
         stale_running_seconds: float = 3600.0,
+        maintenance_requeue: Callable[[], bool] | None = None,
     ) -> None:
+        self._maintenance_requeue = maintenance_requeue
         self.capacity_gate = capacity_gate
         self.db = db
         self.workspaces = workspaces
@@ -352,6 +354,7 @@ class VerificationService:
         return build_lane_callback(
             self.db, spec=spec, plan=plan, digest=digest, run_id=run_id,
             tree_shas=tree_shas, lane_key_fn=self._lane_key, now=now, resume_plan=resume_plan,
+            maintenance_requeue=self._maintenance_requeue,
         )
 
     def _pin_attempt(self, pid: str, rid: str, digests: list[str]) -> None:
@@ -580,6 +583,14 @@ class VerificationService:
                     ) if mode not in ("precheck", "targeted_rerun") else None,
                     capacity_priority=capacity_priority,
                 )
+                if (cancel_event is not None and cancel_event.is_set()
+                        and self._maintenance_requeue and self._maintenance_requeue()
+                        and (result.status != "passed" or any(step.cancelled for step in result.steps))):
+                    return settle_maintenance_interrupted_run(
+                        self.db, self.workspaces, spec.project_id, run_id,
+                        initial_summary={**initial_summary, "maintenance_operation_id": operation_id},
+                        result=result, now=now,
+                    )
                 result, resumed_checkpoints, extra_pins = finalize_resumed_result(
                     result, resolved_spec, resume_plan, cas=self.db.cas,
                     pin_digests=lambda refs: self._pin_attempt(spec.project_id, run_id, refs),
@@ -1112,53 +1123,7 @@ class VerificationService:
             managed_containers=managed_containers,
             now=ts,
         )
-        interrupted: list[str] = []
-        orphan_attempt = (
-            "owner_type = 'verification_attempt' AND owner_id NOT IN ("
-            "SELECT project_id || ':' || run_id FROM verification_runs WHERE status = 'running')"
-        )
-        with self.db.read() as conn:
-            has_orphans = conn.execute(f"SELECT 1 FROM cas_pins WHERE {orphan_attempt} LIMIT 1").fetchone()
-        if dead_runs or has_orphans:
-            harvested_live_dirs: list[Path] = []
-            with ExitStack() as publications:
-                reconciled = []
-                for pid, rid, summary, error_code in dead_runs:
-                    updated = {**summary, "status": "failed", "error": error_code, "finished_at": ts, "reconciled_at": ts}
-                    if summary.get("error"):
-                        updated["lane_reuse_blocked"] = True
-                    owner = uuid.uuid4().hex
-                    writer = publications.enter_context(self.db.publication_scope(owner))
-                    checkpoints, cp_digests, live_dir = harvest_run_live_events(
-                        self.workspaces, rid, summary, error_code=error_code, cas=writer,
-                    )
-                    if checkpoints:
-                        updated["resume_checkpoints"] = checkpoints
-                    text, parts = pack_summary(updated, writer)
-                    reconciled.append((pid, rid, text, owner, (*parts, *cp_digests), cp_digests, live_dir))
-                with self.db.write() as conn:
-                    for pid, rid, summary_json, owner, pub_digests, cp_digests, live_dir in reconciled:
-                        if pub_digests:
-                            self.db.transfer_publication(conn, owner, pub_digests)
-                        # A step can fail or a user can request cancellation between
-                        # classification and settlement. Keep the veto in the hot row.
-                        res = conn.execute(
-                            "UPDATE verification_runs SET status='failed', summary_json=CASE "
-                            "WHEN json_extract(summary_json,'$.lane_reuse_blocked') OR EXISTS ("
-                            "SELECT 1 FROM operations o WHERE o.project_id=verification_runs.project_id "
-                            "AND o.aggregate_key=verification_runs.aggregate_key AND o.state='cancel_requested') "
-                            "THEN json_set(?,'$.lane_reuse_blocked',1) ELSE ? END, updated_at=? "
-                            "WHERE project_id = ? AND run_id = ? AND status = 'running'",
-                            (summary_json, summary_json, ts, pid, rid),
-                        )
-                        if res.rowcount > 0:
-                            interrupted.append(rid)
-                            if cp_digests:
-                                self.db.pin_cas(conn, "verification_run", f"{pid}:{rid}", cp_digests, now=ts)
-                            if live_dir is not None:
-                                harvested_live_dirs.append(live_dir)
-                    conn.execute(f"DELETE FROM cas_pins WHERE {orphan_attempt}")
-            cleanup_live_events_runs(harvested_live_dirs)
+        interrupted = settle_interrupted_runs(self.db, self.workspaces, dead_runs, now=ts, prune_orphans=True)
         return {
             "active_run_ids": sorted(active_run_ids),
             "interrupted_run_ids": sorted(interrupted),

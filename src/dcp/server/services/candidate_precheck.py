@@ -64,6 +64,6 @@ def finish_verification(app, spec, plugin, op, cancel, prefix):
             spec, plugin, aggregate_key=op.aggregate_key, commit_sha=payload["commit_sha"],
             changed_files=tuple(payload.get("changed_files", ())),
             mode="full" if payload.get("mode") == "full" else "targeted",
-            allow_reuse=bool(payload.get("allow_reuse", True)), cancel_event=cancel,
+            allow_reuse=bool(payload.get("allow_reuse", True)), cancel_event=cancel, operation_id=op.operation_id,
             **({"review_prefix": prefix, "base": payload["authoritative_base_sha"]} if prefix else {}),
         )

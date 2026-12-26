@@ -10,7 +10,7 @@ from ..core.errors import ConflictError, ControlPlaneError
 class SettledOperation(NamedTuple):
     """The delivery transaction has already published this operation result."""
     outcome: str
-    result: dict
+    result: dict | None
     error: str | None
 
 

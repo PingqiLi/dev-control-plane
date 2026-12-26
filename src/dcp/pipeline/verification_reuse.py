@@ -4,7 +4,7 @@ import time
 
 from ..core.contracts import StepResult
 from ..core.schema import canonical_text, loads_strict_json
-from .checkpoint_resume import resumed_step_events_ok
+from .checkpoint_resume import failed_before_interrupt, resumed_step_events_ok
 from .verification_summary import unpack_summary
 
 
@@ -59,12 +59,17 @@ def record_lane(conn, key, run_id, commit_sha, step, now):
         )
 
 
-def build_lane_callback(db, *, spec, plan, digest, run_id, tree_shas, lane_key_fn, now, resume_plan=None):
+def build_lane_callback(db, *, spec, plan, digest, run_id, tree_shas, lane_key_fn, now,
+                        resume_plan=None, maintenance_requeue=None):
     commands = {cmd.name: cmd for cmd in plan.commands}
     resumed_lanes = resume_plan.resumed_lanes if resume_plan is not None else {}
 
     def completed(step: StepResult) -> None:
         if step.cached:
+            return
+        # Maintenance stops a lane without invalidating the work already done.
+        # The settlement transaction still checks the durable user cancellation.
+        if step.cancelled and maintenance_requeue and maintenance_requeue() and not failed_before_interrupt(step):
             return
         if lp := resumed_lanes.get(step.name):
             if step.passed and resumed_step_events_ok(step):

@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -253,6 +253,7 @@ class WorkspaceManager:
         *,
         allowed_repo_roots: tuple[Path, ...] = (),
         warm_pool_size: int = 2,
+        preserve_live_events: Callable[[], bool] | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.allowed_repo_roots = allowed_repo_roots
@@ -262,6 +263,7 @@ class WorkspaceManager:
         self.caches_dir = self.root / "shared-caches"
         self.runs_dir = self.root / "ephemeral-runs"
         self.warm_dir = self.root / "warm-worktrees"
+        self.preserve_live_events = preserve_live_events
         self.live_events_root = self.root / "live-events"
         for d in (
             self.mirrors_dir,
@@ -287,6 +289,9 @@ class WorkspaceManager:
         self._prepared_caches: dict[tuple[Path, str], tuple[int, int]] = {}
         self._cache_prep_locks: dict[Path, threading.Lock] = {}
         self._owner_id = self._ensure_owner_id()
+
+    def should_preserve_live_events(self) -> bool:
+        return self.preserve_live_events is not None and self.preserve_live_events()
 
     def _ensure_owner_id(self) -> str:
         """Persist a stable owner ID in `self.root` so restarts safely scope orphan container recovery."""

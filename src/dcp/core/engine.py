@@ -626,6 +626,35 @@ class OperationEngine:
             reconcile_path_hold(conn, operation, operation.updated_at)
         return operation
 
+    def requeue_for_maintenance(
+        self, project_id: str, operation_id: str, claim_token: str, *, now: float | None = None,
+    ) -> OperationRecord | None:
+        """Release a running claim only while no merge or cancellation has been recorded."""
+        ts = time.time() if now is None else now
+        with self.db.write() as conn:
+            if conn.execute(
+                "SELECT 1 FROM merge_intents WHERE project_id=? AND intent_id=?",
+                (project_id, f"mi:{operation_id}"),
+            ).fetchone():
+                return None
+            cur = conn.execute(
+                "UPDATE operations SET state='queued', version=version+1, "
+                "claim_token=NULL, worker_id=NULL, lease_until=NULL, error=NULL, updated_at=? "
+                "WHERE project_id=? AND operation_id=? AND claim_token=? "
+                "AND state='running' AND cancel_requested=0",
+                (ts, project_id, operation_id, claim_token),
+            )
+            if not cur.rowcount:
+                return None
+            conn.execute(
+                "UPDATE execution_attempts SET state='cancelled', ended_at=?, error='requeued_for_maintenance' "
+                "WHERE claim_token=?", (ts, claim_token),
+            )
+            row = conn.execute(
+                "SELECT * FROM operations WHERE project_id=? AND operation_id=?", (project_id, operation_id),
+            ).fetchone()
+            return self._reconcile_operation(conn, row)
+
     def finish(
         self,
         project_id: str,
@@ -768,6 +797,15 @@ class OperationEngine:
                     "authority_json = ?, version = version + 1, updated_at = ? "
                     "WHERE project_id = ? AND operation_id = ?",
                     (canonical_text(auth), ts, project_id, operation_id),
+                )
+            if state in ("running", "queued") and row["kind"] in ("verify", "deliver"):
+                # The checkpoint transaction may have committed just before the
+                # cancel request. Veto only this operation's interrupted evidence.
+                conn.execute(
+                    "UPDATE verification_runs SET summary_json=json_set(summary_json,'$.lane_reuse_blocked',1) "
+                    "WHERE project_id=? AND aggregate_key=? AND status='failed' "
+                    "AND json_valid(summary_json) AND json_extract(summary_json,'$.maintenance_operation_id')=?",
+                    (project_id, row["aggregate_key"], operation_id),
                 )
             updated = conn.execute(
                 "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",

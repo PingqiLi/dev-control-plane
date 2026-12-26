@@ -10,7 +10,8 @@ def pack_summary(summary, cas):
     parts = [{"cas_sha256": cas.put_bytes(raw[i:i + cas.max_object_bytes].encode("ascii")).sha256}
              for i in range(0, len(raw), cas.max_object_bytes)]
     hot = {key: summary[key] for key in ("plan_digest", "mode", "status", "duration_seconds",
-                                         "fail_fast", "workspace_bytes_written") if key in summary}
+                                         "fail_fast", "workspace_bytes_written", "maintenance_operation_id",
+                                         "lane_reuse_blocked") if key in summary}
     steps = summary.get("steps", [])
     hot.update(step_count=len(steps), summary_parts=parts, steps=[
         {"name": str(step.get("name", ""))[:120], "exit_code": step.get("exit_code"),

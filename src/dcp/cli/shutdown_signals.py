@@ -12,15 +12,18 @@ def shutdown_signals(lifecycle, *, server=None):
     reader, writer = os.pipe()
     os.set_blocking(writer, False)
 
-    def request_stop(_signum, _frame):
+    def request_stop(signum, _frame):
         try:
-            os.write(writer, b"x")
+            os.write(writer, b"r" if signum == getattr(signal, "SIGUSR2", None) else b"x")
         except BlockingIOError:
             pass  # A shutdown request is already pending.
 
     def watch():
-        if os.read(reader, 1):
-            lifecycle.begin()
+        if request := os.read(reader, 1):
+            if request == b"r":
+                lifecycle.begin(timeout=30.0, requeue_pre_merge=True)
+            else:
+                lifecycle.begin()
             if server is not None:
                 server.stop_accepting()
 
@@ -30,6 +33,8 @@ def shutdown_signals(lifecycle, *, server=None):
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous[signum] = signal.signal(signum, request_stop)
+        if hasattr(signal, "SIGUSR2"):
+            previous[signal.SIGUSR2] = signal.signal(signal.SIGUSR2, request_stop)
         yield
     finally:
         for signum, handler in previous.items():

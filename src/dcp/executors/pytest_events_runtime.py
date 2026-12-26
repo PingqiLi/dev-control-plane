@@ -14,7 +14,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..core.cas import ContentStore
 from ..core.contracts import CheckCommand
@@ -83,6 +83,7 @@ class PytestEventCapture:
         *,
         parent_dir: Path | None = None,
         event_root: Path | None = None,
+        preserve_on_cancel: Callable[[], bool] | None = None,
     ) -> None:
         self.cmd = cmd
         self.enabled = is_pytest_command(cmd)
@@ -90,6 +91,8 @@ class PytestEventCapture:
         self._event_root = Path(event_root) if event_root is not None else None
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
         self._lock_fh: Any = None
+        self._preserve_on_cancel = preserve_on_cancel
+        self._preserve_live_dir = False
         self.plugin_dir: Path | None = None
         self.events_dir: Path | None = None
 
@@ -169,7 +172,7 @@ class PytestEventCapture:
             except OSError:
                 pass
             self._lock_fh = None
-        if self._event_root is not None and self.enabled:
+        if self._event_root is not None and self.enabled and not self._preserve_live_dir:
             shutil.rmtree(self._event_root, ignore_errors=True)
             try:
                 self._event_root.parent.rmdir()
@@ -225,6 +228,8 @@ class PytestEventCapture:
         """Parse captured events after process/container termination and store redacted payload in CAS."""
         if not self.enabled or self.events_dir is None:
             return None, None, 0
+        if cancelled and self._preserve_on_cancel and self._preserve_on_cancel():
+            self._preserve_live_dir = True
         summary, cas_payload = parse_pytest_events_dir(
             self.events_dir,
             step_name=self.cmd.name,

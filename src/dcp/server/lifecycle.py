@@ -14,6 +14,10 @@ class ShutdownController:
         self.stopping = threading.Event()
         self._changed = threading.Condition()
         self._cancel_events: set[threading.Event] = set()
+        self.requeue_pre_merge = threading.Event()
+        self._tracked_ops: dict[str, tuple[threading.Event, str]] = {}
+        self._commit_phase_claims: set[str] = set()
+        self._requeue_signalled: set[str] = set()
         self._active = 0
         self._deadline = None
         self._drain_deadline = None
@@ -85,7 +89,44 @@ class ShutdownController:
                     self._cancel_events.discard(event)
             self.finished()
 
-    def begin(self, timeout: float = 10.0) -> float:
+    @contextmanager
+    def track_operation(self, claim_token: str | None, cancel_event: threading.Event, *, kind: str) -> Iterator[None]:
+        if not claim_token:
+            yield
+            return
+        with self._changed:
+            self._tracked_ops[claim_token] = (cancel_event, kind)
+            interrupt = self.requeue_pre_merge.is_set() and claim_token not in self._commit_phase_claims
+            if interrupt:
+                self._requeue_signalled.add(claim_token)
+        try:
+            if interrupt:
+                cancel_event.set()
+            yield
+        finally:
+            with self._changed:
+                self._tracked_ops.pop(claim_token, None)
+                self._commit_phase_claims.discard(claim_token)
+                self._requeue_signalled.discard(claim_token)
+
+    def enter_commit_phase(self, claim_token: str | None) -> bool:
+        """Serialize the last pre-merge check with the shutdown decision."""
+        with self._changed:
+            if self.requeue_pre_merge.is_set() or claim_token in self._requeue_signalled:
+                return False
+            if claim_token:
+                self._commit_phase_claims.add(claim_token)
+            return True
+
+    def is_requeue_signalled(self, claim_token: str | None) -> bool:
+        with self._changed:
+            return claim_token in self._requeue_signalled
+
+    def in_commit_phase(self, claim_token: str | None) -> bool:
+        with self._changed:
+            return claim_token in self._commit_phase_claims
+
+    def begin(self, timeout: float = 10.0, *, requeue_pre_merge: bool = False) -> float:
         with self._changed:
             if self._deadline is not None:
                 return self._deadline
@@ -93,7 +134,13 @@ class ShutdownController:
             self._deadline = time.monotonic() + budget
             self._drain_deadline = self._deadline - min(2.0, budget * 0.25)
             self.stopping.set()
-            events = tuple(self._cancel_events)
+            events = self._cancel_events.copy()
+            if requeue_pre_merge:
+                self.requeue_pre_merge.set()
+                for claim, (event, _) in self._tracked_ops.items():
+                    if claim not in self._commit_phase_claims:
+                        self._requeue_signalled.add(claim)
+                        events.add(event)
         for event in events:
             event.set()
         return self._deadline

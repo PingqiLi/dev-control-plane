@@ -117,6 +117,7 @@ class ControlPlaneApp(
         self.shadow_reviews = ShadowReviews(db)
         install_board_revisions(db)
         self.workspaces = workspaces or WorkspaceManager(db.path.parent / "workspaces")
+        self.workspaces.preserve_live_events = self.lifecycle.requeue_pre_merge.is_set
         self.plugins = plugins or default_registry()
         self.auth = auth
         self.webhook_secrets = dict(webhook_secrets or {})
@@ -137,7 +138,10 @@ class ControlPlaneApp(
             limits=docker_limits,
             capacity_gate=capacity_gate,
         )
-        self.verifier = VerificationService(db, self.workspaces, docker_executor=docker_exec, capacity_gate=capacity_gate)
+        self.verifier = VerificationService(
+            db, self.workspaces, docker_executor=docker_exec, capacity_gate=capacity_gate,
+            maintenance_requeue=self.lifecycle.requeue_pre_merge.is_set,
+        )
         self.test_failures = TestFailureStore(db)
         self.wakes = WakeOutbox(db)
         self.notifications = OperatorNotificationOutbox(db)
@@ -581,8 +585,9 @@ class ControlPlaneApp(
             "plugins": self.plugins.list_names(),
             "storage": self._cached_storage_metrics(wait=False),
         }
+        body["service"] = {**(self.service_info or {}), "maintenance_requeue": True}
         if self.service_info:
-            body["service"] = {**self.service_info, "standalone_worker": has_standalone_worker(self.db.path)}
+            body["service"]["standalone_worker"] = has_standalone_worker(self.db.path)
         if self.capacity_gate is not None:
             body["capacity"] = self._cached_capacity or {}
         return HttpResponse(200, body)

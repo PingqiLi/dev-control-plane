@@ -88,6 +88,7 @@ from ..pipeline.milestone_views import evaluate_task_acceptance_rule
 from ..plugins.protocol import requires_candidate_validation, validate_post_merge
 from ..providers import MergeOutcomeUnknown
 from ..providers.github import validate_pr_target
+from .maintenance_requeue import requeue_interrupted, track_claim
 from .land_recovery import (
     SettledOperation, expire_operation_leases, recover_interrupted_land as _recover_interrupted_land, save_settlement_copy,
 )
@@ -2150,7 +2151,7 @@ class WorkerPool(WorkerMaintenance):
         self._started_at = time.monotonic()
 
     def _run_with_heartbeat(self, op: OperationRecord) -> tuple[str, Any, str | None]:
-        with self.app.lifecycle.cancellation(cancel_on_stop=op.kind == "verify") as cancel_event:
+        with track_claim(self.app.lifecycle, op) as cancel_event:
             rid = op.authority.get("request_id") or op.operation_id
             fields = {"request_id": rid, "operation_id": op.operation_id, "project_id": op.project_id}
             if op.kind == "deliver":
@@ -2182,10 +2183,7 @@ class WorkerPool(WorkerMaintenance):
                     return
                 try:
                     _, cancelled = self.app.ops.renew_lease(
-                        op.project_id,
-                        op.operation_id,
-                        op.claim_token or "",
-                        lease_seconds=self.lease_seconds,
+                        op.project_id, op.operation_id, op.claim_token or "", lease_seconds=self.lease_seconds,
                     )
                     if cancelled:
                         cancel_event.set()
@@ -2208,6 +2206,8 @@ class WorkerPool(WorkerMaintenance):
                                                                   "request_id": request_id.get()})
                 completion = ("failed", None, f"{type(exc).__name__}: {exc}")
             if not isinstance(completion, SettledOperation):
+                if queued := requeue_interrupted(self.app, op):
+                    return queued
                 self._finish_operation(op, *completion)
             return completion
         finally:
@@ -2356,6 +2356,8 @@ class WorkerPool(WorkerMaintenance):
     def _interrupt_deliveries(self, unfinished):
         for op, cancel in unfinished:
             try:
+                if requeue_interrupted(self.app, op):
+                    continue
                 settled = self.app.ops.finish(
                     op.project_id, op.operation_id, op.claim_token, outcome="uncertain", error="shutdown_deadline_expired",
                 )

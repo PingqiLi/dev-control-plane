@@ -221,6 +221,10 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                     if app.projects.get(op.project_id).spec != spec:
                         yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
                         return
+                lifecycle = getattr(app, "lifecycle", None)
+                if lifecycle is not None and not lifecycle.enter_commit_phase(getattr(op, "claim_token", None)):
+                    yield ("cancelled", {"delivered": False}, "requeued_for_maintenance")
+                    return
                 yield None
                 return
         yield _stop(payload, live, "base_branch_moved", "base branch moved repeatedly", base_branch_moved=True)

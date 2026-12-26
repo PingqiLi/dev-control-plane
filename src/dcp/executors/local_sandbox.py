@@ -121,7 +121,9 @@ class LocalSandboxExecutor:
                 if run_id and hasattr(self.workspaces, "live_events_dir")
                 else None
             )
-            ev_cap = stack.enter_context(PytestEventCapture(cmd, event_root=ev_root))
+            ev_cap = stack.enter_context(PytestEventCapture(
+                cmd, event_root=ev_root, preserve_on_cancel=self.workspaces.should_preserve_live_events,
+            ))
             ev_cap.apply_local_env(env)
             proc = subprocess.Popen(
                 list(cmd.argv),

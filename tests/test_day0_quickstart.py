@@ -398,7 +398,9 @@ def test_up_foreground_wires_serve_without_socket(clean, capsys, monkeypatch):
     def server(app, host, port, access_logger):
         def serve_forever(poll_interval):
             service = live_service(db)
-            assert app.dispatch("GET", "/health").body["service"] == {**service, "standalone_worker": False}
+            assert app.dispatch("GET", "/health").body["service"] == {
+                **service, "standalone_worker": False, "maintenance_requeue": True,
+            }
             assert service["url"] == "http://127.0.0.1:8780" and service["workers"] == 4
         return SimpleNamespace(
             server_port=port,
