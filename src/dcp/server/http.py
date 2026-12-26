@@ -255,7 +255,7 @@ def create_http_server(
                 self.send_header("Content-Encoding", "gzip")
                 if "vary" not in extra_lower:
                     self.send_header("Vary", "Accept-Encoding")
-            if resp.status != 304:
+            if resp.status != 304 and not (head_only and not data):
                 self.send_header("Content-Length", str(len(data)))
             if "cache-control" not in extra_lower:
                 self.send_header("Cache-Control", "no-store")

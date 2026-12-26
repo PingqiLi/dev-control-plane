@@ -160,9 +160,9 @@ class ControlPlaneApp(
             Route("HEAD", re.compile(r"^/health$"), self._handle_health),
             # Readable TaskBoard Web UI + portal navigation routes
             Route("GET", re.compile(r"^/$"), self._handle_ui_board),
-            Route("HEAD", re.compile(r"^/$"), self._handle_ui_board),
+            Route("HEAD", re.compile(r"^/$"), self._handle_ui_board_head),
             Route("GET", re.compile(r"^/ui/?$"), self._handle_ui_board),
-            Route("HEAD", re.compile(r"^/ui/?$"), self._handle_ui_board),
+            Route("HEAD", re.compile(r"^/ui/?$"), self._handle_ui_board_head),
             Route("GET", re.compile(r"^/ui/system$"), self._handle_system_page),
             Route("HEAD", re.compile(r"^/ui/system$"), self._handle_system_page),
             Route("GET", re.compile(r"^/v1/system/overview$"), self._handle_system_overview),
@@ -170,7 +170,7 @@ class ControlPlaneApp(
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/settings/explain$"), self._handle_settings_explain),
             Route("POST", re.compile(r"^/v1/projects/(?P<pid>[^/]+)/settings/patch-preview$"), self._handle_settings_preview),
             Route("GET", re.compile(r"^/ui/projects/(?P<pid>[^/]+)$"), self._handle_ui_board),
-            Route("HEAD", re.compile(r"^/ui/projects/(?P<pid>[^/]+)$"), self._handle_ui_board),
+            Route("HEAD", re.compile(r"^/ui/projects/(?P<pid>[^/]+)$"), self._handle_ui_board_head),
             Route("GET", re.compile(r"^/app\.webmanifest$"), self._handle_ui_manifest),
             Route("HEAD", re.compile(r"^/app\.webmanifest$"), self._handle_ui_manifest),
             *(Route(method, re.compile(r"^/ui/assets/(?P<name>(?:app|dag|settings)\.(?:js|css)|theme\.js|(?:favicon|apple-touch-icon)\.png)$"),
@@ -463,6 +463,8 @@ class ControlPlaneApp(
             raise NotFoundError(f"route not found: {method} {path}")
         except ControlPlaneError as exc:
             if self._is_html_ui_path(path, hdrs) and method in ("GET", "HEAD"):
+                if method == "HEAD":
+                    return HttpResponse.html(exc.http_status, "", extra_headers={"Cache-Control": "no-store"})
                 return HttpResponse.html(
                     exc.http_status,
                     self.ui_renderer.render(

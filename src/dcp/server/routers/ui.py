@@ -257,6 +257,28 @@ class UiRouterMixin:
         result = self._compound_curate(pid, raw_body, actor)
         return HttpResponse(200, result, headers={"Cache-Control": "no-store"})
 
+    def _handle_ui_board_head(self, params, raw_body, headers, query) -> HttpResponse:
+        proxy_ok = self.proxy_access.enabled and bool(headers.get("x-dcp-proxy-user"))
+        requested_pid = params.get("pid")
+        if requested_pid:
+            if query.get("view") == "settings":
+                self._settings_auth(headers, requested_pid, "tasks:read", "projects:read")  # type: ignore[attr-defined]
+            elif self.auth is not None and not proxy_ok:
+                self._authenticate(headers, "projects:read", requested_pid)  # type: ignore[attr-defined]
+                self._authenticate(headers, "tasks:read", requested_pid)  # type: ignore[attr-defined]
+            self.projects.get(requested_pid)
+        elif self.auth is not None and not proxy_ok:
+            principal = self._authenticate(headers, "projects:read", None, allow_scoped_list=True)  # type: ignore[attr-defined]
+            first_pid = None
+            with self.db.read() as conn:
+                for (pid,) in conn.execute("SELECT project_id FROM projects ORDER BY project_id"):
+                    if "*" in principal.projects or pid in principal.projects:
+                        first_pid = str(pid)
+                        break
+            if first_pid is not None:
+                self._authenticate(headers, "tasks:read", first_pid)  # type: ignore[attr-defined]
+        return HttpResponse.html(200, "", extra_headers={"Cache-Control": "no-store"})
+
     def _handle_ui_board(self, params, raw_body, headers, query) -> HttpResponse:
         proxy_user = headers.get("x-dcp-proxy-user")
         requested_pid = params.get("pid")

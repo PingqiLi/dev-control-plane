@@ -437,7 +437,9 @@ def test_taskboard_ui_portal_navigation_xss_and_proxy_access_boundaries(tmp_path
         req = urllib.request.Request(f"http://127.0.0.1:{port}/", method="HEAD", headers=good_headers)
         with urllib.request.urlopen(req, timeout=5) as resp:
             assert resp.status == 200
-            assert int(resp.headers["Content-Length"]) > 1000
+            assert resp.headers["Content-Type"] == "text/html; charset=utf-8"
+            assert resp.headers["Cache-Control"] == "no-store"
+            assert resp.headers.get("Content-Length") is None
             assert resp.read() == b""
         icon = re.search(r'<link rel="icon"[^>]*href="([^"]+)"', html_text)
         assert icon
