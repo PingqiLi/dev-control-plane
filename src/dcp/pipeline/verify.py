@@ -382,12 +382,14 @@ class VerificationService:
         shared_venv_dir: Path | None,
         cancel_event: threading.Event | None,
         cached_steps: dict[str, StepResult],
+        capacity_priority: int = 0,
     ) -> VerificationResult:
         return dispatch_run_spec(
             run_id, run_spec, repo_slug=spec.repository_slug,
             executors={"local_sandbox": self.local_executor, "docker_host": self.docker_executor,
                        "github_actions": self.github_executor},
             cached_steps=cached_steps, shared_venv_dir=shared_venv_dir, cancel_event=cancel_event,
+            capacity_priority=capacity_priority,
             capacity_gate=self.capacity_gate, pin_digests=lambda refs: self._pin_attempt(spec.project_id, run_id, refs),
         )
 
@@ -446,6 +448,7 @@ class VerificationService:
         operation_id: str | None = None,
         base_sha: str | None = None,
         integration_tree_sha: str | None = None,
+        capacity_priority: int = 0,
         now: float | None = None,
     ) -> VerificationResult:
         resolved_spec = self.resolve_run_spec(spec, run_spec)
@@ -559,6 +562,7 @@ class VerificationService:
                     shared_venv_dir=shared_venv_dir,
                     cancel_event=cancel_event,
                     cached_steps=cached_steps,
+                    capacity_priority=capacity_priority,
                 )
 
                 if not allow_reuse and result.status != "passed" and mode not in ("precheck", "targeted_rerun"):

@@ -8,6 +8,7 @@ Designed for shared runner hosts (e.g., 62 GiB RAM / 0 swap / tight SSD scratch 
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 import shutil
@@ -23,6 +24,19 @@ from ..core.errors import ConflictError, UnavailableError, ValidationError
 
 
 _MEM_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgKMG]?)[bB]?\s*$")
+
+
+def acquire_capacity(gate, lease_id, *, capacity_priority: int = 0, **kwargs):
+    """Keep older gates compatible without retrying a possibly successful acquisition."""
+    acquire = gate.acquire_blocking
+    if capacity_priority:
+        try:
+            inspect.signature(acquire).bind_partial(priority=capacity_priority)
+        except (TypeError, ValueError):
+            pass
+        else:
+            kwargs["priority"] = capacity_priority
+    return acquire(lease_id, **kwargs)
 
 
 def parse_memory_mb(raw: str) -> int:

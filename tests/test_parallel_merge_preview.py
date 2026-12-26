@@ -282,7 +282,7 @@ def test_monorepo_integration_tree_stays_targeted_and_checks_combined_tree_fresh
 
     integration_commit = proof["verified_commit"]
     assert ("build", integration_commit, "targeted", ("src/pkg/alpha.py",)) in recorded_calls
-    assert ("exec", integration_commit, "targeted", False) in recorded_calls
+    assert ("exec", integration_commit, "targeted", True) in recorded_calls
 
     summary = _run_summary(app, proof["run_id"])
     assert summary["mode"] == "targeted"

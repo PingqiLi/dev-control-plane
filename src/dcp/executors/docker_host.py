@@ -43,7 +43,7 @@ from ..core.contracts import (
 )
 from ..core.errors import ValidationError
 from ..core.schema import check_docker_image, check_safe_relpath, check_slug
-from .capacity import CapacityRejected, CapacityUnavailable, HostCapacityGate, parse_cpus, parse_memory_mb
+from .capacity import CapacityRejected, CapacityUnavailable, HostCapacityGate, acquire_capacity, parse_cpus, parse_memory_mb
 from ._output import ProcessOutput
 from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
@@ -894,6 +894,7 @@ class DockerHostExecutor:
         source_dir: Path,
         shared_cache_dir: Path | None,
         cancel_event: threading.Event | None,
+        capacity_priority: int = 0,
     ) -> tuple[StepResult, int]:
         eff = self._effective_limits(cmd)
         eff_services = cmd.effective_services()
@@ -921,8 +922,8 @@ class DockerHostExecutor:
         lease_ttl = 300.0
         if self.capacity_gate is not None:
             cand_lease = f"lane:{run_id}:{idx}:{uuid.uuid4().hex[:8]}"
-            lease, queue_wait_seconds = self.capacity_gate.acquire_blocking(
-                cand_lease,
+            lease, queue_wait_seconds = acquire_capacity(
+                self.capacity_gate, cand_lease, capacity_priority=capacity_priority,
                 owner=f"{self.workspaces.owner_id}:{self.boot_epoch}:{run_id}:{cmd.name}",
                 cpu_cores=req_cpus,
                 memory_mb=req_mem_mb,
@@ -1110,6 +1111,7 @@ class DockerHostExecutor:
         *,
         cancel_event: threading.Event | None = None,
         precomputed_steps: dict[str, StepResult] | None = None,
+        capacity_priority: int = 0,
     ) -> VerificationResult:
         if not spec.source_repo_path:
             return VerificationResult(
@@ -1159,6 +1161,7 @@ class DockerHostExecutor:
                                     source_dir=ws.source_dir,
                                     shared_cache_dir=ws.shared_cache_dir,
                                     cancel_event=cancel_event,
+                                    capacity_priority=capacity_priority,
                                 ): cmd
                                 for idx, cmd in stage_items
                             }

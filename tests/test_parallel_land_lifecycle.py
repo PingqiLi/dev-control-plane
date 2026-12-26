@@ -376,8 +376,8 @@ def _benchmark_parallel_land(d):
     """Opt-in replay. Run with PYTHONPATH=src python3 tests/test_parallel_land_lifecycle.py [rounds].
 
     Use the same driver with each revision's src on PYTHONPATH. No timed assertions.
-    Two workers start from a moved base. Rendezvous after their first integration
-    runs so exactly one must reverify. A failing candidate and an authorized skip
+    Two workers start from a moved base. Rendezvous after candidate CI
+    so both are ready to finalize. A failing candidate and an authorized skip
     wait for the second wave. All times are seconds since operation submission
     or durations. Each run records feedback when verification returns. Step
     times exclude cached work and may overlap. Finish is relative to the first
@@ -418,7 +418,7 @@ def _benchmark_parallel_land(d):
                 skipped=len(plan.commands) - len(steps),
             )
         )
-        if kind == "integration":
+        if kind == "candidate" and result.status == "passed":
             before = time.perf_counter()
             barrier.wait()
             local.runs[-1]["barrier"] = time.perf_counter() - before
@@ -452,7 +452,7 @@ def _benchmark_parallel_land(d):
     assert all(
         row["state"] == "succeeded" and row["basis"] == "integration_tree" for row in first
     ), first
-    assert sorted(len(row["runs"]) for row in first) == [2, 3], first
+    assert all([r["kind"] for r in row["runs"]] == ["candidate", "integration"] for row in first), first
     assert second[0]["state"] == "failed" and [r["status"] for r in second[0]["runs"]] == [
         "failed"
     ], second

@@ -27,7 +27,7 @@ from pathlib import Path
 from ..core.cas import ContentStore
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
 from ._output import ProcessOutput
-from .capacity import CapacityRejected, CapacityUnavailable, parse_cpus, parse_memory_mb
+from .capacity import CapacityRejected, CapacityUnavailable, acquire_capacity, parse_cpus, parse_memory_mb
 from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
 
@@ -61,12 +61,13 @@ class LocalSandboxExecutor:
         self.cas = cas
         self.max_parallel_lanes = max(1, max_parallel_lanes)
 
-    def _run_admitted(self, cmd, *, run_id, source_dir, base_env, cancel_event):
+    def _run_admitted(self, cmd, *, run_id, source_dir, base_env, cancel_event, capacity_priority=0):
         gate = self.capacity_gate
         if gate is None:
             return self._run_one(cmd, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event)
-        lease, waited = gate.acquire_blocking(
-            f"local:{uuid.uuid4().hex}", owner=f"{self.workspaces.owner_id}:{run_id}:{cmd.name}",
+        lease, waited = acquire_capacity(
+            gate, f"local:{uuid.uuid4().hex}", capacity_priority=capacity_priority,
+            owner=f"{self.workspaces.owner_id}:{run_id}:{cmd.name}",
             cpu_cores=parse_cpus(cmd.cpus or "1"), memory_mb=parse_memory_mb(cmd.memory or "512m"),
             lease_seconds=cmd.timeout_seconds + 60, cancel_event=cancel_event,
         )
@@ -190,6 +191,7 @@ class LocalSandboxExecutor:
         shared_venv_dir: Path | None = None,
         cancel_event: threading.Event | None = None,
         precomputed_steps: dict[str, StepResult] | None = None,
+        capacity_priority: int = 0,
     ) -> VerificationResult:
         if not spec.source_repo_path:
             return VerificationResult(
@@ -257,6 +259,7 @@ class LocalSandboxExecutor:
                                     source_dir=ws.source_dir,
                                     base_env=base_env,
                                     cancel_event=cancel_event,
+                                    capacity_priority=capacity_priority,
                                 ): cmd
                                 for cmd in stage_cmds
                             }

@@ -1,9 +1,12 @@
 """Prove a merge tree outside the branch lock and keep the proof valid through CAS."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import deque
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import subprocess
+import threading
+import uuid
 
 from . import path_delivery
 from ...core.conflict_context import CONFLICT_ERROR_CODES, build_conflict_context
@@ -131,8 +134,11 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
     # Create only an unreferenced object. Git's ordinary pruning can reclaim
     # it after verification. Its first parent defines the actual change set.
     parents = ["-p", base] + (["-p", head] if proof["strategy"] == "merge" else [])
+    # Git timestamps have second resolution. Keep repeated checks distinct so
+    # only lanes with declared inputs can be reused, even on the same base.
     candidate = _git(repo, "-c", "user.name=DCP", "-c", "user.email=dcp@localhost",
-                     "commit-tree", tree, *parents, "-m", f"Verify integration of {head} on {base}")
+                     "commit-tree", tree, *parents, "-m", f"Verify integration of {head} on {base}",
+                     "-m", f"Attempt {uuid.uuid4().hex}")
     changed = git_diff_paths(repo, f"{base}..{candidate}")
     mode = _verify_mode(payload)
     try:
@@ -144,7 +150,8 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
             return _stop(payload, base, "requires_rebase", "integration tree requires CI on an updated candidate", app=app, spec=spec)
         with app.lifecycle.cancellation(cancel):
             result = app.verifier.execute_spec(
-                spec, plan, allow_reuse=False, cancel_event=cancel, mode=mode,
+                spec, plan, allow_reuse=mode != "full" and bool(payload.get("allow_reuse", True)),
+                cancel_event=cancel, mode=mode, capacity_priority=10,
                 task_id=payload.get("task_id"), operation_id=op.operation_id,
                 base_sha=base, integration_tree_sha=tree)
     except VerificationSkipped as exc:
@@ -159,36 +166,64 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
     return None
 
 
+_finalizers: dict[tuple[str, str], deque[threading.Event]] = {}
+_finalizers_lock = threading.Lock()
+
+
+@contextmanager
+def _finalizer_turn(key: tuple[str, str], cancel: threading.Event):
+    """Wake only the next local worker. The branch lock still fences other processes."""
+    ready = threading.Event()
+    with _finalizers_lock:
+        queue = _finalizers.setdefault(key, deque())
+        queue.append(ready)
+        if len(queue) == 1:
+            ready.set()
+    try:
+        while not ready.is_set() and not cancel.is_set():
+            ready.wait(0.05)
+        yield ready.is_set()
+    finally:
+        with _finalizers_lock:
+            queue.remove(ready)
+            if not queue:
+                del _finalizers[key]
+            elif ready.is_set():
+                queue[0].set()
+
+
 @contextmanager
 def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, repo, strategy, ci):
-    """Only hold the mutex for the final freshness check and existing merge critical section."""
+    """Serialize local finalization through merge, taking the file lock only after CI."""
     payload = op.payload
     with_checks = bool(payload.get("task_id"))
-    for _ in range(3):
-        if cancel.is_set():
-            yield ("cancelled", {"delivered": False}, "cancelled_by_request")
-            return
-        if with_checks:
-            failure = preview(app, spec, op, ci.github_pr, observations, strategy=strategy)
-            if not failure:
-                failure = _check_result(app, spec, plugin, op, cancel, observations["merge_preview"], ci.use_skip_ci)
-            if failure:
-                yield failure
-                return
-        with lock(op.project_id, branch, repo or None):
-            if cancel.is_set():
+    turn = _finalizer_turn((op.project_id, branch), cancel) if with_checks else nullcontext(True)
+    with turn as admitted:
+        for _ in range(3):
+            if not admitted or cancel.is_set():
                 yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                 return
             if with_checks:
-                live = _base(app, spec, payload, ci.github_pr, repo, branch)
-                if live != observations["merge_preview"]["base_sha"]:
-                    continue
-                if app.projects.get(op.project_id).spec != spec:
-                    yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
+                failure = preview(app, spec, op, ci.github_pr, observations, strategy=strategy)
+                if not failure:
+                    failure = _check_result(app, spec, plugin, op, cancel, observations["merge_preview"], ci.use_skip_ci)
+                if failure:
+                    yield failure
                     return
-            yield None
-            return
-    yield _stop(payload, live, "base_branch_moved", "base branch moved repeatedly", base_branch_moved=True)
+            with lock(op.project_id, branch, repo or None):
+                if cancel.is_set():
+                    yield ("cancelled", {"delivered": False}, "cancelled_by_request")
+                    return
+                if with_checks:
+                    live = _base(app, spec, payload, ci.github_pr, repo, branch)
+                    if live != observations["merge_preview"]["base_sha"]:
+                        continue
+                    if app.projects.get(op.project_id).spec != spec:
+                        yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
+                        return
+                yield None
+                return
+        yield _stop(payload, live, "base_branch_moved", "base branch moved repeatedly", base_branch_moved=True)
 
 
 def assert_verified_tree(repo, merged, proof):
