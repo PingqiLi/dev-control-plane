@@ -449,10 +449,13 @@ def _benchmark_parallel_land(d):
     with ThreadPoolExecutor(max_workers=2) as workers:
         first = list(workers.map(run, ids[:2]))
         second = list(workers.map(run, ids[2:]))
-    assert all(
-        row["state"] == "succeeded" and row["basis"] == "integration_tree" for row in first
-    ), first
-    assert all([r["kind"] for r in row["runs"]] == ["candidate", "integration"] for row in first), first
+    assert all(row["state"] == "succeeded" for row in first), first
+    bases = {row["basis"] for row in first}
+    assert bases == {"disjoint_merge", "integration_tree"}, first
+    disjoint_row = next(row for row in first if row["basis"] == "disjoint_merge")
+    recheck_row = next(row for row in first if row["basis"] == "integration_tree")
+    assert [r["kind"] for r in disjoint_row["runs"]] == ["candidate"], disjoint_row
+    assert [r["kind"] for r in recheck_row["runs"]] == ["candidate", "integration"], recheck_row
     assert second[0]["state"] == "failed" and [r["status"] for r in second[0]["runs"]] == [
         "failed"
     ], second

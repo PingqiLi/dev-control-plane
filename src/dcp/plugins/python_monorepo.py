@@ -44,6 +44,12 @@ from .python_monorepo_cache import (
     partition_targeted_fast_tests,
 )
 from .python_monorepo_git import confirm_imports, import_patterns, target_blob_bytes
+from .python_monorepo_lanes import (
+    DEFAULT_PG_INTEGRATION_MARKERS,
+    assemble_monorepo_commands,
+    build_incremental_lint_command,
+    plan_integration_nopg_split,
+)
 from .python_test_inputs import collect_test_cache_inputs, merge_tiered_targets
 from .python_wiring import _WIRING_ENTRYPOINT_GLOBS, _hollow_call_kwargs, inspect_python_wiring_in_git
 
@@ -144,6 +150,9 @@ class PythonMonorepoPreset:
     default_shared_cache_key: str | None = None
     default_docker_image: str | None = None
     docs_prefixes: tuple[str, ...] = DEFAULT_DOCS_PREFIXES
+    split_non_pg_integration: bool = False
+    pg_integration_markers: tuple[str, ...] = DEFAULT_PG_INTEGRATION_MARKERS
+    incremental_lint_argv: tuple[str, ...] = ()
 
     @property
     def legacy_test_roots(self) -> tuple[str, ...]:
@@ -281,6 +290,17 @@ def resolve_preset(preset: PythonMonorepoPreset, config: dict[str, Any]) -> Pyth
         default_shared_cache_key=eff_cache_key,
         default_docker_image=eff_docker_image,
         docs_prefixes=_tuple_override(vcfg, "docs_prefixes", preset.docs_prefixes),
+        split_non_pg_integration=(
+            bool(vcfg["split_non_pg_integration"])
+            if "split_non_pg_integration" in vcfg and vcfg["split_non_pg_integration"] is not None
+            else preset.split_non_pg_integration
+        ),
+        pg_integration_markers=_tuple_override(
+            vcfg, "pg_integration_markers", preset.pg_integration_markers
+        ),
+        incremental_lint_argv=_tuple_override(
+            vcfg, "incremental_lint_argv", preset.incremental_lint_argv
+        ),
     )
 
 
@@ -1418,6 +1438,8 @@ def _compute_lane_inputs(
     ownership_map: dict[str, list[str]] | None = None,
     fast_shards: Sequence[tuple[str, tuple[str, ...]]] = (),
     source_graph: WorkspaceSourceGraph | None = None,
+    pg_integration_tests: Sequence[str] | None = None,
+    nopg_integration_tests: Sequence[str] = (),
 ) -> dict[str, tuple[str, ...]]:
     """Compute deterministic per-lane cache input paths for full and targeted runs."""
     mig_input_roots = _derive_migration_input_roots(eff)
@@ -1478,15 +1500,18 @@ def _compute_lane_inputs(
                 out[shard_name] = _targeted(shard_tests, scoped=True)
         else:
             out["fast"] = _targeted(plan.targeted_tests) if plan.targeted_tests else ()
+        integ_targets = plan.targeted_integration_tests if pg_integration_tests is None else pg_integration_tests
         out["integration"] = (
             _targeted(
-                plan.targeted_integration_tests,
+                integ_targets,
                 extra=(*mig_input_roots, "tests/integration/conftest.py"),
                 extra_scan_dirs=mig_input_roots,
             )
-            if plan.targeted_integration_tests
+            if integ_targets
             else ()
         )
+        if nopg_integration_tests:
+            out["integration-nopg"] = _targeted(nopg_integration_tests)
 
     gov_inputs = _derive_governance_inputs(eff)
     if not plan.full_suite and not eff.governance_input_paths and plan.targeted_governance_tests:
@@ -1677,9 +1702,27 @@ class PythonMonorepoVerifyProvider:
                 )
             )
 
+        pg_integ_tests: tuple[str, ...] | None = None
+        nopg_integ_tests: tuple[str, ...] = ()
+        nopg_cmd: list[str] = []
+        split_reasons: list[str] = []
+        if not plan.full_suite and eff.split_non_pg_integration and plan.targeted_integration_tests:
+            pg_integ_tests, nopg_integ_tests, integ_cmd, nopg_cmd, split_reasons = plan_integration_nopg_split(
+                repo=repo, commit_sha=commit_sha, targeted_integration_tests=plan.targeted_integration_tests,
+                markers=eff.pg_integration_markers,
+                test_roots=tuple(dict.fromkeys(("tests", *eff.legacy_test_roots, *layout.member_tests))),
+                pg_url_env=eff.pg_url_env,
+                migration_prefixes=(*eff.migration_prefixes, *eff.migration_extra_prefixes),
+                vcfg=vcfg, raw_lane_cmds=raw_lane_cmds, broad_args=broad_args, executor=executor,
+                fast_prefix=fast_prefix, integ_prefix=integ_prefix, default_integ_cmd=integ_cmd,
+                strip_broad=_strip_broad_pytest_paths, docker_prefix=_docker_pytest_prefix,
+                targeted_pytest=targeted_pytest, clamp_integ_xdist=_clamp_integration_xdist,
+            )
+
         lane_cmds: dict[str, list[str]] = {
             "fast": fast_cmd,
             "integration": integ_cmd,
+            "integration-nopg": nopg_cmd,
             "frontend": fe_cmd,
             "governance": gov_cmd,
             "workflow": list(raw_lane_cmds.get("workflow") or ["actionlint"]),
@@ -1725,9 +1768,15 @@ class PythonMonorepoVerifyProvider:
             commit_sha=commit_sha,
             ownership_map=omap,
             fast_shards=fast_shards,
+            pg_integration_tests=pg_integ_tests,
+            nopg_integration_tests=nopg_integ_tests,
         )
 
         lanes = list(plan.lanes)
+        if nopg_integ_tests and "integration" in lanes:
+            integ_idx = lanes.index("integration")
+            replacement = ["integration-nopg", "integration"] if pg_integ_tests else ["integration-nopg"]
+            lanes[integ_idx : integ_idx + 1] = replacement
         shard_reasons: list[str] = []
         if fast_shards:
             fast_idx = lanes.index("fast")
@@ -1750,64 +1799,25 @@ class PythonMonorepoVerifyProvider:
 
         fail_fast = bool(vcfg.get("fail_fast", not plan.full_suite))
         raw_lane_stages = vcfg.get("lane_stages") if isinstance(vcfg.get("lane_stages"), dict) else {}
-        active_lanes = [lane for lane in lanes if lane_cmds.get(lane)]
-        has_prereq_lane = any(lane != "integration" for lane in active_lanes)
-
-        commands: list[CheckCommand] = []
-        pythonpath = ":".join([*(f"/workspace/{path}" for path in layout.src_roots if path), "/workspace"])
-        for name in lanes:
-            lane = "fast" if name.startswith(("fast-domain-", "fast-shard-")) else name
-            argv = lane_cmds.get(name)
-            if not argv:
-                continue
-            py_env = (
-                {"PYTHONPATH": pythonpath}
-                if lane in ("fast", "integration", "governance") and executor == "docker_host"
-                else {}
-            )
-            res_cfg: dict[str, Any] = {}
-            if isinstance(base_lane_res.get(lane), dict):
-                res_cfg.update(base_lane_res[lane])
-            if isinstance(mode_lane_res.get(lane), dict):
-                res_cfg.update(mode_lane_res[lane])
-            lane_timeout = lane_timeouts.get(lane, default_timeout)
-            if lane in raw_lane_stages and raw_lane_stages[lane] is not None:
-                lane_stage = max(0, int(raw_lane_stages[lane]))
-            elif fail_fast and lane == "integration" and has_prereq_lane:
-                # Gate heavy PG integration behind fast/governance stage when fail_fast is enabled
-                lane_stage = 1
-            else:
-                lane_stage = 0
-            commands.append(
-                CheckCommand(
-                    name=name,
-                    argv=tuple(str(a) for a in argv),
-                    timeout_seconds=lane_timeout,
-                    env=py_env,
-                    cwd_rel=(eff.frontend_cwd or ".") if lane == "frontend" else ".",
-                    stage=lane_stage,
-                    docker_image=lane_images.get(lane),
-                    input_paths=lane_inputs.get(name, ()),
-                    needs_postgres=(lane == "integration"),
-                    pg_url_env=eff.pg_url_env,
-                    pg_url_scheme=eff.pg_url_scheme,
-                    tmpfs_size=res_cfg.get("tmpfs_size") or vcfg.get("tmpfs_size") or CheckCommand.tmpfs_size,
-                    cpus=str(res_cfg["cpus"]) if res_cfg.get("cpus") is not None else None,
-                    memory=str(res_cfg["memory"]) if res_cfg.get("memory") is not None else None,
-                    pids_limit=int(res_cfg["pids_limit"]) if res_cfg.get("pids_limit") is not None else None,
-                    pg_cpus=str(res_cfg["pg_cpus"]) if res_cfg.get("pg_cpus") is not None else None,
-                    pg_memory=str(res_cfg["pg_memory"]) if res_cfg.get("pg_memory") is not None else None,
-                    pg_tmpfs_size=str(res_cfg["pg_tmpfs_size"]) if res_cfg.get("pg_tmpfs_size") is not None else None,
-                    pg_shm_size=str(res_cfg["pg_shm_size"]) if res_cfg.get("pg_shm_size") is not None else None,
-                    pg_max_connections=(
-                        int(res_cfg["pg_max_connections"]) if res_cfg.get("pg_max_connections") is not None else None
-                    ),
-                )
-            )
-
         extra = select_commands(vcfg, changed_files, mode)
+        lint_cmd = None if any(c.name == "lint" for c in extra) else build_incremental_lint_command(
+            lint_argv=eff.incremental_lint_argv, repo_path=repo, commit_sha=commit_sha,
+            changed_files=changed_files, vcfg=vcfg, default_timeout=default_timeout,
+            lane_timeouts=lane_timeouts, lane_images=lane_images, base_lane_res=base_lane_res,
+            mode_lane_res=mode_lane_res, raw_lane_stages=raw_lane_stages,
+        )
+        pythonpath = ":".join([*(f"/workspace/{path}" for path in layout.src_roots if path), "/workspace"])
+        commands = assemble_monorepo_commands(
+            lanes=lanes, lane_cmds=lane_cmds, lane_inputs=lane_inputs, lane_images=lane_images,
+            lane_timeouts=lane_timeouts, default_timeout=default_timeout, base_lane_res=base_lane_res,
+            mode_lane_res=mode_lane_res, raw_lane_stages=raw_lane_stages, fail_fast=fail_fast,
+            executor=executor, pythonpath=pythonpath, frontend_cwd=eff.frontend_cwd,
+            pg_url_env=eff.pg_url_env, pg_url_scheme=eff.pg_url_scheme,
+            default_tmpfs_size=vcfg.get("tmpfs_size"), lint_cmd=lint_cmd,
+        )
         commands.extend(extra)
-        reasons = [*plan.reasons, *shard_reasons, *(f"selected:{command.name}" for command in extra)]
+        lint_reasons = ["incremental_lint"] if lint_cmd is not None else []
+        reasons = [*plan.reasons, *split_reasons, *shard_reasons, *lint_reasons, *(f"selected:{command.name}" for command in extra)]
         require_selected_commands(commands, vcfg, executor=executor, changed_files=changed_files, mode=mode)
         return RunSpec(
             project_id=spec.project_id,
@@ -1831,6 +1841,7 @@ __all__ = [
     "DEFAULT_LEGACY_INTEGRATION_ROOTS",
     "DEFAULT_LEGACY_SRC_ROOTS",
     "DEFAULT_MONOREPO_PRESET",
+    "DEFAULT_PG_INTEGRATION_MARKERS",
     "DEFAULT_WORKFLOW_PREFIXES",
     "DEFAULT_WORKSPACE_ROOTS",
     "PythonMonorepoPreset",

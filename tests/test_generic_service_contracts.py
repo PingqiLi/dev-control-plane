@@ -270,7 +270,18 @@ def test_runtime_profile_resolution_and_clean_generic_container_env(tmp_path: Pa
         assert env["HOME"] == "/dcp-tmp"
         assert env["TMPDIR"] == "/dcp-tmp"
         assert env["XDG_CACHE_HOME"] == "/dcp-tmp/xdg"
-        for py_key in ("PYTEST_BASETEMP", "UV_CACHE_DIR", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH"):
+        for py_key in (
+            "PYTEST_BASETEMP",
+            "UV_CACHE_DIR",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONPYCACHEPREFIX",
+            "PYTHONPATH",
+            "OPENBLAS_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+        ):
             assert py_key not in env, f"unexpected Python env {py_key} for generic cmd {name}"
 
     # Auto-detection: Python/pytest/uv commands & explicit basetemp retain /dcp-pytest-tmp
@@ -311,8 +322,17 @@ def test_runtime_profile_resolution_and_clean_generic_container_env(tmp_path: Pa
         assert env["PYTEST_BASETEMP"] == expected_basetemp
         assert env["UV_CACHE_DIR"] == "/dcp-pytest-tmp/uv-cache"
         assert env["XDG_CACHE_HOME"] == "/dcp-pytest-tmp/xdg"
-        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert env["PYTHONPYCACHEPREFIX"] == "/dcp-pytest-tmp/pycache"
+        assert "PYTHONDONTWRITEBYTECODE" not in env
         assert env["PYTHONPATH"] == "/workspace/src:/workspace"
+        for blas_key in (
+            "OPENBLAS_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+        ):
+            assert env[blas_key] == "1"
 
     # Explicit overrides take priority over auto-detection
     forced_generic = CheckCommand(name="forced-g", argv=("pytest", "-q"), runtime_profile="generic")

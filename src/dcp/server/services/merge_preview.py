@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager, nullcontext
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import subprocess
 import threading
 import uuid
@@ -116,20 +117,218 @@ def preview(app, spec, op, pr, observations, *, strategy=None):
     return None
 
 
+_DEFAULT_GLOBAL_TRIGGER_FILENAMES: frozenset[str] = frozenset(
+    {
+        "conftest.py",
+        "pyproject.toml",
+        "uv.lock",
+        "setup.py",
+        "setup.cfg",
+        "pytest.ini",
+        "tox.ini",
+        "alembic.ini",
+        "poetry.lock",
+        "requirements.txt",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+        "go.mod",
+        "go.sum",
+    }
+)
+_DEFAULT_GLOBAL_TRIGGER_DIRS: frozenset[str] = frozenset({"alembic", "migrations"})
+
+
 def _verify_mode(payload):
     return "full" if payload.get("mode") == "full" else "targeted"
 
 
-def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
-    """An extra verification of the integration tree never substitutes for exact-head CI."""
+def _git_diff_tree_paths(repo: Path, left_tree: str, right_tree: str) -> tuple[str, ...]:
+    if left_tree == right_tree:
+        return ()
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "diff-tree", "-r", "--no-renames", "--name-only", "-z", left_tree, right_tree],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValidationError(f"git diff-tree failed: {os.fsdecode(proc.stderr)[:256]}")
+    return tuple(sorted(os.fsdecode(path) for path in proc.stdout.split(b"\0") if path))
+
+
+def _collect_global_triggers(spec) -> tuple[str, ...]:
+    cfg = spec.config if isinstance(getattr(spec, "config", None), dict) else {}
+    verify_cfg = cfg.get("verify") if isinstance(cfg.get("verify"), dict) else {}
+    merge_cfg = cfg.get("merge") if isinstance(cfg.get("merge"), dict) else {}
+    triggers: list[str] = []
+    for source, keys in (
+        (
+            verify_cfg,
+            (
+                "full_triggers",
+                "migration_prefixes",
+                "migration_extra_prefixes",
+                "schema_trigger_paths",
+                "full_governance_prefixes",
+            ),
+        ),
+        (
+            merge_cfg,
+            (
+                "migration_prefixes",
+                "frozen_migration_prefixes",
+                "global_triggers",
+            ),
+        ),
+    ):
+        for key in keys:
+            raw = source.get(key)
+            if isinstance(raw, str):
+                if raw.strip():
+                    triggers.append(raw.strip())
+            elif isinstance(raw, (list, tuple, set, frozenset)):
+                for item in raw:
+                    text = str(item).strip()
+                    if text:
+                        triggers.append(text)
+    return tuple(dict.fromkeys(triggers))
+
+
+def _hits_global_trigger(changed_path: str, configured_triggers: tuple[str, ...]) -> bool:
+    norm = changed_path.strip("/")
+    if not norm:
+        return True
+    parts = PurePosixPath(norm).parts
+    if parts[-1] in _DEFAULT_GLOBAL_TRIGGER_FILENAMES:
+        return True
+    if any(seg in _DEFAULT_GLOBAL_TRIGGER_DIRS for seg in parts[:-1]) or parts[0] in _DEFAULT_GLOBAL_TRIGGER_DIRS:
+        return True
+    for raw in configured_triggers:
+        trig = raw.strip("/")
+        if not trig:
+            continue
+        if norm == trig or norm.startswith(trig + "/"):
+            return True
+    return False
+
+
+def _path_overlaps_input(changed_path: str, input_path: str) -> bool:
+    changed = changed_path.strip("/")
+    inp = input_path.strip("/")
+    if inp in ("", "."):
+        return True
+    if not changed:
+        return True
+    return changed == inp or changed.startswith(inp + "/") or inp.startswith(changed + "/")
+
+
+def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
+    """Fail-closed proof that `proof['tree_oid']` is input-equivalent to candidate verification."""
     payload = op.payload
+    mode = _verify_mode(payload)
+    if mode == "full" or not bool(payload.get("allow_reuse", True)):
+        return False
+    if proof.get("strategy") == "ff-only":
+        return False
+    auth_base = payload.get("authoritative_base_sha")
+    if not isinstance(auth_base, str) or not auth_base.strip():
+        return False
+    try:
+        check_git_sha(auth_base, "authoritative_base_sha")
+    except Exception:
+        return False
+    verify_cfg = spec.config.get("verify") if isinstance(getattr(spec, "config", None), dict) else None
+    repo_str = (verify_cfg or {}).get("repo_path")
+    verifier = getattr(app, "verifier", None)
+    if not repo_str or verifier is None or plugin is None:
+        return False
+
+    repo = Path(repo_str)
     base, head, tree = proof["base_sha"], proof["commit_sha"], proof["tree_oid"]
+    cand_tree = proof["candidate_tree_oid"]
+    candidate_changed = tuple(payload.get("changed_files") or ())
+    try:
+        candidate_plan = verifier.build_run_spec(
+            spec,
+            plugin,
+            aggregate_key=op.aggregate_key,
+            commit_sha=head,
+            changed_files=candidate_changed,
+            mode=mode,
+        )
+    except Exception:
+        return False
+    if (
+        candidate_plan.executor not in ("local_sandbox", "docker_host")
+        or candidate_plan.commit_sha != head
+        or not candidate_plan.commands
+    ):
+        return False
+    try:
+        candidate_result = verifier.find_passing(
+            spec.project_id,
+            commit_sha=head,
+            plan_digest=candidate_plan.plan_digest,
+        )
+    except Exception:
+        return False
+    if candidate_result is None or candidate_result.status != "passed":
+        return False
+    passed_steps = {step.name for step in candidate_result.steps if step.passed}
+    all_inputs: list[str] = []
+    for cmd in candidate_plan.commands:
+        if cmd.name not in passed_steps:
+            return False
+        if not cmd.input_paths:
+            return False
+        for inp in cmd.input_paths:
+            if not isinstance(inp, str) or inp.strip("/") in ("", "."):
+                return False
+            all_inputs.append(inp)
+
+    try:
+        tree_diff = _git_diff_tree_paths(repo, cand_tree, tree)
+        base_diff = git_diff_paths(repo, f"{auth_base}..{base}") if auth_base != base else ()
+    except Exception:
+        return False
+
+    main_changed = tuple(sorted(set(tree_diff) | set(base_diff)))
+    configured_triggers = _collect_global_triggers(spec)
+    for path in main_changed:
+        if _hits_global_trigger(path, configured_triggers):
+            return False
+        if any(_path_overlaps_input(path, inp) for inp in all_inputs):
+            return False
+
+    proof.update(
+        basis="disjoint_merge",
+        reused_from_run_id=candidate_result.run_id,
+        verification_mode=mode,
+        verification_status="passed",
+        plan_digest=candidate_plan.plan_digest,
+        disjoint_base_files_count=len(main_changed),
+    )
+    return True
+
+
+def _try_fast_proof(app, spec, plugin, op, proof, skip_ci) -> bool:
     if skip_ci:
         proof["basis"] = "authorized_skip_ci"
-        return None
-    if tree == proof["candidate_tree_oid"] and base == payload.get("authoritative_base_sha"):
+        return True
+    if proof["tree_oid"] == proof["candidate_tree_oid"] and proof["base_sha"] == op.payload.get("authoritative_base_sha"):
         proof["basis"] = "candidate_tree"
-        return None
+        return True
+    return _try_disjoint_merge_reuse(app, spec, plugin, op, proof)
+
+
+def _run_integration_check(app, spec, plugin, op, cancel, proof):
+    """Run an integration-tree verification outside `_finalizer_turn`."""
+    payload = op.payload
+    base, head, tree = proof["base_sha"], proof["commit_sha"], proof["tree_oid"]
     repo = Path(spec.config["verify"]["repo_path"])
     # Create only an unreferenced object. Git's ordinary pruning can reclaim
     # it after verification. Its first parent defines the actual change set.
@@ -166,6 +365,16 @@ def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
     return None
 
 
+def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
+    """An extra verification of the integration tree never substitutes for exact-head CI."""
+    if _try_fast_proof(app, spec, plugin, op, proof, skip_ci):
+        return None
+    return _run_integration_check(app, spec, plugin, op, cancel, proof)
+
+
+_DEFAULT_CHECK_RESULT = _check_result
+
+
 _finalizers: dict[tuple[str, str], deque[threading.Event]] = {}
 _finalizers_lock = threading.Lock()
 
@@ -194,40 +403,81 @@ def _finalizer_turn(key: tuple[str, str], cancel: threading.Event):
 
 @contextmanager
 def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, repo, strategy, ci):
-    """Serialize local finalization through merge, taking the file lock only after CI."""
+    """Serialize local finalization through merge, releasing the finalizer turn during slow integration rechecks."""
     payload = op.payload
     with_checks = bool(payload.get("task_id"))
-    turn = _finalizer_turn((op.project_id, branch), cancel) if with_checks else nullcontext(True)
-    with turn as admitted:
-        for _ in range(3):
+    key = (op.project_id, branch)
+    live = None
+    for _ in range(3):
+        if cancel.is_set():
+            yield ("cancelled", {"delivered": False}, "cancelled_by_request")
+            return
+        need_recheck = False
+        recheck_proof = None
+        turn = _finalizer_turn(key, cancel) if with_checks else nullcontext(True)
+        with turn as admitted:
             if not admitted or cancel.is_set():
                 yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                 return
             if with_checks:
                 failure = preview(app, spec, op, ci.github_pr, observations, strategy=strategy)
-                if not failure:
-                    failure = _check_result(app, spec, plugin, op, cancel, observations["merge_preview"], ci.use_skip_ci)
                 if failure:
                     yield failure
                     return
+                proof = observations["merge_preview"]
+                if _check_result is _DEFAULT_CHECK_RESULT:
+                    if not _try_fast_proof(app, spec, plugin, op, proof, ci.use_skip_ci):
+                        need_recheck = True
+                        recheck_proof = proof
+                else:
+                    failure = _check_result(app, spec, plugin, op, cancel, proof, ci.use_skip_ci)
+                    if failure:
+                        yield failure
+                        return
+            if not need_recheck:
+                with lock(op.project_id, branch, repo or None):
+                    if cancel.is_set():
+                        yield ("cancelled", {"delivered": False}, "cancelled_by_request")
+                        return
+                    if with_checks:
+                        live = _base(app, spec, payload, ci.github_pr, repo, branch)
+                        if live != observations["merge_preview"]["base_sha"]:
+                            continue
+                        if app.projects.get(op.project_id).spec != spec:
+                            yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
+                            return
+                    lifecycle = getattr(app, "lifecycle", None)
+                    if lifecycle is not None and not lifecycle.enter_commit_phase(getattr(op, "claim_token", None)):
+                        yield ("cancelled", {"delivered": False}, "requeued_for_maintenance")
+                        return
+                    yield None
+                    return
+
+        failure = _run_integration_check(app, spec, plugin, op, cancel, recheck_proof)
+        if failure:
+            yield failure
+            return
+        with _finalizer_turn(key, cancel) as admitted:
+            if not admitted or cancel.is_set():
+                yield ("cancelled", {"delivered": False}, "cancelled_by_request")
+                return
             with lock(op.project_id, branch, repo or None):
                 if cancel.is_set():
                     yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                     return
-                if with_checks:
-                    live = _base(app, spec, payload, ci.github_pr, repo, branch)
-                    if live != observations["merge_preview"]["base_sha"]:
-                        continue
-                    if app.projects.get(op.project_id).spec != spec:
-                        yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
-                        return
+                live = _base(app, spec, payload, ci.github_pr, repo, branch)
+                if live != observations["merge_preview"]["base_sha"]:
+                    continue
+                if app.projects.get(op.project_id).spec != spec:
+                    yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
+                    return
                 lifecycle = getattr(app, "lifecycle", None)
                 if lifecycle is not None and not lifecycle.enter_commit_phase(getattr(op, "claim_token", None)):
                     yield ("cancelled", {"delivered": False}, "requeued_for_maintenance")
                     return
                 yield None
                 return
-        yield _stop(payload, live, "base_branch_moved", "base branch moved repeatedly", base_branch_moved=True)
+    yield _stop(payload, live, "base_branch_moved", "base branch moved repeatedly", base_branch_moved=True)
 
 
 def assert_verified_tree(repo, merged, proof):

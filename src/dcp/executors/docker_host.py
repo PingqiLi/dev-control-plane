@@ -16,6 +16,7 @@ Fixes all v2 adversarial review findings:
 
 from __future__ import annotations
 
+from .docker_env import python_profile_env_args
 from .docker_names import run_name, sidecar_container_name
 
 import inspect
@@ -629,18 +630,7 @@ class DockerHostExecutor:
             f"XDG_CACHE_HOME={tmp_root}/xdg",
         ]
         if profile == "python":
-            argv.extend(
-                [
-                    "-e",
-                    f"PYTEST_BASETEMP={tmp_root}/pytest",
-                    "-e",
-                    f"UV_CACHE_DIR={tmp_root}/uv-cache",
-                    "-e",
-                    "PYTHONDONTWRITEBYTECODE=1",
-                    "-e",
-                    "PYTHONPATH=/workspace/src:/workspace",
-                ]
-            )
+            argv.extend(python_profile_env_args(tmp_root, cmd.env))
         argv.extend(
             [
                 "-e",

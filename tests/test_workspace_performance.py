@@ -273,19 +273,28 @@ def test_source_walk_runs_outside_mirror_lock_and_overlaps_concurrently(
         assert cache_locks == [False]
         assert mirror_locks == [True]
 
-    # 2. Warm checkout: source_dir walks OUTSIDE _mirror_locked, mirror/cache not re-walked at all
+    # 2. Warm checkout: incremental bind access runs OUTSIDE _mirror_locked without full-tree walk
     observed.clear()
+    inc_observed: list[tuple[Path, bool]] = []
+    orig_inc = ws_mod.grant_incremental_bind_access
+
+    def recording_inc(source_dir: Path, *args, **kwargs) -> None:
+        inc_observed.append((source_dir, ws._project_mem_lock("demo").locked()))
+        return orig_inc(source_dir, *args, **kwargs)
+
+    monkeypatch.setattr(ws_mod, "grant_incremental_bind_access", recording_inc)
     with ws.ephemeral_checkout(
         project_id="demo", source_repo=repo, commit_sha=sha, shared_cache_key="deps", container_user=container_user
     ) as prep2:
         assert prep2.used_warm_pool is True
-        assert [locked for root, locked in observed if root == prep2.source_dir] == [False]
+        assert [root for root, _ in observed if root == prep2.source_dir] == []
+        assert inc_observed == [(prep2.source_dir, False)]
         assert [root for root, _ in observed if root == mirror] == []
         assert [root for root, _ in observed if root == prep2.shared_cache_dir] == []
 
-    # 3. True concurrency: two workers walk their own source_dir in parallel (barrier inside source walk!)
+    # 3. True concurrency: two workers prepare their own source_dir in parallel (barrier inside bind prep!)
     # Even if worker 2 needs _mirror_locked for ensure_commit / git worktree add while worker 1 is
-    # paused at the barrier inside source_dir walk, both reach the barrier simultaneously without deadlock.
+    # paused at the barrier inside bind prep, both reach the barrier simultaneously without deadlock.
     barrier = threading.Barrier(2, timeout=5.0)
     mirror_lock_holder: dict[str, int | None] = {"tid": None}
     orig_mirror_locked = ws._mirror_locked
@@ -309,7 +318,13 @@ def test_source_walk_runs_outside_mirror_lock_and_overlaps_concurrently(
             barrier.wait()
         return orig_walk(root, *args, **kwargs)
 
+    def parallel_inc(source_dir: Path, *args, **kwargs) -> None:
+        assert mirror_lock_holder["tid"] != threading.get_ident()
+        barrier.wait()
+        return orig_inc(source_dir, *args, **kwargs)
+
     monkeypatch.setattr(ws_mod, "_grant_tree_bind_access", parallel_walk)
+    monkeypatch.setattr(ws_mod, "grant_incremental_bind_access", parallel_inc)
 
     def run_worker() -> Path:
         with ws.ephemeral_checkout(
@@ -404,7 +419,8 @@ def test_mirror_and_cache_not_rewalked_across_cold_and_warm_checkouts(
             assert cache_path not in walked
             assert fetch_refreshes == []
             assert walked.count(mirror / "worktrees" / p3.source_dir.name) == 1
-            assert walked.count(p3.source_dir) == 1
+            assert walked.count(p3.source_dir) == 0
+            assert (p3.source_dir / "src" / "app.py").stat().st_mode & 0o060 == 0o060
             # Full mirror tree & cache remain readable even after warm git checkout rewrote HEAD/index
             for path in (mirror, *mirror.rglob("*"), cache_path, *cache_path.rglob("*")):
                 assert path.stat().st_mode & 0o040

@@ -134,6 +134,17 @@ def validate_verify(cfg, *, generic):
             type(val) is int and val >= 1,
             "verify.max_targeted_fast_shards must be a positive integer",
         )
+    if "split_non_pg_integration" in cfg and cfg["split_non_pg_integration"] is not None:
+        require(
+            type(cfg["split_non_pg_integration"]) is bool,
+            "verify.split_non_pg_integration must be a boolean",
+        )
+    if "pg_integration_markers" in cfg and cfg["pg_integration_markers"] is not None:
+        string_list(cfg["pg_integration_markers"], "verify.pg_integration_markers")
+    if "incremental_lint_argv" in cfg and cfg["incremental_lint_argv"] is not None:
+        lint_argv = string_list(cfg["incremental_lint_argv"], "verify.incremental_lint_argv", argv=True)
+        if lint_argv:
+            require(bool(lint_argv[0].strip()), "verify.incremental_lint_argv requires an executable")
     commands = tuple(parse_commands(cfg))
     early = string_list(cfg.get("before_review", []), "verify.before_review")
     require(len(set(early)) == len(early), "verify.before_review must use distinct command names")

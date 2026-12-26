@@ -19,11 +19,13 @@ def test_parallel_candidates_finalize_once_each(tmp_path):
     delivery = Delivery(tmp_path)
     try:
         first, second, *_ = _benchmark_parallel_land(delivery)
-        # The first integration sees only an unrelated base change. The next
-        # includes a change to both lanes' inputs, but the stable lane still hits.
-        hits = [set(row["runs"][1]["hits"]) for row in (first, second)]
-        assert {"stable", "fast", "integration"} in hits
-        assert {"stable"} in hits
+        # The first integration sees only an unrelated base change (other.txt) and reuses
+        # candidate verification directly via disjoint_merge without a redundant integration run.
+        # The next includes a change to both lanes' inputs, re-verifying while stable hits lane_cache.
+        by_basis = {row["basis"]: row for row in (first, second)}
+        assert set(by_basis) == {"disjoint_merge", "integration_tree"}
+        assert len(by_basis["disjoint_merge"]["runs"]) == 1
+        assert set(by_basis["integration_tree"]["runs"][1]["hits"]) == {"stable"}
     finally:
         delivery.app.workspaces.close()
         delivery.app.db.close()
@@ -123,15 +125,16 @@ def test_integration_cache_covers_python_package_initializer(tmp_path, initializ
     claim = app.tasks.claim_task("demo", "T", owner_thread="dev", harness="codex")
     op = execute(app, claim, head)
     proof = op.result["merge_preview"]
-    assert proof["basis"] == "integration_tree" and proof["base_sha"] == live
-    step, = _run_summary(app, proof["run_id"])["steps"]
+    assert proof["base_sha"] == live
     if initializer_changed:
+        assert proof["basis"] == "integration_tree"
+        step, = _run_summary(app, proof["run_id"])["steps"]
         assert op.state == "failed" and op.result["error_code"] == "integration_check_failed"
         assert not step["cached"] and "assert 2 == 1" in step["tail_excerpt"]
         assert _git(bare, "rev-parse", "main") == live
     else:
-        assert op.state == "succeeded" and step["reuse_reason"] == "lane_cache"
-        assert step["reused_from_run_id"] == op.result["decision"]["verification"]["run_id"]
+        assert op.state == "succeeded" and proof["basis"] == "disjoint_merge"
+        assert proof["reused_from_run_id"] == op.result["decision"]["verification"]["run_id"]
 
 
 @pytest.mark.parametrize("options", [{"allow_reuse": False}, {"mode": "full"}, {}])

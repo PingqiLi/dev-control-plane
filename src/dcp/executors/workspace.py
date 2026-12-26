@@ -32,6 +32,14 @@ from pathlib import Path
 
 from ..core.errors import ValidationError
 from ..core.schema import check_git_sha, check_safe_relpath, check_slug, sha256_json
+from ._workspace_bind import (
+    BindMarker,
+    consume_bind_marker,
+    diff_commit_paths,
+    grant_incremental_bind_access,
+    read_worktree_head_and_dirty,
+    write_bind_marker,
+)
 
 _LOG = logging.getLogger(__name__)
 _SAFE_LIVE_EVENTS_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}\Z")
@@ -618,12 +626,24 @@ class WorkspaceManager:
         uid: int,
         gid: int,
         container_user: str,
+        *,
+        incremental_paths: tuple[str, ...] | None = None,
     ) -> None:
         """Prepare worktree-private & cached bind permissions strictly outside `_mirror_locked`."""
         self._ensure_cache_bind_access(cache_dir, uid, gid, container_user)
         self._prepare_worktree_admin_bind_access(mirror, source_dir.name, uid, gid)
         _grant_bind_access(work_dir, uid, gid, writable=False, traverse=True)
-        _grant_tree_bind_access(source_dir, uid, gid, writable=True, readonly_file=source_dir / ".git")
+        if incremental_paths is not None:
+            grant_incremental_bind_access(
+                source_dir,
+                incremental_paths,
+                uid,
+                gid,
+                grant_stat=_grant_bind_access_stat,
+                grant_tree=_grant_tree_bind_access,
+            )
+        else:
+            _grant_tree_bind_access(source_dir, uid, gid, writable=True, readonly_file=source_dir / ".git")
 
     def _checkout(self, pid, source_repo, commit_sha, cache_dir, use_warm_pool, container_user, t0):
         mirror = self.ensure_commit(pid, source_repo, commit_sha)
@@ -650,15 +670,45 @@ class WorkspaceManager:
                 with active_lock.open("a+b") as lfh:
                     fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
                     try:
+                        prev_marker = consume_bind_marker(work_dir)
+                        prev_head: str | None = None
+                        dirty_paths: tuple[str, ...] | None = None
+                        if (
+                            uid_gid is not None
+                            and prev_marker is not None
+                            and (prev_marker.uid, prev_marker.gid) == uid_gid
+                            and prev_marker.source_name == source_dir.name
+                        ):
+                            prev_head, dirty_paths = read_worktree_head_and_dirty(source_dir)
                         _run_git(["checkout", "--detach", "--force", commit_sha], cwd=source_dir)
                         _run_git(["clean", "-fdx"], cwd=source_dir)
                         if uid_gid is not None and container_user is not None:
                             uid, gid = uid_gid
+                            incremental_paths: tuple[str, ...] | None = None
+                            if (
+                                prev_marker is not None
+                                and prev_head == prev_marker.head_sha
+                                and dirty_paths is not None
+                            ):
+                                diff_paths = diff_commit_paths(source_dir, prev_marker.head_sha, commit_sha)
+                                if diff_paths is not None:
+                                    incremental_paths = tuple(dict.fromkeys((*dirty_paths, *diff_paths)))
                             self._ensure_mirror_bind_access(
                                 pid, mirror, uid, gid, container_user, mirror_lock_held=False
                             )
                             self._prepare_checkout_local_bind_access(
-                                work_dir, source_dir, mirror, cache_dir, uid, gid, container_user
+                                work_dir,
+                                source_dir,
+                                mirror,
+                                cache_dir,
+                                uid,
+                                gid,
+                                container_user,
+                                incremental_paths=incremental_paths,
+                            )
+                            write_bind_marker(
+                                work_dir,
+                                BindMarker(uid=uid, gid=gid, head_sha=commit_sha, source_name=source_dir.name),
                             )
                         checkout_ok = True
                         yield PreparedWorkspace(
@@ -749,6 +799,16 @@ class WorkspaceManager:
                         self._prepare_checkout_local_bind_access(
                             work_dir, source_dir, mirror, cache_dir, uid_gid[0], uid_gid[1], container_user
                         )
+                        if allocate_warm:
+                            write_bind_marker(
+                                work_dir,
+                                BindMarker(
+                                    uid=uid_gid[0],
+                                    gid=uid_gid[1],
+                                    head_sha=commit_sha,
+                                    source_name=source_dir.name,
+                                ),
+                            )
                     worktree_ok = True
                     yield PreparedWorkspace(
                         work_dir=work_dir,
