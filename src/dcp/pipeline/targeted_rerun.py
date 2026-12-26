@@ -53,6 +53,10 @@ _PYTEST_VALUE_FLAGS = frozenset(
     }
 )
 _STRIP_VALUE_FLAGS = frozenset({"-k", "-m"})
+_RESUME_UNSAFE_FLAGS = frozenset(
+    {"--lf", "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise", "--stepwise-skip", "--nf", "--new-first"}
+)
+_SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "for", "while", "until", "case", "{", "!"})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -103,7 +107,12 @@ def _find_pytest_token_end(tokens: tuple[str, ...] | list[str]) -> int | None:
     return None
 
 
-def _rewrite_pytest_tokens(tokens: list[str], nodeids: tuple[str, ...]) -> list[str] | None:
+def _rewrite_pytest_tokens(
+    tokens: list[str],
+    nodeids: tuple[str, ...],
+    *,
+    preserve_selectors: bool = False,
+) -> list[str] | None:
     end = _find_pytest_token_end(tokens)
     if end is None:
         return None
@@ -116,10 +125,12 @@ def _rewrite_pytest_tokens(tokens: list[str], nodeids: tuple[str, ...]) -> list[
         if tok == "--":
             # Stop before existing positional targets; we replace them with exact nodeids.
             break
-        if tok in _STRIP_VALUE_FLAGS:
+        if preserve_selectors and tok in _RESUME_UNSAFE_FLAGS:
+            return None
+        if not preserve_selectors and tok in _STRIP_VALUE_FLAGS:
             i += 2
             continue
-        if tok.startswith(("-k=", "-m=")):
+        if not preserve_selectors and tok.startswith(("-k=", "-m=")):
             i += 1
             continue
         if tok.startswith("-"):
@@ -187,7 +198,39 @@ def _shell_token_quote(tok: str) -> str:
     return shlex.quote(tok)
 
 
-def _rewrite_shell_pytest_argv(argv: tuple[str, ...], nodeids: tuple[str, ...]) -> tuple[str, ...] | None:
+def _has_unquoted_shell_control(segment: str) -> bool:
+    quote: str | None = None
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("|", "<", ">", "(", ")", "`", "\n", "\r"):
+            return True
+        i += 1
+    return quote is not None
+
+
+def _rewrite_shell_pytest_argv(
+    argv: tuple[str, ...],
+    nodeids: tuple[str, ...],
+    *,
+    preserve_selectors: bool = False,
+) -> tuple[str, ...] | None:
     first_base = Path(argv[0]).name.lower()
     if first_base not in _SHELL_BINS:
         return None
@@ -214,7 +257,12 @@ def _rewrite_shell_pytest_argv(argv: tuple[str, ...], nodeids: tuple[str, ...]) 
     if len(matched_indices) != 1:
         return None
     seg_idx, tokens = matched_indices[0]
-    rewritten_tokens = _rewrite_pytest_tokens(tokens, nodeids)
+    if preserve_selectors and (
+        _has_unquoted_shell_control(segments[seg_idx][0])
+        or (tokens and tokens[0] in _SHELL_KEYWORDS)
+    ):
+        return None
+    rewritten_tokens = _rewrite_pytest_tokens(tokens, nodeids, preserve_selectors=preserve_selectors)
     if rewritten_tokens is None:
         return None
     # Preserve raw `--flag="$var"` tokens from original segment if present.
@@ -234,12 +282,17 @@ def _rewrite_shell_pytest_argv(argv: tuple[str, ...], nodeids: tuple[str, ...]) 
     return tuple(new_argv)
 
 
-def rewrite_command_for_targeted_nodeids(cmd: CheckCommand, nodeids: tuple[str, ...]) -> CheckCommand | None:
+def rewrite_command_for_targeted_nodeids(
+    cmd: CheckCommand,
+    nodeids: tuple[str, ...],
+    *,
+    preserve_selectors: bool = False,
+) -> CheckCommand | None:
     """Rewrite one pytest ``CheckCommand`` to run only ``nodeids``, or return None if not rewritable."""
-    direct = _rewrite_pytest_tokens(list(cmd.argv), nodeids)
+    direct = _rewrite_pytest_tokens(list(cmd.argv), nodeids, preserve_selectors=preserve_selectors)
     if direct is not None:
         return replace(cmd, argv=tuple(direct))
-    shell_rewritten = _rewrite_shell_pytest_argv(cmd.argv, nodeids)
+    shell_rewritten = _rewrite_shell_pytest_argv(cmd.argv, nodeids, preserve_selectors=preserve_selectors)
     if shell_rewritten is not None:
         return replace(cmd, argv=shell_rewritten)
     return None

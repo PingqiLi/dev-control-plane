@@ -7,8 +7,11 @@ post-termination CAS finalization.
 
 from __future__ import annotations
 
+import fcntl
+import json
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -74,46 +77,109 @@ def _append_pythonpath(existing: str | None, plugin_dir: str) -> str:
 class PytestEventCapture:
     """Context manager managing host-side live pytest event capture for one step."""
 
-    def __init__(self, cmd: CheckCommand, *, parent_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        cmd: CheckCommand,
+        *,
+        parent_dir: Path | None = None,
+        event_root: Path | None = None,
+    ) -> None:
         self.cmd = cmd
         self.enabled = is_pytest_command(cmd)
         self._parent_dir = parent_dir
+        self._event_root = Path(event_root) if event_root is not None else None
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._lock_fh: Any = None
         self.plugin_dir: Path | None = None
         self.events_dir: Path | None = None
+
+    @staticmethod
+    def _chmod_quiet(path: Path, mode: int) -> None:
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
 
     def __enter__(self) -> PytestEventCapture:
         if not self.enabled:
             return self
-        kwargs: dict[str, Any] = {"prefix": "dcp-ev-"}
-        if self._parent_dir is not None and self._parent_dir.is_dir():
-            kwargs["dir"] = str(self._parent_dir)
-        self._tmpdir = tempfile.TemporaryDirectory(**kwargs)
-        root = Path(self._tmpdir.name)
-        plugin_dir = root / "plugin"
-        events_dir = root / "events"
-        plugin_dir.mkdir(mode=0o755)
-        events_dir.mkdir(mode=0o777)
-        # Ensure non-root container UIDs can traverse root/plugin and write into events_dir.
-        for path, mode in ((root, 0o755), (plugin_dir, 0o755), (events_dir, 0o777)):
+        if self._event_root is not None:
+            run_dir = self._event_root.parent
+            live_root = run_dir.parent
+            run_dir.mkdir(parents=True, exist_ok=True)
+            if live_root.name == "live-events":
+                self._chmod_quiet(live_root, 0o755)
+                self._chmod_quiet(run_dir, 0o755)
+            shutil.rmtree(self._event_root, ignore_errors=True)
+            self._event_root.mkdir(parents=True, exist_ok=True)
+            root = self._event_root
+            lock_fh = (root / ".active.lock").open("a+b")
             try:
-                os.chmod(path, mode)
-            except OSError:
-                pass
-        plugin_file = plugin_dir / f"{PLUGIN_MODULE_NAME}.py"
-        plugin_file.write_text(_PLUGIN_SOURCE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                lock_fh.close()
+                raise
+            self._lock_fh = lock_fh
+        else:
+            kwargs: dict[str, Any] = {"prefix": "dcp-ev-"}
+            if self._parent_dir is not None and self._parent_dir.is_dir():
+                kwargs["dir"] = str(self._parent_dir)
+            self._tmpdir = tempfile.TemporaryDirectory(**kwargs)
+            root = Path(self._tmpdir.name)
+
         try:
-            os.chmod(plugin_file, 0o644)
-        except OSError:
-            pass
-        self.plugin_dir = plugin_dir
-        self.events_dir = events_dir
-        return self
+            plugin_dir = root / "plugin"
+            events_dir = root / "events"
+            plugin_dir.mkdir(mode=0o755)
+            events_dir.mkdir(mode=0o777)
+            # Ensure non-root container UIDs can traverse root/plugin and write into events_dir.
+            for path, mode in ((root, 0o755), (plugin_dir, 0o755), (events_dir, 0o777)):
+                self._chmod_quiet(path, mode)
+            plugin_file = plugin_dir / f"{PLUGIN_MODULE_NAME}.py"
+            plugin_file.write_text(_PLUGIN_SOURCE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+            self._chmod_quiet(plugin_file, 0o644)
+            if self._event_root is not None:
+                meta_file = root / "meta.json"
+                meta_file.write_text(
+                    json.dumps(
+                        {"lane": self.cmd.name, "cmd_digest": self.cmd.cmd_digest},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    encoding="utf-8",
+                )
+                self._chmod_quiet(meta_file, 0o644)
+            self.plugin_dir = plugin_dir
+            self.events_dir = events_dir
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._lock_fh is not None:
+            try:
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
+        if self._event_root is not None and self.enabled:
+            shutil.rmtree(self._event_root, ignore_errors=True)
+            try:
+                self._event_root.parent.rmdir()
+            except OSError:
+                pass
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
+        self.plugin_dir = None
+        self.events_dir = None
 
     def apply_local_env(self, env: dict[str, str]) -> None:
         """Mutate ``env`` in-place to enable live pytest event capture in local sandbox."""

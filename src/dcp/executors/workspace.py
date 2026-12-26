@@ -17,6 +17,7 @@ import fcntl
 import logging
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -33,6 +34,18 @@ from ..core.errors import ValidationError
 from ..core.schema import check_git_sha, check_safe_relpath, check_slug, sha256_json
 
 _LOG = logging.getLogger(__name__)
+_SAFE_LIVE_EVENTS_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}\Z")
+
+
+def _safe_live_events_segment(value: str, label: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValidationError(f"{label} must be non-empty")
+    if raw not in (".", "..") and _SAFE_LIVE_EVENTS_RE.fullmatch(raw):
+        return raw
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._") or "item"
+    digest = sha256_json([label, raw])[:12]
+    return f"{cleaned[:64]}-{digest}"
 
 
 @dataclass(frozen=True)
@@ -249,8 +262,20 @@ class WorkspaceManager:
         self.caches_dir = self.root / "shared-caches"
         self.runs_dir = self.root / "ephemeral-runs"
         self.warm_dir = self.root / "warm-worktrees"
-        for d in (self.mirrors_dir, self.clone_staging_dir, self.caches_dir, self.runs_dir, self.warm_dir):
+        self.live_events_root = self.root / "live-events"
+        for d in (
+            self.mirrors_dir,
+            self.clone_staging_dir,
+            self.caches_dir,
+            self.runs_dir,
+            self.warm_dir,
+            self.live_events_root,
+        ):
             d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.live_events_root, 0o755)
+        except OSError:
+            pass
         self._mem_locks: dict[str, threading.Lock] = {}
         self._meta_lock = threading.Lock()
         self._warm_pool: dict[str, list[Path]] = {}
@@ -333,6 +358,23 @@ class WorkspaceManager:
     def bare_mirror_path(self, project_id: str) -> Path:
         pid = check_slug(project_id, "project_id")
         return self.mirrors_dir / f"{pid}.git"
+
+    def live_events_run_dir(self, run_id: str) -> Path:
+        """Return managed host-side live event directory for one verification run."""
+        safe_run = _safe_live_events_segment(run_id, "run_id")
+        path = (self.live_events_root / safe_run).resolve()
+        if path.parent != self.live_events_root.resolve():
+            raise ValidationError("live events run path escaped workspace root")
+        return path
+
+    def live_events_dir(self, run_id: str, lane_name: str) -> Path:
+        """Return managed host-side live event directory for one verification lane."""
+        run_dir = self.live_events_run_dir(run_id)
+        safe_lane = _safe_live_events_segment(lane_name, "lane_name")
+        path = (run_dir / safe_lane).resolve()
+        if path.parent != run_dir:
+            raise ValidationError("live events lane path escaped run root")
+        return path
 
     def ensure_commit(self, project_id: str, source_repo: Path, commit_sha: str) -> Path:
         """Thread-safe & process-safe fetch of `commit_sha` into the project's shared bare mirror."""
@@ -800,12 +842,56 @@ class WorkspaceManager:
                     )
         return removed
 
-    def cleanup_stale_runs(self, *, max_age_seconds: float = 3600.0) -> int:
-        """Sweep crashed orphaned dirs in `ephemeral-runs/` & `warm-worktrees/`, then prune mirror worktrees."""
+    @staticmethod
+    def _live_events_dir_is_locked(run_dir: Path) -> bool:
+        try:
+            children = list(run_dir.iterdir())
+        except OSError:
+            return False
+        for lane_dir in children:
+            if lane_dir.is_symlink() or not lane_dir.is_dir():
+                continue
+            lock_f = lane_dir / ".active.lock"
+            try:
+                if not lock_f.exists():
+                    continue
+                with lock_f.open("r+b") as fh:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return True
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+        return False
+
+    @staticmethod
+    def _latest_mtime(root: Path) -> float:
+        latest = root.stat().st_mtime
+        for cur, dirs, files in os.walk(root):
+            cur_p = Path(cur)
+            for name in (*dirs, *files):
+                try:
+                    st = (cur_p / name).lstat()
+                    if st.st_mtime > latest:
+                        latest = st.st_mtime
+                except FileNotFoundError:
+                    pass
+        return latest
+
+    def cleanup_stale_runs(
+        self,
+        *,
+        max_age_seconds: float = 3600.0,
+        active_run_ids: set[str] | frozenset[str] | None = None,
+    ) -> int:
+        """Sweep crashed orphaned dirs in `ephemeral-runs/`, `warm-worktrees/`, & `live-events/`."""
         now = time.time()
         with self._meta_lock:
             protected = {p.parent for paths in self._warm_pool.values() for p in paths} | set(self._warm_active)
-        removed = 0
+        removed_worktrees = 0
         for scan_dir in (self.runs_dir, self.warm_dir):
             if not scan_dir.is_dir():
                 continue
@@ -829,12 +915,34 @@ class WorkspaceManager:
                             ):
                                 continue
                         shutil.rmtree(child, ignore_errors=True)
-                        removed += 1
+                        removed_worktrees += 1
                 except FileNotFoundError:
                     pass
-        if removed > 0:
+        if removed_worktrees > 0:
             self.prune_mirror_worktrees()
-        return removed
+
+        removed_live_events = 0
+        if self.live_events_root.is_dir():
+            active_safe = (
+                {_safe_live_events_segment(rid, "run_id") for rid in active_run_ids if str(rid).strip()}
+                if active_run_ids is not None
+                else set()
+            )
+            for child in list(self.live_events_root.iterdir()):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                if child.name in active_safe:
+                    continue
+                try:
+                    if self._live_events_dir_is_locked(child):
+                        continue
+                    if active_run_ids is None and (now - self._latest_mtime(child)) < max_age_seconds:
+                        continue
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed_live_events += 1
+                except FileNotFoundError:
+                    pass
+        return removed_worktrees + removed_live_events
 
     def prune_mirror_worktrees(self) -> int:
         """Recover interrupted clones and prune published mirrors under each project's lock."""
@@ -967,10 +1075,12 @@ class WorkspaceManager:
         shared_caches = self._dir_allocated_bytes(self.caches_dir)
         ephemeral_runs = self._dir_allocated_bytes(self.runs_dir)
         warm_pool = self._dir_allocated_bytes(self.warm_dir)
+        live_events = self._dir_allocated_bytes(self.live_events_root) if self.live_events_root.is_dir() else 0
         return {
             "mirrors": mirrors,
             "shared_caches": shared_caches,
             "ephemeral_runs": ephemeral_runs,
             "warm_pool": warm_pool,
-            "total": mirrors + shared_caches + ephemeral_runs + warm_pool,
+            "live_events": live_events,
+            "total": mirrors + shared_caches + ephemeral_runs + warm_pool + live_events,
         }

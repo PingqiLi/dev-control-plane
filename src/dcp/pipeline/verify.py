@@ -32,6 +32,12 @@ from ..core.projects import ProjectSpec
 from .verification_summary import pack_summary, unpack_summary
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
 from ..core.test_failures import ingest_verification_result, load_step_event_payloads
+from .checkpoint_resume import (
+    cleanup_live_events_runs,
+    finalize_resumed_result,
+    harvest_run_live_events,
+    plan_checkpoint_resume,
+)
 from .targeted_rerun import apply_targeted_nodeids_to_run_spec
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
@@ -520,6 +526,7 @@ class VerificationService:
                 "reasons": list(resolved_spec.reasons),
                 "owner_id": owner_id,
                 "boot_epoch": boot_epoch,
+                "lane_cmd_digests": {c.name: c.cmd_digest for c in resolved_spec.commands},
             }
 
             def lookup():
@@ -532,6 +539,8 @@ class VerificationService:
                 if existing is None:
                     if tree_shas is None:
                         tree_shas = self._lane_tree_shas(spec, resolved_spec) if allow_reuse else {}
+                        if tree_shas:
+                            initial_summary["lane_tree_shas"] = dict(tree_shas)
                     existing, cached_steps = self._reserve_run(
                         spec, resolved_spec, initial_summary, tree_shas, lookup if allow_reuse else None, now,
                     )
@@ -555,14 +564,22 @@ class VerificationService:
                     if completed and all(self.db.cas.exists(ref) for ref in refs):
                         self._pin_attempt(spec.project_id, run_id, refs)
                         cached_steps = {**cached_steps, **completed}
+                resume_plan = plan_checkpoint_resume(
+                    self.db, spec.project_id, resolved_spec, exclude_run_id=run_id,
+                    tree_shas=tree_shas or {}, cached_steps=cached_steps, allow_reuse=allow_reuse, mode=mode,
+                )
                 result = self._dispatch_executor(
                     spec,
                     run_id,
-                    resolved_spec,
+                    resume_plan.execution_spec if resume_plan is not None else resolved_spec,
                     shared_venv_dir=shared_venv_dir,
                     cancel_event=cancel_event,
                     cached_steps=cached_steps,
                     capacity_priority=capacity_priority,
+                )
+                result, resumed_checkpoints, extra_pins = finalize_resumed_result(
+                    result, resolved_spec, resume_plan, cas=self.db.cas,
+                    pin_digests=lambda refs: self._pin_attempt(spec.project_id, run_id, refs),
                 )
 
                 if not allow_reuse and result.status != "passed" and mode not in ("precheck", "targeted_rerun"):
@@ -580,6 +597,7 @@ class VerificationService:
                     "reasons": list(resolved_spec.reasons),
                     "owner_id": owner_id,
                     "boot_epoch": boot_epoch,
+                    **({"resumed_checkpoints": resumed_checkpoints} if resumed_checkpoints else {}),
                 }
                 writer = self.db.cas.with_publication_pin(lambda d: self._pin_attempt(spec.project_id, run_id, [d]))
                 final_json, _ = pack_summary(summary, writer)
@@ -605,7 +623,7 @@ class VerificationService:
                         conn,
                         "verification_run",
                         f"{spec.project_id}:{run_id}",
-                        result.all_cas_digests(),
+                        [*result.all_cas_digests(), *extra_pins],
                         now=done_ts,
                     )
                     self._release_attempt(conn, spec.project_id, run_id)
@@ -1106,18 +1124,24 @@ class VerificationService:
         with self.db.read() as conn:
             has_orphans = conn.execute(f"SELECT 1 FROM cas_pins WHERE {orphan_attempt} LIMIT 1").fetchone()
         if dead_runs or has_orphans:
+            harvested_live_dirs: list[Path] = []
             with ExitStack() as publications:
                 reconciled = []
                 for pid, rid, summary, error_code in dead_runs:
                     updated = {**summary, "status": "failed", "error": error_code, "finished_at": ts, "reconciled_at": ts}
                     owner = uuid.uuid4().hex
                     writer = publications.enter_context(self.db.publication_scope(owner))
+                    checkpoints, cp_digests, live_dir = harvest_run_live_events(
+                        self.workspaces, rid, summary, error_code=error_code, cas=writer,
+                    )
+                    if checkpoints:
+                        updated["resume_checkpoints"] = checkpoints
                     text, parts = pack_summary(updated, writer)
-                    reconciled.append((pid, rid, text, owner, parts))
+                    reconciled.append((pid, rid, text, owner, (*parts, *cp_digests), cp_digests, live_dir))
                 with self.db.write() as conn:
-                    for pid, rid, summary_json, owner, parts in reconciled:
-                        if parts:
-                            self.db.transfer_publication(conn, owner, parts)
+                    for pid, rid, summary_json, owner, pub_digests, cp_digests, live_dir in reconciled:
+                        if pub_digests:
+                            self.db.transfer_publication(conn, owner, pub_digests)
                         res = conn.execute(
                             "UPDATE verification_runs SET status = 'failed', summary_json = ?, updated_at = ? "
                             "WHERE project_id = ? AND run_id = ? AND status = 'running'",
@@ -1125,7 +1149,12 @@ class VerificationService:
                         )
                         if res.rowcount > 0:
                             interrupted.append(rid)
+                            if cp_digests:
+                                self.db.pin_cas(conn, "verification_run", f"{pid}:{rid}", cp_digests, now=ts)
+                            if live_dir is not None:
+                                harvested_live_dirs.append(live_dir)
                     conn.execute(f"DELETE FROM cas_pins WHERE {orphan_attempt}")
+            cleanup_live_events_runs(harvested_live_dirs)
         return {
             "active_run_ids": sorted(active_run_ids),
             "interrupted_run_ids": sorted(interrupted),

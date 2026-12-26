@@ -345,7 +345,7 @@ class ControlPlaneApp(
             else 0
         )
         merge_intents = reconcile_pending_merge_intents(self.db, projects)
-        stale_ws = self.workspaces.cleanup_stale_runs()
+        stale_ws = self.workspaces.cleanup_stale_runs(active_run_ids=active_runs)
         pruned_mirrors = self.workspaces.prune_mirror_worktrees()
         local_nums = self.tasks.ensure_local_numbers()
         return {

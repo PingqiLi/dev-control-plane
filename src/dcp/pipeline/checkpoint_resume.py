@@ -1,0 +1,504 @@
+"""Host-side live-event harvesting and fail-closed file-level pytest checkpoint resume.
+
+Responsibilities:
+- Harvest leftover `<workspace_dir>/live-events/<run_id>/<lane>/events/` streams during
+  startup crash/restart reconciliation (`reconcile_running_runs`).
+- Compute strictly fail-closed file-level completion proofs (zero failures, zero collect
+  errors, zero worker crashes, zero malformed lines, every collected nodeid in a file
+  explicitly passed/skipped/xfail with zero interrupted/not_run).
+- Plan file-level checkpoint resume for an immediately following authoritative run on
+  the exact same `(project_id, commit_sha, plan_digest)`, verifying no unrecovered real
+  failure precedes the restart interruption and rewriting only eligible pytest lanes.
+- Finalize dual-segment audit provenance and restore canonical command argv/digests so
+  `lane_cache` and CAS pinning remain consistent.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shutil
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from ..core.cas import ContentStore
+from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
+from ..core.db import StateDB
+from ..core.errors import ValidationError
+from ..core.test_events import parse_pytest_events_dir
+from ..executors.pytest_events_runtime import is_pytest_command
+from .targeted_rerun import rewrite_command_for_targeted_nodeids, validate_targeted_nodeids
+from .verification_summary import unpack_summary
+
+_LOG = logging.getLogger(__name__)
+
+_CI_ROWS = "coalesce(json_extract(summary_json, '$.mode'), '') NOT IN ('precheck', 'targeted_rerun')"
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+@dataclass(frozen=True)
+class ResumedLanePlan:
+    lane: str
+    from_run_id: str
+    prior_events_cas_sha256: str
+    completed_test_files: tuple[str, ...]
+    remaining_test_files: tuple[str, ...]
+    original_cmd: CheckCommand
+    rewritten_cmd: CheckCommand
+    collected_count: int
+    completed_nodeids_count: int
+
+
+@dataclass(frozen=True)
+class CheckpointResumePlan:
+    from_run_id: str
+    execution_spec: RunSpec
+    resumed_lanes: dict[str, ResumedLanePlan]
+
+
+def _is_safe_py_file(path: Any) -> bool:
+    if not isinstance(path, str):
+        return False
+    raw = path.strip()
+    if not raw or raw != path:
+        return False
+    if "::" in raw or not raw.endswith(".py"):
+        return False
+    if raw.startswith(("/", "-")) or _CONTROL_CHARS_RE.search(raw):
+        return False
+    return ".." not in Path(raw).parts
+
+
+def compute_file_level_checkpoint(
+    ev_summary: dict[str, Any] | None,
+    cas_payload: dict[str, Any] | None,
+) -> tuple[list[str], list[str], int, int] | None:
+    """Compute strictly fail-closed `(completed_files, remaining_files, collected_count, completed_nodeids)`."""
+    if not isinstance(ev_summary, dict) or not isinstance(cas_payload, dict):
+        return None
+    if ev_summary.get("capture_status") not in ("partial", "complete"):
+        return None
+    if (
+        int(ev_summary.get("collect_errors") or 0) != 0
+        or int(ev_summary.get("failed") or 0) != 0
+        or int(ev_summary.get("worker_crashes") or 0) != 0
+        or int(ev_summary.get("malformed_lines") or 0) != 0
+    ):
+        return None
+    if cas_payload.get("worker_downs"):
+        return None
+
+    raw_collected = cas_payload.get("collected_nodeids")
+    if not isinstance(raw_collected, list) or not raw_collected:
+        return None
+    collected_nodeids = [str(n) for n in raw_collected if isinstance(n, str) and n.strip()]
+    expected_collected = int(ev_summary.get("collected") or 0)
+    if not collected_nodeids or len(collected_nodeids) != expected_collected:
+        return None
+
+    file_to_nodeids: dict[str, list[str]] = {}
+    file_order: list[str] = []
+    for nid in collected_nodeids:
+        file_part = nid.split("::", 1)[0]
+        if not _is_safe_py_file(file_part):
+            return None
+        if file_part not in file_to_nodeids:
+            file_to_nodeids[file_part] = []
+            file_order.append(file_part)
+        file_to_nodeids[file_part].append(nid)
+
+    passed_set = {str(n) for n in (cas_payload.get("passed_nodeids") or ()) if isinstance(n, str)}
+    skipped_set = {str(n) for n in (cas_payload.get("skipped_nodeids") or ()) if isinstance(n, str)}
+    xfail_set = {str(n) for n in (cas_payload.get("xfail_nodeids") or ()) if isinstance(n, str)}
+    failed_set = {str(n) for n in (cas_payload.get("failed_nodeids") or ()) if isinstance(n, str)}
+    if failed_set:
+        return None
+    interrupted_set = {
+        str(it.get("nodeid"))
+        for it in (cas_payload.get("interrupted_tests") or ())
+        if isinstance(it, dict) and isinstance(it.get("nodeid"), str) and it.get("nodeid")
+    }
+    not_run_set = {str(n) for n in (cas_payload.get("not_run_nodeids") or ()) if isinstance(n, str)}
+
+    cleanly_completed = (passed_set | skipped_set | xfail_set) - failed_set - interrupted_set - not_run_set
+
+    completed_test_files: list[str] = []
+    remaining_test_files: list[str] = []
+    completed_nodeids_count = 0
+    for fpath in file_order:
+        nids = file_to_nodeids[fpath]
+        if nids and all(
+            (nid in cleanly_completed)
+            and (nid not in failed_set)
+            and (nid not in interrupted_set)
+            and (nid not in not_run_set)
+            for nid in nids
+        ):
+            completed_test_files.append(fpath)
+            completed_nodeids_count += len(nids)
+        else:
+            remaining_test_files.append(fpath)
+
+    return completed_test_files, remaining_test_files, len(collected_nodeids), completed_nodeids_count
+
+
+def _read_lane_meta(lane_dir: Path) -> tuple[str | None, str | None]:
+    meta_path = lane_dir / "meta.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return None, None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    lane = str(raw.get("lane") or "").strip() or None
+    cmd_digest = str(raw.get("cmd_digest") or "").strip() or None
+    return lane, cmd_digest
+
+
+def harvest_run_live_events(
+    workspaces: Any,
+    run_id: str,
+    summary: dict[str, Any],
+    *,
+    error_code: str,
+    cas: ContentStore,
+) -> tuple[dict[str, dict[str, Any]], tuple[str, ...], Path | None]:
+    """Harvest leftover `<workspace_dir>/live-events/<run_id>` lanes into CAS checkpoints."""
+    live_run_dir_fn = getattr(workspaces, "live_events_run_dir", None)
+    if not callable(live_run_dir_fn):
+        return {}, (), None
+    try:
+        run_dir = Path(live_run_dir_fn(run_id))
+    except Exception:
+        return {}, (), None
+    if run_dir.is_symlink() or not run_dir.is_dir():
+        return {}, (), None
+
+    if error_code != "interrupted_by_restart" or summary.get("mode") in ("precheck", "targeted_rerun"):
+        return {}, (), run_dir
+
+    planned_cmd_digests = (
+        summary.get("lane_cmd_digests") if isinstance(summary.get("lane_cmd_digests"), dict) else {}
+    )
+    planned_tree_shas = (
+        summary.get("lane_tree_shas") if isinstance(summary.get("lane_tree_shas"), dict) else {}
+    )
+
+    checkpoints: dict[str, dict[str, Any]] = {}
+    digests: list[str] = []
+    try:
+        lane_dirs = sorted(run_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}, (), run_dir
+
+    for lane_dir in lane_dirs:
+        if lane_dir.is_symlink() or not lane_dir.is_dir():
+            continue
+        events_dir = lane_dir / "events"
+        if events_dir.is_symlink() or not events_dir.is_dir():
+            continue
+        meta_lane, meta_cmd_digest = _read_lane_meta(lane_dir)
+        lane = meta_lane or lane_dir.name
+        planned_digest = planned_cmd_digests.get(lane)
+        cmd_digest = meta_cmd_digest or (str(planned_digest) if isinstance(planned_digest, str) else None)
+        raw_tree = planned_tree_shas.get(lane)
+        tree_sha = str(raw_tree) if isinstance(raw_tree, str) and raw_tree else None
+
+        ev_summary, cas_payload = parse_pytest_events_dir(
+            events_dir,
+            step_name=lane,
+            exit_code=-9,
+            timed_out=False,
+            cancelled=False,
+            oom_killed=None,
+        )
+        computed = compute_file_level_checkpoint(ev_summary, cas_payload)
+        if computed is None or cas_payload is None:
+            continue
+        completed_files, remaining_files, collected_count, completed_nodeids_count = computed
+        ref = cas.put_json(cas_payload)
+        digests.append(ref.sha256)
+        checkpoints[lane] = {
+            "lane": lane,
+            "events_cas_sha256": ref.sha256,
+            "completed_test_files": completed_files,
+            "remaining_test_files": remaining_files,
+            "collected_count": collected_count,
+            "completed_nodeids_count": completed_nodeids_count,
+            "tree_sha": tree_sha,
+            "cmd_digest": cmd_digest,
+        }
+
+    return checkpoints, tuple(dict.fromkeys(digests)), run_dir
+
+
+def cleanup_live_events_runs(run_dirs: Iterable[Path]) -> None:
+    """Remove harvested `<workspace_dir>/live-events/<run_id>` directories after DB commit."""
+    for path in run_dirs:
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            _LOG.warning("Failed to remove harvested live-events dir %s", path, exc_info=True)
+
+
+def _is_clean_restart_interruption(row_status: str, summary: dict[str, Any], plan_digest: str) -> bool:
+    if row_status != "failed":
+        return False
+    if summary.get("error") != "interrupted_by_restart":
+        return False
+    if summary.get("reconciled_at") is None:
+        return False
+    if summary.get("mode") in ("precheck", "targeted_rerun"):
+        return False
+    if summary.get("plan_digest") != plan_digest:
+        return False
+    raw_steps = summary.get("steps")
+    if isinstance(raw_steps, list):
+        for step in raw_steps:
+            if not isinstance(step, dict):
+                return False
+            if (
+                int(step.get("exit_code", 0)) != 0
+                or bool(step.get("timed_out"))
+                or bool(step.get("cancelled"))
+                or step.get("oom_killed") is True
+            ):
+                return False
+    return True
+
+
+def _validate_lane_checkpoint(
+    cmd: CheckCommand,
+    cp: Any,
+    *,
+    tree_shas: dict[str, str],
+    cas: ContentStore,
+) -> tuple[str, tuple[str, ...], tuple[str, ...], int, int] | None:
+    if not isinstance(cp, dict):
+        return None
+    if cp.get("lane") != cmd.name:
+        return None
+    if cp.get("cmd_digest") != cmd.cmd_digest:
+        return None
+    cp_tree = cp.get("tree_sha")
+    if cp_tree is not None and tree_shas.get(cmd.name) != cp_tree:
+        return None
+    ev_sha = cp.get("events_cas_sha256")
+    if not isinstance(ev_sha, str) or not _DIGEST_RE.fullmatch(ev_sha):
+        return None
+    try:
+        if not cas.exists(ev_sha):
+            return None
+    except Exception:
+        return None
+
+    raw_completed = cp.get("completed_test_files")
+    raw_remaining = cp.get("remaining_test_files")
+    if not isinstance(raw_completed, list) or not isinstance(raw_remaining, list):
+        return None
+    if not raw_completed or not raw_remaining:
+        return None
+    if not all(_is_safe_py_file(f) for f in raw_completed) or not all(_is_safe_py_file(f) for f in raw_remaining):
+        return None
+    if len(set(raw_completed)) != len(raw_completed) or len(set(raw_remaining)) != len(raw_remaining):
+        return None
+    if not set(raw_completed).isdisjoint(set(raw_remaining)):
+        return None
+    try:
+        completed = validate_targeted_nodeids(raw_completed)
+        remaining = validate_targeted_nodeids(raw_remaining)
+    except ValidationError:
+        return None
+    if len(completed) != len(raw_completed) or len(remaining) != len(raw_remaining):
+        return None
+    collected_count = int(cp.get("collected_count") or 0)
+    completed_nodeids_count = int(cp.get("completed_nodeids_count") or 0)
+    if collected_count <= 0 or completed_nodeids_count <= 0 or completed_nodeids_count >= collected_count:
+        return None
+    return ev_sha, completed, remaining, collected_count, completed_nodeids_count
+
+
+def plan_checkpoint_resume(
+    db: StateDB,
+    project_id: str,
+    resolved_spec: RunSpec,
+    *,
+    exclude_run_id: str,
+    tree_shas: dict[str, str],
+    cached_steps: dict[str, StepResult],
+    allow_reuse: bool,
+    mode: str | None,
+) -> CheckpointResumePlan | None:
+    """Plan fail-closed file-level pytest checkpoint resume from an immediately preceding restart."""
+    if not allow_reuse or mode in ("precheck", "targeted_rerun"):
+        return None
+    if resolved_spec.executor not in ("local_sandbox", "docker_host"):
+        return None
+
+    plan_digest = resolved_spec.plan_digest
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT run_id, status, summary_json FROM verification_runs "
+            "WHERE project_id = ? AND commit_sha = ? AND run_id != ? "
+            "AND json_extract(summary_json, '$.plan_digest') = ? "
+            f"AND {_CI_ROWS} ORDER BY created_at DESC, rowid DESC",
+            (project_id, resolved_spec.commit_sha, exclude_run_id, plan_digest),
+        ).fetchall()
+    if not rows:
+        return None
+
+    prev = rows[0]
+    try:
+        prev_summary = unpack_summary(prev["summary_json"], db.cas)
+    except Exception:
+        return None
+    if not isinstance(prev_summary, dict):
+        return None
+    if not _is_clean_restart_interruption(str(prev["status"]), prev_summary, plan_digest):
+        return None
+    raw_checkpoints = prev_summary.get("resume_checkpoints")
+    if not isinstance(raw_checkpoints, dict) or not raw_checkpoints:
+        return None
+
+    # Fail closed if any unrecovered non-restart failure precedes this restart interruption.
+    for older in rows[1:]:
+        older_status = str(older["status"])
+        if older_status == "passed":
+            break
+        if older_status != "failed":
+            return None
+        try:
+            older_summary = unpack_summary(older["summary_json"], db.cas)
+        except Exception:
+            return None
+        if not isinstance(older_summary, dict):
+            return None
+        if not _is_clean_restart_interruption(older_status, older_summary, plan_digest):
+            return None
+
+    from_run_id = str(prev["run_id"])
+    new_commands: list[CheckCommand] = []
+    resumed_lanes: dict[str, ResumedLanePlan] = {}
+    for cmd in resolved_spec.commands:
+        if cmd.name in cached_steps or not is_pytest_command(cmd):
+            new_commands.append(cmd)
+            continue
+        validated = _validate_lane_checkpoint(
+            cmd, raw_checkpoints.get(cmd.name), tree_shas=tree_shas, cas=db.cas
+        )
+        if validated is None:
+            new_commands.append(cmd)
+            continue
+        ev_sha, completed, remaining, collected_count, completed_nodeids_count = validated
+        rewritten = rewrite_command_for_targeted_nodeids(cmd, remaining, preserve_selectors=True)
+        if rewritten is None:
+            new_commands.append(cmd)
+            continue
+        resumed_lanes[cmd.name] = ResumedLanePlan(
+            lane=cmd.name,
+            from_run_id=from_run_id,
+            prior_events_cas_sha256=ev_sha,
+            completed_test_files=completed,
+            remaining_test_files=remaining,
+            original_cmd=cmd,
+            rewritten_cmd=rewritten,
+            collected_count=collected_count,
+            completed_nodeids_count=completed_nodeids_count,
+        )
+        new_commands.append(rewritten)
+
+    if not resumed_lanes:
+        return None
+    return CheckpointResumePlan(
+        from_run_id=from_run_id,
+        execution_spec=replace(resolved_spec, commands=tuple(new_commands)),
+        resumed_lanes=resumed_lanes,
+    )
+
+
+def finalize_resumed_result(
+    result: VerificationResult,
+    resolved_spec: RunSpec,
+    resume_plan: CheckpointResumePlan | None,
+    *,
+    cas: ContentStore,
+    pin_digests: Callable[[list[str]], None] | None = None,
+) -> tuple[VerificationResult, dict[str, dict[str, Any]], tuple[str, ...]]:
+    """Verify resumed steps, restore canonical argv/digests, and build dual-segment provenance."""
+    if resume_plan is None or not resume_plan.resumed_lanes:
+        return result, {}, ()
+
+    final_steps: list[StepResult] = []
+    resumed_checkpoints: dict[str, dict[str, Any]] = {}
+    extra_pins: list[str] = []
+    any_forced_fail = False
+
+    for step in result.steps:
+        lp = resume_plan.resumed_lanes.get(step.name)
+        if lp is None:
+            final_steps.append(step)
+            continue
+        ev_ok = True
+        if isinstance(step.test_summary, dict):
+            ev_ok = (
+                step.test_summary.get("capture_status") != "unknown"
+                and int(step.test_summary.get("failed") or 0) == 0
+                and int(step.test_summary.get("collect_errors") or 0) == 0
+                and int(step.test_summary.get("worker_crashes") or 0) == 0
+            )
+        if step.passed and ev_ok:
+            final_steps.append(replace(step, argv=lp.original_cmd.argv))
+            resumed_checkpoints[step.name] = {
+                "from_run_id": lp.from_run_id,
+                "prior_events_cas_sha256": lp.prior_events_cas_sha256,
+                "resumed_events_cas_sha256": step.test_events_cas_sha256,
+                "completed_test_files": list(lp.completed_test_files),
+                "resumed_test_files": list(lp.remaining_test_files),
+                "completed_test_files_count": len(lp.completed_test_files),
+                "resumed_test_files_count": len(lp.remaining_test_files),
+            }
+            extra_pins.append(lp.prior_events_cas_sha256)
+        else:
+            if step.passed and not ev_ok:
+                step = replace(step, exit_code=1)
+                any_forced_fail = True
+            final_steps.append(step)
+
+    final_status = result.status
+    final_error = result.error
+    if any_forced_fail and final_status == "passed":
+        final_status = "failed"
+        final_error = (
+            "; ".join(s.failure_summary() for s in final_steps if not s.passed) or "verification_failed"
+        )
+
+    if not resumed_checkpoints and not any_forced_fail:
+        return result, {}, ()
+
+    writer = cas.with_publication_pin(lambda d: pin_digests([d])) if pin_digests else cas
+    ev_doc: dict[str, Any] = {
+        "run_id": result.run_id,
+        "plan": resolved_spec.to_dict(),
+        "status": final_status,
+        "error": final_error,
+        "steps": [s.to_dict() for s in final_steps],
+    }
+    if resumed_checkpoints:
+        ev_doc["resumed_checkpoints"] = resumed_checkpoints
+    ev_ref = writer.put_json(ev_doc)
+    updated = replace(
+        result,
+        status=final_status,
+        error=final_error,
+        steps=tuple(final_steps),
+        evidence_cas_sha256=ev_ref.sha256,
+        workspace_bytes_written=result.workspace_bytes_written + ev_ref.stored_bytes,
+    )
+    return updated, resumed_checkpoints, tuple(dict.fromkeys(extra_pins))

@@ -330,7 +330,7 @@ class _EventStreamPlugin:
             if self.xdist_mode != "none":
                 return
             items = getattr(session, "items", None) or ()
-            self.emit_collection([str(item.nodeid) for item in items], fsync=False)
+            self.emit_collection([str(item.nodeid) for item in items], fsync=True)
         except Exception:
             pass
 

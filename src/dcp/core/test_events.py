@@ -149,7 +149,10 @@ def _build_unknown_payload(
         "timed_out": timed_out,
         "cancelled": cancelled,
         "oom_killed": oom_killed,
+        "collected_nodeids": [],
         "passed_nodeids": [],
+        "skipped_nodeids": [],
+        "xfail_nodeids": [],
         "not_run_nodeids": [],
         "worker_downs": [],
     }
@@ -352,6 +355,8 @@ def parse_pytest_events_dir(
     failed_nodeids_set = {f["nodeid"] for f in failures}
     # A node that failed in setup/teardown or crashed is not counted as purely passed.
     effective_passed = sorted(passed_nodeids - failed_nodeids_set)
+    effective_skipped = sorted(skipped_nodeids - failed_nodeids_set)
+    effective_xfail = sorted(xfail_nodeids - failed_nodeids_set)
 
     interrupted_tests: list[dict[str, Any]] = []
     interrupted_nodeids: set[str] = set()
@@ -394,8 +399,8 @@ def parse_pytest_events_dir(
         "collected": len(collected_order),
         "passed": len(effective_passed),
         "failed": len(failures),
-        "skipped": len(skipped_nodeids - failed_nodeids_set),
-        "xfail": len(xfail_nodeids - failed_nodeids_set),
+        "skipped": len(effective_skipped),
+        "xfail": len(effective_xfail),
         "interrupted": len(interrupted_tests),
         "not_run": len(not_run_nodeids),
         "worker_crashes": worker_crash_count,
@@ -419,7 +424,10 @@ def parse_pytest_events_dir(
         "oom_killed": oom_killed,
         "failures": failures,
         "interrupted_tests": interrupted_tests,
+        "collected_nodeids": collected_order,
         "passed_nodeids": effective_passed,
+        "skipped_nodeids": effective_skipped,
+        "xfail_nodeids": effective_xfail,
         "not_run_nodeids": not_run_nodeids,
         "worker_downs": worker_downs,
     }

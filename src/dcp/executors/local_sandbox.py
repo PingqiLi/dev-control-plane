@@ -64,7 +64,9 @@ class LocalSandboxExecutor:
     def _run_admitted(self, cmd, *, run_id, source_dir, base_env, cancel_event, capacity_priority=0):
         gate = self.capacity_gate
         if gate is None:
-            return self._run_one(cmd, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event)
+            return self._run_one(
+                cmd, run_id=run_id, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event
+            )
         lease, waited = acquire_capacity(
             gate, f"local:{uuid.uuid4().hex}", capacity_priority=capacity_priority,
             owner=f"{self.workspaces.owner_id}:{run_id}:{cmd.name}",
@@ -75,7 +77,9 @@ class LocalSandboxExecutor:
             return StepResult(name=cmd.name, argv=cmd.argv, exit_code=-9, duration_seconds=0.0,
                               cancelled=True, stop_reason="cancelled", queue_wait_seconds=waited), 0
         try:
-            result, size = self._run_one(cmd, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event)
+            result, size = self._run_one(
+                cmd, run_id=run_id, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event
+            )
             return replace(result, queue_wait_seconds=waited), size
         finally:
             gate.release(lease.lease_id, cleanup_verified=True)
@@ -84,6 +88,7 @@ class LocalSandboxExecutor:
         self,
         cmd: CheckCommand,
         *,
+        run_id: str | None = None,
         source_dir: Path,
         base_env: dict[str, str],
         cancel_event: threading.Event | None,
@@ -109,7 +114,12 @@ class LocalSandboxExecutor:
                 env.update(TMPDIR=private_tmp, PYTEST_BASETEMP=str(Path(private_tmp) / "pytest"))
             elif "TMPDIR" in base_env:
                 env["TMPDIR"] = base_env["TMPDIR"]
-            ev_cap = stack.enter_context(PytestEventCapture(cmd))
+            ev_root = (
+                self.workspaces.live_events_dir(run_id, cmd.name)
+                if run_id and hasattr(self.workspaces, "live_events_dir")
+                else None
+            )
+            ev_cap = stack.enter_context(PytestEventCapture(cmd, event_root=ev_root))
             ev_cap.apply_local_env(env)
             proc = subprocess.Popen(
                 list(cmd.argv),

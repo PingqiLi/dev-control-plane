@@ -954,7 +954,7 @@ class DockerHostExecutor:
         merged_service_env: dict[str, str] = {}
         started_sidecars: list[tuple[str, str]] = []
         created_targets: list[str] = []
-        with PytestEventCapture(cmd) as ev_cap:
+        with PytestEventCapture(cmd, event_root=self.workspaces.live_events_dir(run_id, cmd.name)) as ev_cap:
             try:
                 for svc_idx, (svc, _provider) in enumerate(sidecar_services):
                     sname = self._sidecar_container_name(svc.kind, run_id, idx, exec_tok, svc_idx)
