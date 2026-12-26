@@ -515,21 +515,16 @@ class VerificationService:
             run_id = f"vr-{uuid.uuid4().hex[:16]}"
             owner_id = self.workspaces.owner_id
             boot_epoch = getattr(self.docker_executor, "boot_epoch", None)
+            lane_env_keys = {c.name: self._lane_env_key(spec, resolved_spec, c) for c in resolved_spec.commands}
+            integ_meta = {k: v for k, v in (("base_sha", base_sha), ("integration_tree_sha", integration_tree_sha)) if v}
             initial_summary = {
-                "run_id": run_id,
-                "project_id": spec.project_id,
-                "aggregate_key": resolved_spec.aggregate_key,
-                "commit_sha": resolved_spec.commit_sha,
-                "executor": resolved_spec.executor,
-                "status": "running",
-                "steps": [],
-                "plan_digest": plan_digest,
-                "fail_fast": resolved_spec.fail_fast,
-                "mode": mode,
-                "reasons": list(resolved_spec.reasons),
-                "owner_id": owner_id,
-                "boot_epoch": boot_epoch,
+                "run_id": run_id, "project_id": spec.project_id, "aggregate_key": resolved_spec.aggregate_key,
+                "commit_sha": resolved_spec.commit_sha, "executor": resolved_spec.executor, "status": "running",
+                "steps": [], "plan_digest": plan_digest, "fail_fast": resolved_spec.fail_fast,
+                "docker_image": resolved_spec.docker_image, "shared_cache_key": resolved_spec.shared_cache_key,
+                "mode": mode, "reasons": list(resolved_spec.reasons), "owner_id": owner_id, "boot_epoch": boot_epoch,
                 "lane_cmd_digests": {c.name: c.cmd_digest for c in resolved_spec.commands},
+                "lane_env_keys": lane_env_keys, **integ_meta,
             }
 
             def lookup():
@@ -570,6 +565,7 @@ class VerificationService:
                 resume_plan = plan_checkpoint_resume(
                     self.db, spec.project_id, resolved_spec, exclude_run_id=run_id,
                     tree_shas=tree_shas or {}, cached_steps=cached_steps, allow_reuse=allow_reuse, mode=mode,
+                    integration_tree_sha=integration_tree_sha, base_sha=base_sha, lane_env_keys=lane_env_keys,
                 )
                 result = self._dispatch_executor(
                     spec,
@@ -611,6 +607,7 @@ class VerificationService:
                     "reasons": list(resolved_spec.reasons),
                     "owner_id": owner_id,
                     "boot_epoch": boot_epoch,
+                    **integ_meta,
                     **({"resumed_checkpoints": resumed_checkpoints} if resumed_checkpoints else {}),
                 }
                 writer = self.db.cas.with_publication_pin(lambda d: self._pin_attempt(spec.project_id, run_id, [d]))

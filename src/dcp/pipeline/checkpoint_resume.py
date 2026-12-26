@@ -7,8 +7,10 @@ Responsibilities:
   errors, zero worker crashes, zero malformed lines, every collected nodeid in a file
   explicitly passed/skipped/xfail with zero interrupted/not_run).
 - Plan file-level checkpoint resume for an immediately following authoritative run on
-  the exact same `(project_id, commit_sha, plan_digest)`, verifying no unrecovered real
-  failure precedes the restart interruption and rewriting only eligible pytest lanes.
+  the exact same `(project_id, commit_sha, plan_digest)`, or via fail-closed
+  `integration_tree_sha` + `base_sha` matching across synthetic merge-preview retries,
+  verifying no unrecovered real failure precedes the restart interruption and rewriting
+  only eligible pytest lanes.
 - Finalize dual-segment audit provenance and restore canonical command argv/digests so
   `lane_cache` and CAS pinning remain consistent.
 """
@@ -193,6 +195,9 @@ def harvest_run_live_events(
     planned_tree_shas = (
         summary.get("lane_tree_shas") if isinstance(summary.get("lane_tree_shas"), dict) else {}
     )
+    planned_env_keys = (
+        summary.get("lane_env_keys") if isinstance(summary.get("lane_env_keys"), dict) else {}
+    )
 
     checkpoints: dict[str, dict[str, Any]] = {}
     digests: list[str] = []
@@ -213,6 +218,8 @@ def harvest_run_live_events(
         cmd_digest = meta_cmd_digest or (str(planned_digest) if isinstance(planned_digest, str) else None)
         raw_tree = planned_tree_shas.get(lane)
         tree_sha = str(raw_tree) if isinstance(raw_tree, str) and raw_tree else None
+        raw_env_key = planned_env_keys.get(lane)
+        env_key = str(raw_env_key) if isinstance(raw_env_key, str) and raw_env_key else None
 
         ev_summary, cas_payload = parse_pytest_events_dir(
             events_dir,
@@ -228,7 +235,7 @@ def harvest_run_live_events(
         completed_files, remaining_files, collected_count, completed_nodeids_count = computed
         ref = cas.put_json(cas_payload)
         digests.append(ref.sha256)
-        checkpoints[lane] = {
+        cp: dict[str, Any] = {
             "lane": lane,
             "events_cas_sha256": ref.sha256,
             "completed_test_files": completed_files,
@@ -238,6 +245,9 @@ def harvest_run_live_events(
             "tree_sha": tree_sha,
             "cmd_digest": cmd_digest,
         }
+        if env_key is not None:
+            cp["env_key"] = env_key
+        checkpoints[lane] = cp
 
     return checkpoints, tuple(dict.fromkeys(digests)), run_dir
 
@@ -333,7 +343,7 @@ def settle_maintenance_interrupted_run(
     return replace(result, status="failed", steps=(), evidence_cas_sha256=None, error=error)
 
 
-def _is_clean_restart_interruption(row_status: str, summary: dict[str, Any], plan_digest: str) -> bool:
+def _is_clean_restart_base(row_status: str, summary: dict[str, Any]) -> bool:
     if row_status != "failed":
         return False
     if summary.get("error") != "interrupted_by_restart":
@@ -343,8 +353,6 @@ def _is_clean_restart_interruption(row_status: str, summary: dict[str, Any], pla
     if summary.get("lane_reuse_blocked") or summary.get("cancelled"):
         return False
     if summary.get("mode") in ("precheck", "targeted_rerun"):
-        return False
-    if summary.get("plan_digest") != plan_digest:
         return False
     raw_steps = summary.get("steps")
     if isinstance(raw_steps, list):
@@ -358,6 +366,37 @@ def _is_clean_restart_interruption(row_status: str, summary: dict[str, Any], pla
                 or step.get("oom_killed") is True
             ):
                 return False
+    elif raw_steps is not None:
+        return False
+    return True
+
+
+def _is_clean_restart_interruption(row_status: str, summary: dict[str, Any], plan_digest: str) -> bool:
+    return _is_clean_restart_base(row_status, summary) and summary.get("plan_digest") == plan_digest
+
+
+def _is_clean_integration_restart_interruption(
+    row_status: str,
+    summary: dict[str, Any],
+    resolved_spec: RunSpec,
+    *,
+    integration_tree_sha: str,
+    base_sha: str,
+) -> bool:
+    if not _is_clean_restart_base(row_status, summary):
+        return False
+    if summary.get("integration_tree_sha") != integration_tree_sha:
+        return False
+    if summary.get("base_sha") != base_sha:
+        return False
+    if summary.get("executor") != resolved_spec.executor:
+        return False
+    if summary.get("fail_fast") != resolved_spec.fail_fast:
+        return False
+    if "docker_image" in summary and summary.get("docker_image") != resolved_spec.docker_image:
+        return False
+    if "shared_cache_key" in summary and summary.get("shared_cache_key") != resolved_spec.shared_cache_key:
+        return False
     return True
 
 
@@ -367,6 +406,8 @@ def _validate_lane_checkpoint(
     *,
     tree_shas: dict[str, str],
     cas: ContentStore,
+    lane_env_keys: dict[str, str] | None = None,
+    require_tree_sha: bool = False,
 ) -> tuple[str, tuple[str, ...], tuple[str, ...], int, int] | None:
     if not isinstance(cp, dict):
         return None
@@ -375,8 +416,29 @@ def _validate_lane_checkpoint(
     if cp.get("cmd_digest") != cmd.cmd_digest:
         return None
     cp_tree = cp.get("tree_sha")
-    if cp_tree is not None and tree_shas.get(cmd.name) != cp_tree:
+    cur_tree = tree_shas.get(cmd.name)
+    if require_tree_sha:
+        if (
+            not isinstance(cp_tree, str)
+            or not cp_tree
+            or not isinstance(cur_tree, str)
+            or not cur_tree
+            or cur_tree != cp_tree
+        ):
+            return None
+    elif cp_tree is not None and cur_tree != cp_tree:
         return None
+    cp_env = cp.get("env_key")
+    if cp_env is not None or require_tree_sha:
+        cur_env = lane_env_keys.get(cmd.name) if isinstance(lane_env_keys, dict) else None
+        if (
+            not isinstance(cp_env, str)
+            or not cp_env
+            or not isinstance(cur_env, str)
+            or not cur_env
+            or cur_env != cp_env
+        ):
+            return None
     ev_sha = cp.get("events_cas_sha256")
     if not isinstance(ev_sha, str) or not _DIGEST_RE.fullmatch(ev_sha):
         return None
@@ -427,6 +489,104 @@ def _unpack_unblocked_summary(raw_summary: str, cas: ContentStore) -> dict[str, 
     return summary
 
 
+def _select_resume_source(
+    db: StateDB,
+    project_id: str,
+    resolved_spec: RunSpec,
+    *,
+    exclude_run_id: str,
+    integration_tree_sha: str | None,
+    base_sha: str | None,
+) -> tuple[str, dict[str, Any], bool] | None:
+    """Resolve the prior restart row and checkpoints via exact plan or integration_tree fallback."""
+    plan_digest = resolved_spec.plan_digest
+    use_integration = False
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT run_id, status, summary_json FROM verification_runs "
+            "WHERE project_id = ? AND commit_sha = ? AND run_id != ? "
+            "AND json_extract(summary_json, '$.plan_digest') = ? "
+            f"AND {_CI_ROWS} ORDER BY created_at DESC, rowid DESC",
+            (project_id, resolved_spec.commit_sha, exclude_run_id, plan_digest),
+        ).fetchall()
+        if (
+            not rows
+            and isinstance(integration_tree_sha, str)
+            and integration_tree_sha.strip()
+            and isinstance(base_sha, str)
+            and base_sha.strip()
+        ):
+            rows = conn.execute(
+                "SELECT run_id, status, summary_json FROM verification_runs "
+                "WHERE project_id = ? AND aggregate_key = ? AND run_id != ? "
+                "AND json_extract(summary_json, '$.integration_tree_sha') = ? "
+                f"AND {_CI_ROWS} ORDER BY created_at DESC, rowid DESC",
+                (project_id, resolved_spec.aggregate_key, exclude_run_id, integration_tree_sha),
+            ).fetchall()
+            use_integration = True
+    if not rows:
+        return None
+
+    prev = rows[0]
+    prev_summary = _unpack_unblocked_summary(prev["summary_json"], db.cas)
+    if prev_summary is None:
+        return None
+    if use_integration:
+        assert integration_tree_sha is not None and base_sha is not None
+        if not _is_clean_integration_restart_interruption(
+            str(prev["status"]),
+            prev_summary,
+            resolved_spec,
+            integration_tree_sha=integration_tree_sha,
+            base_sha=base_sha,
+        ):
+            return None
+    elif not _is_clean_restart_interruption(str(prev["status"]), prev_summary, plan_digest):
+        return None
+
+    raw_checkpoints = prev_summary.get("resume_checkpoints")
+    if not isinstance(raw_checkpoints, dict) or not raw_checkpoints:
+        return None
+
+    # Fail closed if any unrecovered non-restart failure precedes this restart interruption.
+    for older in rows[1:]:
+        older_status = str(older["status"])
+        if use_integration:
+            assert integration_tree_sha is not None and base_sha is not None
+            older_summary = _unpack_unblocked_summary(older["summary_json"], db.cas)
+            if older_summary is None:
+                return None
+            if older_status == "passed":
+                if (
+                    older_summary.get("integration_tree_sha") == integration_tree_sha
+                    and older_summary.get("base_sha") == base_sha
+                ):
+                    break
+                continue
+            if older_status != "failed":
+                return None
+            if not _is_clean_integration_restart_interruption(
+                older_status,
+                older_summary,
+                resolved_spec,
+                integration_tree_sha=integration_tree_sha,
+                base_sha=base_sha,
+            ):
+                return None
+        else:
+            if older_status == "passed":
+                break
+            if older_status != "failed":
+                return None
+            older_summary = _unpack_unblocked_summary(older["summary_json"], db.cas)
+            if older_summary is None:
+                return None
+            if not _is_clean_restart_interruption(older_status, older_summary, plan_digest):
+                return None
+
+    return str(prev["run_id"]), raw_checkpoints, use_integration
+
+
 def plan_checkpoint_resume(
     db: StateDB,
     project_id: str,
@@ -437,6 +597,9 @@ def plan_checkpoint_resume(
     cached_steps: dict[str, StepResult],
     allow_reuse: bool,
     mode: str | None,
+    integration_tree_sha: str | None = None,
+    base_sha: str | None = None,
+    lane_env_keys: dict[str, str] | None = None,
 ) -> CheckpointResumePlan | None:
     """Plan fail-closed file-level pytest checkpoint resume from an immediately preceding restart."""
     if not allow_reuse or mode in ("precheck", "targeted_rerun"):
@@ -444,42 +607,18 @@ def plan_checkpoint_resume(
     if resolved_spec.executor not in ("local_sandbox", "docker_host"):
         return None
 
-    plan_digest = resolved_spec.plan_digest
-    with db.read() as conn:
-        rows = conn.execute(
-            "SELECT run_id, status, summary_json FROM verification_runs "
-            "WHERE project_id = ? AND commit_sha = ? AND run_id != ? "
-            "AND json_extract(summary_json, '$.plan_digest') = ? "
-            f"AND {_CI_ROWS} ORDER BY created_at DESC, rowid DESC",
-            (project_id, resolved_spec.commit_sha, exclude_run_id, plan_digest),
-        ).fetchall()
-    if not rows:
+    source = _select_resume_source(
+        db,
+        project_id,
+        resolved_spec,
+        exclude_run_id=exclude_run_id,
+        integration_tree_sha=integration_tree_sha,
+        base_sha=base_sha,
+    )
+    if source is None:
         return None
+    from_run_id, raw_checkpoints, require_tree_sha = source
 
-    prev = rows[0]
-    prev_summary = _unpack_unblocked_summary(prev["summary_json"], db.cas)
-    if prev_summary is None:
-        return None
-    if not _is_clean_restart_interruption(str(prev["status"]), prev_summary, plan_digest):
-        return None
-    raw_checkpoints = prev_summary.get("resume_checkpoints")
-    if not isinstance(raw_checkpoints, dict) or not raw_checkpoints:
-        return None
-
-    # Fail closed if any unrecovered non-restart failure precedes this restart interruption.
-    for older in rows[1:]:
-        older_status = str(older["status"])
-        if older_status == "passed":
-            break
-        if older_status != "failed":
-            return None
-        older_summary = _unpack_unblocked_summary(older["summary_json"], db.cas)
-        if older_summary is None:
-            return None
-        if not _is_clean_restart_interruption(older_status, older_summary, plan_digest):
-            return None
-
-    from_run_id = str(prev["run_id"])
     new_commands: list[CheckCommand] = []
     resumed_lanes: dict[str, ResumedLanePlan] = {}
     for cmd in resolved_spec.commands:
@@ -487,7 +626,12 @@ def plan_checkpoint_resume(
             new_commands.append(cmd)
             continue
         validated = _validate_lane_checkpoint(
-            cmd, raw_checkpoints.get(cmd.name), tree_shas=tree_shas, cas=db.cas
+            cmd,
+            raw_checkpoints.get(cmd.name),
+            tree_shas=tree_shas,
+            cas=db.cas,
+            lane_env_keys=lane_env_keys,
+            require_tree_sha=require_tree_sha,
         )
         if validated is None:
             new_commands.append(cmd)
