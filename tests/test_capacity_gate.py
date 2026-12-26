@@ -110,7 +110,6 @@ def test_contended_gate_wakes_before_default_poll(tmp_path, monkeypatch, clear_s
     gate = HostCapacityGate(tmp_path / "capacity.db", HostBudget("h", 2, 1024))
     gate.acquire("holder", owner="old", cpu_cores=2, memory_mb=1024)
     acquired = threading.Event()
-    cancel = threading.Event()
     wait = gate._wait_cond.wait
     timeouts = []
 
@@ -123,7 +122,7 @@ def test_contended_gate_wakes_before_default_poll(tmp_path, monkeypatch, clear_s
     def contend(worker):
         for turn in range(4):
             lease, _ = gate.acquire_blocking(
-                f"{worker}-{turn}", owner="new", cpu_cores=1, memory_mb=512, cancel_event=cancel
+                f"{worker}-{turn}", owner="new", cpu_cores=1, memory_mb=512
             )
             assert lease is not None
             acquired.set()
@@ -145,7 +144,7 @@ def test_contended_gate_wakes_before_default_poll(tmp_path, monkeypatch, clear_s
             for future in futures:
                 future.result(timeout=10)
         finally:
-            cancel.set()
+            gate.release("holder", cleanup_verified=True)
     assert gate.summary()["active_leases"] == 0
 
 

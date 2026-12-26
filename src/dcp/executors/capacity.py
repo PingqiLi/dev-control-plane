@@ -140,6 +140,7 @@ class HostCapacityGate:
         self._wait_cond = threading.Condition()
         self._waiters: deque[_Waiter] = deque()
         self._backfill_leases: dict[str, _BackfillLease] = {}
+        self._notify_gen: int = 0
         self._seq: int = 0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
@@ -271,7 +272,7 @@ class HostCapacityGate:
                 raise
         with self._wait_cond:
             self._backfill_leases.pop(lease_id, None)
-            self._wait_cond.notify_all()
+            self._notify_waiters_locked()
 
     def renew(
         self,
@@ -385,6 +386,14 @@ class HostCapacityGate:
             if earlier.reserved_seq is None and earlier.backfill_passes >= max_passes:
                 earlier.reserved_seq = admitted_seq
 
+    def _notify_waiters_locked(self) -> None:
+        self._notify_gen += 1
+        self._wait_cond.notify_all()
+
+    def wake_waiters(self) -> None:
+        with self._wait_cond:
+            self._notify_waiters_locked()
+
     def acquire_blocking(
         self,
         lease_id: str,
@@ -406,6 +415,8 @@ class HostCapacityGate:
         req_mem = int(memory_mb)
         if not math.isfinite(req_cpu) or req_cpu <= 0 or req_mem <= 0:
             raise ValidationError("requested cpu_cores must be finite > 0 and memory_mb > 0")
+        if cancel_event is not None and cancel_event.is_set():
+            return None, 0.0
         if req_cpu > float(self.budget.max_cpu_cores):
             raise CapacityRejected(
                 f"requested cpu_cores ({req_cpu:.1f}) exceeds host budget ({self.budget.max_cpu_cores:.1f})"
@@ -416,6 +427,7 @@ class HostCapacityGate:
             )
         t0 = time.monotonic()
         waiter = _Waiter(cpu_cores=req_cpu, memory_mb=req_mem, enqueued_at=t0, priority=priority)
+        poll_wait = max(0.05, poll_interval)
         with self._wait_cond:
             self._waiters.append(waiter)
             try:
@@ -442,13 +454,24 @@ class HostCapacityGate:
                             if idx > 0:
                                 self._record_backfill(idx, lease)
                             return lease, time.monotonic() - t0
-                    self._wait_cond.wait(timeout=max(0.05, poll_interval))
+                    if cancel_event is None:
+                        self._wait_cond.wait(timeout=poll_wait)
+                    else:
+                        gen = self._notify_gen
+                        poll_deadline = time.monotonic() + poll_wait
+                        while self._notify_gen == gen:
+                            if cancel_event.is_set():
+                                return None, time.monotonic() - t0
+                            remaining = poll_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            self._wait_cond.wait(timeout=min(remaining, 0.2))
             finally:
                 try:
                     self._waiters.remove(waiter)
                 except ValueError:
                     pass
-                self._wait_cond.notify_all()
+                self._notify_waiters_locked()
 
     def clear_stale_leases(
         self,
@@ -492,7 +515,7 @@ class HostCapacityGate:
             with self._wait_cond:
                 for lid in removed_ids:
                     self._backfill_leases.pop(lid, None)
-                self._wait_cond.notify_all()
+                self._notify_waiters_locked()
         return removed
 
     def prune_released_leases(self, retention_seconds: float = 30 * 86400, *,

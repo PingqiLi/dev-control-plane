@@ -18,8 +18,6 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -28,7 +26,14 @@ from typing import Callable
 from ..core.cas import ContentStore
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
 from ._output import ProcessOutput
-from ._step_completion import run_step
+from ._stage_runner import (
+    abort_stage,
+    cancel_stop_reason,
+    cancelled_step,
+    format_failure_summary,
+    run_stages,
+    trigger_fail_fast,
+)
 from .capacity import CapacityRejected, CapacityUnavailable, acquire_capacity, parse_cpus, parse_memory_mb
 from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
@@ -66,9 +71,12 @@ class LocalSandboxExecutor:
     def _run_admitted(self, cmd, *, run_id, source_dir, base_env, cancel_event, capacity_priority=0):
         gate = self.capacity_gate
         if gate is None:
-            return self._run_one(
+            result, size = self._run_one(
                 cmd, run_id=run_id, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event
             )
+            if not result.passed:
+                trigger_fail_fast(cancel_event)
+            return result, size
         lease, waited = acquire_capacity(
             gate, f"local:{uuid.uuid4().hex}", capacity_priority=capacity_priority,
             owner=f"{self.workspaces.owner_id}:{run_id}:{cmd.name}",
@@ -76,13 +84,17 @@ class LocalSandboxExecutor:
             lease_seconds=cmd.timeout_seconds + 60, cancel_event=cancel_event,
         )
         if lease is None:
-            return StepResult(name=cmd.name, argv=cmd.argv, exit_code=-9, duration_seconds=0.0,
-                              cancelled=True, stop_reason="cancelled", queue_wait_seconds=waited), 0
+            return cancelled_step(cmd, cancel_event, queue_wait_seconds=waited), 0
         try:
             result, size = self._run_one(
                 cmd, run_id=run_id, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event
             )
+            if not result.passed:
+                trigger_fail_fast(cancel_event)
             return replace(result, queue_wait_seconds=waited), size
+        except BaseException:
+            abort_stage(cancel_event)
+            raise
         finally:
             gate.release(lease.lease_id, cleanup_verified=True)
 
@@ -95,6 +107,8 @@ class LocalSandboxExecutor:
         base_env: dict[str, str],
         cancel_event: threading.Event | None,
     ) -> tuple[StepResult, int]:
+        if cancel_event is not None and cancel_event.is_set():
+            return cancelled_step(cmd, cancel_event), 0
         cwd = (source_dir / cmd.cwd_rel).resolve()
         if source_dir.resolve() not in (cwd, *cwd.parents):
             raise ValueError(f"command cwd escapes workspace: {cmd.cwd_rel}")
@@ -140,16 +154,19 @@ class LocalSandboxExecutor:
                 while proc.poll() is None:
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
-                        stop_reason = "cancelled"
+                        stop_reason = cancel_stop_reason(cancel_event)
                         _terminate_pg(proc.pid)
                         break
                     if time.monotonic() >= deadline:
                         timed_out = True
                         stop_reason = "timeout"
+                        trigger_fail_fast(cancel_event)
                         _terminate_pg(proc.pid)
                         break
                     time.sleep(0.05)
                 exit_code = proc.wait(timeout=5.0)
+                if exit_code != 0 and not cancelled:
+                    trigger_fail_fast(cancel_event)
                 elapsed = time.monotonic() - t0
             finally:
                 # Always clean up any orphaned child processes in the process group
@@ -259,34 +276,23 @@ class LocalSandboxExecutor:
                         base_env["VIRTUAL_ENV"] = str(shared_venv_dir)
                         base_env["PATH"] = f"{shared_venv_dir / 'bin'}:{path_env}"
 
-                    by_stage: dict[int, list[CheckCommand]] = defaultdict(list)
-                    for c in to_run:
-                        by_stage[c.stage].append(c)
-
-                    for stage_num in sorted(by_stage.keys()):
-                        stage_cmds = by_stage[stage_num]
-                        workers = min(self.max_parallel_lanes, len(stage_cmds))
-                        with ThreadPoolExecutor(max_workers=workers) as pool:
-                            futs = {
-                                pool.submit(
-                                    run_step, self._run_admitted, on_step_complete,
-                                    cmd, run_id=run_id,
-                                    source_dir=ws.source_dir,
-                                    base_env=base_env,
-                                    cancel_event=cancel_event,
-                                    capacity_priority=capacity_priority,
-                                ): cmd
-                                for cmd in stage_cmds
-                            }
-                            stage_failed = False
-                            for fut, cmd in futs.items():
-                                sres, bw = fut.result()
-                                results_by_name[cmd.name] = sres
-                                bytes_written += bw
-                                if not sres.passed:
-                                    stage_failed = True
-                        if stage_failed and spec.fail_fast:
-                            break
+                    bytes_written = run_stages(
+                        to_run,
+                        results_by_name,
+                        max_parallel_lanes=self.max_parallel_lanes,
+                        fail_fast=spec.fail_fast,
+                        cancel_event=cancel_event,
+                        on_step_complete=on_step_complete,
+                        capacity_gate=self.capacity_gate,
+                        run_lane=lambda _idx, cmd, lane_cancel: self._run_admitted(
+                            cmd,
+                            run_id=run_id,
+                            source_dir=ws.source_dir,
+                            base_env=base_env,
+                            cancel_event=lane_cancel,
+                            capacity_priority=capacity_priority,
+                        ),
+                    )
             except (CapacityRejected, CapacityUnavailable):
                 raise
             except Exception as exc:
@@ -312,11 +318,7 @@ class LocalSandboxExecutor:
             s.passed for s in ordered_steps
         )
         status = "passed" if all_passed else "failed"
-        err_summary = (
-            "; ".join(s.failure_summary() for s in ordered_steps if not s.passed) or "verification_failed"
-            if status == "failed"
-            else None
-        )
+        err_summary = format_failure_summary(ordered_steps) if status == "failed" else None
         evidence_ref = self.cas.put_json(
             {
                 "run_id": run_id,

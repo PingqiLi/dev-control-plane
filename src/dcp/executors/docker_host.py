@@ -27,8 +27,6 @@ import subprocess
 import threading
 import time
 import uuid
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -46,7 +44,9 @@ from ..core.errors import ValidationError
 from ..core.schema import check_docker_image, check_safe_relpath, check_slug
 from .capacity import CapacityRejected, CapacityUnavailable, HostCapacityGate, acquire_capacity, parse_cpus, parse_memory_mb
 from ._output import ProcessOutput
-from ._step_completion import run_step
+from ._stage_runner import (
+    abort_stage, cancel_stop_reason, cancelled_step, format_failure_summary, run_cancellable, run_stages, trigger_fail_fast,
+)
 from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
 
@@ -131,10 +131,12 @@ class _SidecarStartError(RuntimeError):
         *,
         oom_killed: bool | None = None,
         service_kind: str = "postgres",
+        cancelled: bool = False,
     ) -> None:
         super().__init__(message)
         self.oom_killed = oom_killed
         self.service_kind = service_kind
+        self.cancelled = cancelled
 
 
 class ServiceSidecarProvider(Protocol):
@@ -179,6 +181,7 @@ class PostgresSidecarProvider:
         limits: DockerLimits,
         lane: str,
         network_mode: str = "none",
+        cancel_event: Any = None,
     ) -> dict[str, str]:
         return executor._start_private_pg_sidecar(
             container_name,
@@ -187,6 +190,7 @@ class PostgresSidecarProvider:
             lane=lane,
             service=service,
             network_mode=network_mode,
+            cancel_event=cancel_event,
         )
 
 
@@ -380,6 +384,7 @@ class DockerHostExecutor:
         limits: DockerLimits | None = None,
         lane: str = "service",
         network_mode: str = "none",
+        cancel_event: Any = None,
     ) -> dict[str, str]:
         """Dispatch sidecar startup to the registered provider for `service.kind`."""
         provider = self._service_providers.get(service.kind)
@@ -397,15 +402,15 @@ class DockerHostExecutor:
             "lane": lane,
         }
         sig = inspect.signature(start_fn)
-        accepts_net = "network_mode" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-        if accepts_net:
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "network_mode" in sig.parameters or has_varkw:
             kwargs["network_mode"] = network_mode
         elif network_mode != "none":
             raise ValidationError(
                 f"service provider for {service.kind!r} does not support shared sidecar networking"
             )
+        if "cancel_event" in sig.parameters or has_varkw:
+            kwargs["cancel_event"] = cancel_event
         return start_fn(self, service, **kwargs)
 
     def _effective_limits(self, cmd: CheckCommand | None) -> DockerLimits:
@@ -436,6 +441,7 @@ class DockerHostExecutor:
         lane: str = "integration",
         service: ServiceSpec | None = None,
         network_mode: str = "none",
+        cancel_event: Any = None,
     ) -> dict[str, str]:
         """Start an isolated, network-free (`--network none`) private PostgreSQL sidecar."""
         pg_image = service.image if (service is not None and service.image) else self.postgres_image
@@ -518,15 +524,19 @@ class DockerHostExecutor:
             f"max_connections={pg_max_connections}",
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+            proc = run_cancellable(cmd, timeout=30.0, cancel_event=cancel_event)
+            if proc is None:
+                raise _SidecarStartError("cancelled", cancelled=True, service_kind="postgres")
             if proc.returncode != 0:
                 raise RuntimeError(f"failed to start private PG sidecar: {proc.stderr.strip()[:300]}")
             deadline = time.monotonic() + 25.0
             while time.monotonic() < deadline:
-                ready = subprocess.run(
+                ready = run_cancellable(
                     [self.docker_bin, "exec", pg_name, "pg_isready", "-U", "dcp_test", "-d", "test_db"],
-                    capture_output=True, text=True, timeout=5, check=False,
+                    timeout=5.0, cancel_event=cancel_event,
                 )
+                if ready is None:
+                    raise _SidecarStartError("cancelled", cancelled=True, service_kind="postgres")
                 if ready.returncode == 0:
                     default_url = "postgresql://dcp_test:dcp_test@127.0.0.1:5432/test_db"
                     env = {"DATABASE_URL": default_url, "DCP_TEST_PG_URL": default_url}
@@ -535,19 +545,23 @@ class DockerHostExecutor:
                         env[service.url_env or "DATABASE_URL"] = f"{scheme}://dcp_test:dcp_test@127.0.0.1:5432/test_db"
                     return env
                 # Fail fast if PG already exited/OOMKilled before becoming ready
-                if self._inspect_oom_killed(pg_name) is True:
+                if self._inspect_oom_killed(pg_name, cancel_event=cancel_event) is True:
                     raise _SidecarStartError(
                         f"private PG sidecar '{pg_name}' was OOMKilled before ready",
                         oom_killed=True, service_kind="postgres",
                     )
-                time.sleep(0.25)
-            oom = self._inspect_oom_killed(pg_name)
+                cancel_event.wait(0.25) if cancel_event is not None else time.sleep(0.25)
+            oom = self._inspect_oom_killed(pg_name, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                raise _SidecarStartError("cancelled", cancelled=True, service_kind="postgres")
             raise _SidecarStartError(
                 f"private PG sidecar '{pg_name}' failed to become ready within 25s"
                 + (" (OOMKilled)" if oom is True else ""),
                 oom_killed=oom, service_kind="postgres",
             )
-        except BaseException:
+        except BaseException as exc:
+            if not (isinstance(exc, _SidecarStartError) and exc.cancelled):
+                trigger_fail_fast(cancel_event)
             self._remove_container_verified(pg_name)
             raise
 
@@ -704,19 +718,16 @@ class DockerHostExecutor:
         ).lower()
         return "no such container" in err_txt
 
-    def _inspect_oom_killed(self, container_name: str) -> bool | None:
+    def _inspect_oom_killed(self, container_name: str, *, cancel_event: Any = None) -> bool | None:
         """Return `State.OOMKilled` for a container before removal, or None if unavailable."""
         try:
-            proc = subprocess.run(
+            proc = run_cancellable(
                 [self.docker_bin, "inspect", "--format", "{{.State.OOMKilled}}", container_name],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
+                timeout=10.0, cancel_event=cancel_event,
             )
         except Exception:
             return None
-        if proc.returncode != 0:
+        if proc is None or proc.returncode != 0:
             return None
         raw = proc.stdout.strip().lower()
         if raw == "true":
@@ -922,21 +933,10 @@ class DockerHostExecutor:
                 cancel_event=cancel_event,
             )
             if lease is None:
-                return (
-                    StepResult(
-                        name=cmd.name,
-                        argv=cmd.argv,
-                        exit_code=-9,
-                        duration_seconds=0.0,
-                        timed_out=False,
-                        cancelled=True,
-                        stop_reason="cancelled",
-                        queue_wait_seconds=queue_wait_seconds,
-                        timeout_seconds=cmd.timeout_seconds,
-                        tail_excerpt="[cancelled while waiting for host capacity]",
-                    ),
-                    0,
-                )
+                return cancelled_step(
+                    cmd, cancel_event, queue_wait_seconds=queue_wait_seconds,
+                    tail_excerpt="[cancelled while waiting for host capacity]",
+                ), 0
             lease_id = lease.lease_id
 
         exec_tok = uuid.uuid4().hex[:8]
@@ -948,6 +948,8 @@ class DockerHostExecutor:
         with PytestEventCapture(cmd, event_root=self.workspaces.live_events_dir(run_id, cmd.name), preserve_on_cancel=self.workspaces.should_preserve_live_events) as ev_cap:
             try:
                 for svc_idx, (svc, _provider) in enumerate(sidecar_services):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return cancelled_step(cmd, cancel_event, queue_wait_seconds=queue_wait_seconds), 0
                     sname = self._sidecar_container_name(svc.kind, run_id, idx, exec_tok, svc_idx)
                     net_mode = "none" if primary_sidecar_name is None else f"container:{primary_sidecar_name}"
                     # Register before starting so timeouts/errors still verify container cleanup and capacity release.
@@ -960,9 +962,13 @@ class DockerHostExecutor:
                             limits=eff,
                             lane=cmd.name,
                             network_mode=net_mode,
+                            cancel_event=cancel_event,
                         )
                     except _SidecarStartError as exc:
+                        if exc.cancelled:
+                            return cancelled_step(cmd, cancel_event, queue_wait_seconds=queue_wait_seconds), 0
                         if exc.oom_killed is True:
+                            trigger_fail_fast(cancel_event)
                             return (
                                 StepResult(
                                     name=cmd.name,
@@ -985,6 +991,9 @@ class DockerHostExecutor:
                         primary_sidecar_name = sname
                     started_sidecars.append((svc.kind, sname))
                     merged_service_env.update(s_env)
+
+                if cancel_event is not None and cancel_event.is_set():
+                    return cancelled_step(cmd, cancel_event, queue_wait_seconds=queue_wait_seconds), 0
 
                 docker_argv = self.build_docker_argv(
                     image=cmd.docker_image or default_image,
@@ -1019,21 +1028,19 @@ class DockerHostExecutor:
                         last_renew = now_m
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
-                        stop_reason = "cancelled"
+                        stop_reason = cancel_stop_reason(cancel_event)
                     elif now_m >= deadline:
                         timed_out = True
                         stop_reason = "timeout"
+                        trigger_fail_fast(cancel_event)
                     if stop_reason:
-                        subprocess.run(
-                            [self.docker_bin, "kill", cname],
-                            capture_output=True,
-                            timeout=15,
-                            check=False,
-                        )
+                        subprocess.run([self.docker_bin, "kill", cname], capture_output=True, timeout=15, check=False)
                         proc.kill()
                         break
                     time.sleep(0.05)
                 exit_code = proc.wait(timeout=10.0)
+                if exit_code != 0 and not cancelled:
+                    trigger_fail_fast(cancel_event)
                 elapsed = time.monotonic() - t0
                 test_oom = self._inspect_oom_killed(cname)
                 sidecar_ooms = [
@@ -1055,6 +1062,11 @@ class DockerHostExecutor:
                 else:
                     oom_killed = None
                     oom_target = None
+                if oom_killed is True:
+                    trigger_fail_fast(cancel_event)
+            except BaseException:
+                abort_stage(cancel_event)
+                raise
             finally:
                 all_removed = True
                 for target in reversed(created_targets):
@@ -1135,37 +1147,25 @@ class DockerHostExecutor:
                     container_user=self.limits.container_user,
                 ) as ws:
                     prep_seconds = ws.prep_seconds
-                    by_stage: dict[int, list[tuple[int, CheckCommand]]] = defaultdict(list)
-                    for idx, c in enumerate(to_run):
-                        by_stage[c.stage].append((idx, c))
-
-                    for stage_num in sorted(by_stage.keys()):
-                        stage_items = by_stage[stage_num]
-                        workers = min(self.max_parallel_lanes, len(stage_items))
-                        with ThreadPoolExecutor(max_workers=workers) as pool:
-                            futs = {
-                                pool.submit(
-                                    run_step, self._run_one, on_step_complete,
-                                    run_id,
-                                    idx,
-                                    cmd,
-                                    default_image=default_image,
-                                    source_dir=ws.source_dir,
-                                    shared_cache_dir=ws.shared_cache_dir,
-                                    cancel_event=cancel_event,
-                                    capacity_priority=capacity_priority,
-                                ): cmd
-                                for idx, cmd in stage_items
-                            }
-                            stage_failed = False
-                            for fut, cmd in futs.items():
-                                sres, bw = fut.result()
-                                results_by_name[cmd.name] = sres
-                                bytes_written += bw
-                                if not sres.passed:
-                                    stage_failed = True
-                        if stage_failed and spec.fail_fast:
-                            break
+                    bytes_written = run_stages(
+                        to_run,
+                        results_by_name,
+                        max_parallel_lanes=self.max_parallel_lanes,
+                        fail_fast=spec.fail_fast,
+                        cancel_event=cancel_event,
+                        on_step_complete=on_step_complete,
+                        capacity_gate=self.capacity_gate,
+                        run_lane=lambda idx, cmd, lane_cancel: self._run_one(
+                            run_id,
+                            idx,
+                            cmd,
+                            default_image=default_image,
+                            source_dir=ws.source_dir,
+                            shared_cache_dir=ws.shared_cache_dir,
+                            cancel_event=lane_cancel,
+                            capacity_priority=capacity_priority,
+                        ),
+                    )
             except (CapacityRejected, CapacityUnavailable):
                 raise
             except Exception as exc:
@@ -1192,11 +1192,7 @@ class DockerHostExecutor:
             if (ordered_steps and len(ordered_steps) == len(spec.commands) and all(s.passed for s in ordered_steps))
             else "failed"
         )
-        err_summary = (
-            "; ".join(s.failure_summary() for s in ordered_steps if not s.passed) or "verification_failed"
-            if status == "failed"
-            else None
-        )
+        err_summary = format_failure_summary(ordered_steps) if status == "failed" else None
         evidence_ref = self.cas.put_json(
             {
                 "run_id": run_id,

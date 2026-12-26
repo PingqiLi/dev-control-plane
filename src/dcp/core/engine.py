@@ -76,6 +76,7 @@ class OperationEngine:
     def __init__(self, db: StateDB) -> None:
         self.db = db
         self._last_claimed_project: dict[str, float] = {}
+        self._last_claimed_project_light: dict[str, float] = {}
 
     def submit(
         self,
@@ -172,6 +173,17 @@ class OperationEngine:
                             "harness": ctx.get("last_owner_harness") if thread == ctx.get("last_owner_thread") else None,
                             "current": bool(task["owner_thread"]),
                         }
+            if kind == "deliver" and isinstance(payload, dict):
+                att = payload.get("skip_ci_attestation")
+                if (
+                    isinstance(att, dict)
+                    and att.get("authorized") is True
+                    and isinstance(att.get("commit_sha"), str)
+                    and att.get("commit_sha") == payload.get("commit_sha")
+                    and isinstance(att.get("reason"), str)
+                    and bool(att["reason"].strip())
+                ):
+                    recorded_authority["fast_lane"] = True
             auth_json = canonical_text(recorded_authority)
             inline, cas_sha = packed
             conn.execute(
@@ -436,8 +448,9 @@ class OperationEngine:
             AND b.lock_key = o.lock_key AND b.state IN ('running','cancel_requested','uncertain')))
     """
 
-    def project_claim_priority(self, project_id: str) -> float:
-        return self._last_claimed_project.get(project_id, 0.0)
+    def project_claim_priority(self, project_id: str, *, lightweight_only: bool = False) -> float:
+        table = self._last_claimed_project_light if lightweight_only else self._last_claimed_project
+        return table.get(project_id, 0.0)
 
     def runner_candidates(self, project_id: str, *, now: float, batch_size: int = 32):
         """Keyset pagination releases the read transaction before each plan preview."""
@@ -457,6 +470,15 @@ class OperationEngine:
                 return
             cursor = rows[-1]["created_at"], rows[-1]["operation_id"]
 
+    _LIGHTWEIGHT_FILTER = (
+        " AND (o.kind NOT IN ('verify', 'deliver')"
+        " OR (o.kind = 'deliver' AND ("
+        "json_extract(o.authority_json, '$.fast_lane') = 1"
+        " OR (json_extract(o.authority_json, '$.fast_lane') IS NULL"
+        " AND json_extract(o.payload_inline, '$.skip_ci_attestation.authorized') = 1)"
+        ")))"
+    )
+
     def claim_next(
         self,
         *,
@@ -467,6 +489,7 @@ class OperationEngine:
         project_ids: set[str] | frozenset[str] | None = None,
         operation_id: str | None = None,
         attempt_snapshots: dict[tuple[str, str, int, float], str] | None = None,
+        lightweight_only: bool = False,
         now: float | None = None,
     ) -> OperationRecord | None:
         """Starvation-free cross-project claim respecting aggregate, lock_key & project-set fencing."""
@@ -495,12 +518,14 @@ class OperationEngine:
                 kind_filter = " AND o.kind IN (" + ",".join("?" for _ in kinds) + ")"
             op_filter = " AND o.operation_id=?" if operation_id is not None else ""
             op_args = (operation_id,) if operation_id is not None else ()
+            lightweight_filter = self._LIGHTWEIGHT_FILTER if lightweight_only else ""
             # Keep operations as the outer scan. A project-first join can force SQLite
             # to collect and sort every runnable row even when the query needs only one.
             query = (
                 "SELECT o.*, p.updated_at AS project_updated_at FROM operations o "
                 "CROSS JOIN projects p ON o.project_id=p.project_id "
-                f"WHERE p.state='active' AND {self._RUNNABLE} AND o.project_id=?{kind_filter}{op_filter}"
+                f"WHERE p.state='active' AND {self._RUNNABLE} AND o.project_id=?"
+                f"{kind_filter}{op_filter}{lightweight_filter}"
             )
             if attempt_snapshots is not None:
                 # Recheck precisely the rows previewed outside this transaction, including locks.
@@ -531,7 +556,7 @@ class OperationEngine:
             chosen = min(
                 candidates,
                 key=lambda r: (
-                    self.project_claim_priority(r["project_id"]),
+                    self.project_claim_priority(r["project_id"], lightweight_only=lightweight_only),
                     float(r["created_at"]),
                 ),
             )
@@ -570,10 +595,51 @@ class OperationEngine:
                 # Give the immutable snapshot the same lifetime as its execution_attempt,
                 # including lease expiry, requeue and terminal history pruning.
                 self.db.pin_cas(conn, "attempt_snapshot", token, [digest], now=ts)
-            self._last_claimed_project[chosen["project_id"]] = ts
+            priority_map = self._last_claimed_project_light if lightweight_only else self._last_claimed_project
+            priority_map[chosen["project_id"]] = ts
             updated = conn.execute(
                 "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
                 (chosen["project_id"], chosen["operation_id"]),
+            ).fetchone()
+            return self.row_to_op(updated)
+
+    def demote_fast_lane(
+        self,
+        project_id: str,
+        operation_id: str,
+        claim_token: str,
+        *,
+        now: float | None = None,
+    ) -> OperationRecord:
+        """Clear fast-lane hint and return a claimed operation cleanly to the normal queue."""
+        ts = time.time() if now is None else now
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM operations WHERE project_id = ? AND operation_id = ? "
+                "AND claim_token = ? AND state IN ('running', 'cancel_requested')",
+                (project_id, operation_id, claim_token),
+            ).fetchone()
+            if row is None:
+                raise StaleClaimError(f"stale claim for operation {project_id}/{operation_id}")
+            if row["cancel_requested"] or row["state"] == "cancel_requested":
+                return self.finish_in_tx(
+                    conn, project_id, operation_id, claim_token,
+                    outcome="cancelled", packed_result=(None, None), error="cancelled_by_request", now=ts,
+                )
+            conn.execute(
+                "UPDATE operations SET state='queued', version=version+1, claim_token=NULL, worker_id=NULL, "
+                "lease_until=NULL, authority_json=json_set(authority_json, '$.fast_lane', json('false')), "
+                "updated_at=? WHERE project_id=? AND operation_id=? AND claim_token=? AND state='running'",
+                (ts, project_id, operation_id, claim_token),
+            )
+            conn.execute(
+                "UPDATE execution_attempts SET state='cancelled', ended_at=?, error='demoted_from_fast_lane' "
+                "WHERE claim_token=? AND state='running'",
+                (ts, claim_token),
+            )
+            updated = conn.execute(
+                "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
+                (project_id, operation_id),
             ).fetchone()
             return self.row_to_op(updated)
 

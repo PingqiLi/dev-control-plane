@@ -128,8 +128,6 @@ def test_docker_stop_removes_container_before_drain(tmp_path, monkeypatch, cance
     executor = DockerHostExecutor(WorkspaceManager(tmp_path / "work"), cas)
     cmd = CheckCommand("stop", ("sleep", "60"), timeout_seconds=60 if cancelled else 0)
     cancel_event = threading.Event()
-    if cancelled:
-        cancel_event.set()
     removed = threading.Event()
     events = []
 
@@ -138,6 +136,8 @@ def test_docker_stop_removes_container_before_drain(tmp_path, monkeypatch, cance
         stderr = io.BytesIO()
 
         def poll(self):
+            if cancelled:
+                cancel_event.set()
             return None
 
         def kill(self):

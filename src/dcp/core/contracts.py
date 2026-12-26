@@ -502,7 +502,7 @@ class StepResult:
     tail_excerpt: str = ""
     # Newly added diagnostics placed strictly after original fields to preserve positional compatibility.
     cancelled: bool = False
-    stop_reason: str | None = None  # "timeout" | "cancelled" | None
+    stop_reason: str | None = None  # "timeout" | "cancelled" | "fail_fast" | None
     oom_killed: bool | None = None  # True / False / None (unknown)
     oom_target: str | None = None  # "container" | "postgres" | "service:<kind>" | "both" | None
     queue_wait_seconds: float = 0.0
@@ -533,6 +533,8 @@ class StepResult:
         """Compact, unambiguous diagnostic string for step failures."""
         budget = f"/{int(round(self.timeout_seconds))}s" if self.timeout_seconds else ""
         elapsed = f"{self.duration_seconds:.1f}s"
+        if self.stop_reason == "fail_fast":
+            return f"fail_fast:{self.name}({elapsed})"
         if self.stop_reason == "cancelled" or self.cancelled:
             return f"cancelled:{self.name}({elapsed})"
         if self.stop_reason == "timeout" or self.timed_out:

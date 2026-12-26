@@ -1107,12 +1107,15 @@ def _settlement_transaction(app: ControlPlaneApp, pid: str, tid: str, head: str)
 
 
 def default_operation_handler(
-    app: ControlPlaneApp, op: OperationRecord, cancel_event: threading.Event
+    app: ControlPlaneApp, op: OperationRecord, cancel_event: threading.Event, *, fast_lane: bool = False,
 ) -> tuple[str, Any, str | None]:
     """Return `(outcome, result_dict, error_str)` faithfully mapping uncertain/failed/cancelled."""
     observations: dict[str, Any] = {}
     try:
-        outcome, result, error = _execute_operation(app, op, cancel_event, observations)
+        res = _execute_operation(app, op, cancel_event, observations, fast_lane=fast_lane)
+        if isinstance(res, SettledOperation):
+            return res
+        outcome, result, error = res
     except path_delivery.Deferred as deferred:
         record = deferred.record
         return SettledOperation(record.state, record.result, record.error)
@@ -1135,6 +1138,7 @@ def default_operation_handler(
 
 def _execute_operation(
     app: ControlPlaneApp, op: OperationRecord, cancel_event: threading.Event, observations: dict[str, Any],
+    *, fast_lane: bool = False,
 ) -> tuple[str, Any, str | None]:
     proj = app.projects.get(op.project_id)
     if op.kind == "patrol":
@@ -1201,6 +1205,9 @@ def _execute_operation(
         skip_att = payload.get("skip_ci_attestation")
         ci = PreLandCI.for_candidate(proj.spec, payload)
         use_skip_ci = ci.use_skip_ci
+        if fast_lane and not use_skip_ci:
+            demoted = app.ops.demote_fast_lane(op.project_id, op.operation_id, op.claim_token or "")
+            return SettledOperation(demoted.state, demoted.result, demoted.error)
         owner_target = payload.get("owner_target")
         pr_number = payload.get("pr_number")
         is_github_pr_merge = ci.github_pr
@@ -2150,7 +2157,7 @@ class WorkerPool(WorkerMaintenance):
         self._last_git_backup_trigger: dict[str, float] = {}
         self._started_at = time.monotonic()
 
-    def _run_with_heartbeat(self, op: OperationRecord) -> tuple[str, Any, str | None]:
+    def _run_with_heartbeat(self, op: OperationRecord, *, fast_lane: bool = False) -> tuple[str, Any, str | None]:
         with track_claim(self.app.lifecycle, op) as cancel_event:
             rid = op.authority.get("request_id") or op.operation_id
             fields = {"request_id": rid, "operation_id": op.operation_id, "project_id": op.project_id}
@@ -2159,7 +2166,7 @@ class WorkerPool(WorkerMaintenance):
                     self._deliveries[op.claim_token] = (op, cancel_event)
             token = request_id.set(rid)
             try:
-                result = self._execute_claim(op, cancel_event)
+                result = self._execute_claim(op, cancel_event, fast_lane=fast_lane)
                 _LOG.info("operation finished %s", json.dumps({**fields, "outcome": result[0]}), extra=fields)
                 return result
             except Exception:
@@ -2171,7 +2178,7 @@ class WorkerPool(WorkerMaintenance):
                     with self._delivery_lock:
                         self._deliveries.pop(op.claim_token, None)
 
-    def _execute_claim(self, op, cancel_event):
+    def _execute_claim(self, op, cancel_event, *, fast_lane: bool = False):
         hb_stop = threading.Event()
         hb_interval = max(0.2, self.lease_seconds / 3.0)
 
@@ -2199,6 +2206,8 @@ class WorkerPool(WorkerMaintenance):
             try:
                 if op.kind == "deliver" and self._stop.is_set():
                     completion = ("cancelled", {"delivered": False}, "shutdown_before_execution")
+                elif self.operation_handler is default_operation_handler:
+                    completion = default_operation_handler(self.app, op, cancel_event, fast_lane=fast_lane)
                 else:
                     completion = self.operation_handler(self.app, op, cancel_event)
             except Exception as exc:
@@ -2242,8 +2251,8 @@ class WorkerPool(WorkerMaintenance):
         if notify:
             notify_pre_land_reject(self.app, *notify)
 
-    def run_once(self, worker_id: str = "worker-once", *, run_maintenance: bool = True,
-                 project_id: str | None = None, operation_id: str | None = None) -> bool:
+    def run_once(self, worker_id: str = "worker-once", *, run_maintenance: bool = True, project_id: str | None = None,
+                 operation_id: str | None = None, lightweight_only: bool = False) -> bool:
         did_work = False
         if run_maintenance:
             self._expire_worker_leases()
@@ -2257,7 +2266,7 @@ class WorkerPool(WorkerMaintenance):
 
         if self._stop.is_set():
             return False
-        ev = None if operation_id else self.app.inbox.claim_next()
+        ev = None if (operation_id or lightweight_only) else self.app.inbox.claim_next()
         if ev is not None:
             did_work = True
             try:
@@ -2278,46 +2287,33 @@ class WorkerPool(WorkerMaintenance):
 
         if self._stop.is_set():
             return did_work
-        op = self.app.ops.claim_next(worker_id=worker_id, lease_seconds=self.lease_seconds,
-                                     project_id=project_id, operation_id=operation_id)
+        op = self.app.ops.claim_next(worker_id=worker_id, lease_seconds=self.lease_seconds, project_id=project_id,
+                                     operation_id=operation_id, lightweight_only=lightweight_only)
         if op is not None:
             did_work = True
             try:
-                outcome, result, err = self._run_with_heartbeat(op)
+                outcome, result, err = self._run_with_heartbeat(op, fast_lane=lightweight_only)
                 if outcome == "uncertain":
                     notify_uncertain_operation(self.app, op, result=result, error=err)
-                landed = (
-                    op.kind == "deliver"
-                    and outcome == "succeeded"
-                    and (result or {}).get("delivered") is True
-                )
+                landed = op.kind == "deliver" and outcome == "succeeded" and (result or {}).get("delivered") is True
                 if landed or (outcome == "failed" and op.kind in ("verify", "deliver")):
                     try:
-                        record_patrol_event(self.app,
-                            op.project_id,
-                            reason="deliver_landed" if landed else f"{op.kind}_failed",
-                        )
+                        record_patrol_event(self.app, op.project_id, reason="deliver_landed" if landed else f"{op.kind}_failed")
                     except Exception:
-                        _LOG.debug(
-                            "event patrol trigger skipped for %s", op.project_id, exc_info=True
-                        )
-                stat_key = {
-                    "succeeded": "operations_succeeded",
-                    "failed": "operations_failed",
-                    "uncertain": "operations_uncertain",
-                    "cancelled": "operations_cancelled",
-                    "queued": "operations_deferred",
-                }[outcome]
+                        _LOG.debug("event patrol trigger skipped for %s", op.project_id, exc_info=True)
+                stat_key = {"succeeded": "operations_succeeded", "failed": "operations_failed",
+                            "uncertain": "operations_uncertain", "cancelled": "operations_cancelled",
+                            "queued": "operations_deferred"}[outcome]
                 self.stats.inc(stat_key)
             except StaleClaimError:
                 # Never re-call finish() or kill the worker thread on a stale claim!
                 self.stats.inc("stale_claims_ignored")
         return did_work
 
-    def _loop(self, worker_id: str) -> None:
+    def _loop(self, worker_id: str, *, lightweight_only: bool = False) -> None:
         while not self._stop.is_set():
             try:
-                did_work = self.run_once(worker_id=worker_id, run_maintenance=False)
+                did_work = self.run_once(worker_id=worker_id, run_maintenance=False, lightweight_only=lightweight_only)
                 if not did_work:
                     self._stop.wait(self.poll_interval)
             except Exception:
@@ -2331,10 +2327,12 @@ class WorkerPool(WorkerMaintenance):
         maintenance.start()
         self._threads.append(maintenance)
         self.app.shadow_reviews.start()
-        for i in range(self.concurrency):
-            t = threading.Thread(
-                target=self._loop, args=(f"worker-{i}",), name=f"dcp-worker-{i}", daemon=True
-            )
+        specs = [(f"worker-{i}", f"dcp-worker-{i}", False) for i in range(self.concurrency)]
+        if self.concurrency >= 2:
+            specs.append(("fast-lane-0", "dcp-fast-lane", True))
+        for worker_id, thread_name, light in specs:
+            t = threading.Thread(target=self._loop, args=(worker_id,), kwargs={"lightweight_only": light},
+                                 name=thread_name, daemon=True)
             t.start()
             self._threads.append(t)
 
