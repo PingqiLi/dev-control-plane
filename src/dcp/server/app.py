@@ -106,6 +106,7 @@ class ControlPlaneApp(
         proxy_access: TrustedProxyConfig | None = None,
         docker_limits: DockerLimits | None = None,
         capacity_gate: HostCapacityGate | None = None,
+        capacity_db_path: Path | None = None,
     ) -> None:
         self.started_monotonic = time.monotonic()
         self.db = db
@@ -122,6 +123,11 @@ class ControlPlaneApp(
         self.github = github or GitHubProvider()
         self.proxy_access = proxy_access or TrustedProxyConfig()
         self.capacity_gate = capacity_gate
+        self.capacity_db_path = (
+            Path(capacity_db_path).expanduser()
+            if capacity_db_path is not None
+            else (capacity_gate.db_path if capacity_gate is not None else db.path.parent / "host_capacity.sqlite3")
+        )
         self.projects = ProjectRegistry(db)
         self.inbox = EventInbox(db)
         self.ops = OperationEngine(db)
@@ -532,7 +538,7 @@ class ControlPlaneApp(
                     return path.stat().st_size
                 except FileNotFoundError:
                     return 0
-            capacity = self.capacity_gate.db_path if self.capacity_gate else self.db.path.parent / "host_capacity.sqlite3"
+            capacity = self.capacity_gate.db_path if self.capacity_gate else self.capacity_db_path
             with self.db.read() as conn:
                 maintenance = {key.removeprefix("maintenance."): json.loads(value) for key, value in
                                conn.execute("SELECT key,value FROM meta WHERE key GLOB 'maintenance.*'")}

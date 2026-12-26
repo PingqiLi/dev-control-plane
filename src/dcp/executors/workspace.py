@@ -69,12 +69,30 @@ def git_diff_paths(repo: Path, diff_range: str) -> tuple[str, ...]:
     return tuple(sorted(os.fsdecode(path) for path in proc.stdout.split(b"\0") if path))
 
 
-def _grant_bind_access(path: Path, uid: int, gid: int, *, writable: bool, traverse: bool = False) -> None:
-    info = path.lstat()
-    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+def _parse_container_uid_gid(container_user: str | None) -> tuple[int, int] | None:
+    if container_user is None:
+        return None
+    uid, gid = map(int, container_user.split(":"))
+    if (uid, gid) == (os.getuid(), os.getgid()):
+        return None
+    return uid, gid
+
+
+def _grant_bind_access_stat(
+    path: str | os.PathLike[str],
+    info: os.stat_result,
+    uid: int,
+    gid: int,
+    *,
+    writable: bool,
+    traverse: bool = False,
+) -> None:
+    st_mode = info.st_mode
+    is_dir = stat.S_ISDIR(st_mode)
+    if not (is_dir or stat.S_ISREG(st_mode)):
         return  # Never follow repository symlinks into the host filesystem.
     bits = 1 if traverse else 4
-    if not traverse and (stat.S_ISDIR(info.st_mode) or info.st_mode & stat.S_IXUSR):
+    if not traverse and (is_dir or st_mode & stat.S_IXUSR):
         bits |= 1
     if writable:
         bits |= 2
@@ -88,33 +106,94 @@ def _grant_bind_access(path: Path, uid: int, gid: int, *, writable: bool, traver
         shift = 3
     else:
         shift = 0
-    mode = stat.S_IMODE(info.st_mode)
+    mode = stat.S_IMODE(st_mode)
     required = bits << shift
     if mode & required != required:
-        path.chmod(mode | required)
+        os.chmod(path, mode | required)
+
+
+def _grant_bind_access(
+    path: str | os.PathLike[str], uid: int, gid: int, *, writable: bool, traverse: bool = False
+) -> None:
+    _grant_bind_access_stat(path, os.lstat(path), uid, gid, writable=writable, traverse=traverse)
+
+
+def _grant_tree_bind_access(
+    root: Path,
+    uid: int,
+    gid: int,
+    *,
+    writable: bool,
+    readonly_file: Path | None = None,
+    skip_children_of: Path | None = None,
+) -> None:
+    root_str = os.fspath(root)
+    info = os.lstat(root_str)
+    _grant_bind_access_stat(root_str, info, uid, gid, writable=writable)
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    readonly_str = os.fspath(readonly_file) if readonly_file is not None else None
+    skip_children_str = os.fspath(skip_children_of) if skip_children_of is not None else None
+    stack = [root_str]
+    while stack:
+        current = stack.pop()
+        if skip_children_str is not None and current == skip_children_str:
+            continue
+        with os.scandir(current) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    continue  # Never follow symlinks into the host filesystem.
+                entry_path = entry.path
+                entry_info = entry.stat(follow_symlinks=False)
+                st_mode = entry_info.st_mode
+                is_dir = stat.S_ISDIR(st_mode)
+                entry_writable = writable and (readonly_str is None or entry_path != readonly_str)
+                if is_dir:
+                    _grant_bind_access_stat(entry_path, entry_info, uid, gid, writable=entry_writable)
+                    if skip_children_str is None or entry_path != skip_children_str:
+                        stack.append(entry_path)
+                elif stat.S_ISREG(st_mode):
+                    _grant_bind_access_stat(entry_path, entry_info, uid, gid, writable=entry_writable)
+
+
+def _grant_mirror_fetch_bind_access(mirror: Path, uid: int, gid: int) -> None:
+    """Grant read/traverse permissions on mirror subtrees touched by `git fetch` or `git gc`."""
+    mirror_str = os.fspath(mirror)
+    info = os.lstat(mirror_str)
+    _grant_bind_access_stat(mirror_str, info, uid, gid, writable=False)
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    with os.scandir(mirror_str) as it:
+        for entry in it:
+            if entry.is_symlink():
+                continue
+            entry_info = entry.stat(follow_symlinks=False)
+            if stat.S_ISREG(entry_info.st_mode):
+                _grant_bind_access_stat(entry.path, entry_info, uid, gid, writable=False)
+    for subdir in (mirror / "objects", mirror / "refs", mirror / "info"):
+        try:
+            sub_info = os.lstat(subdir)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(sub_info.st_mode):
+            _grant_tree_bind_access(subdir, uid, gid, writable=False)
 
 
 def _prepare_bind_access(
     work_dir: Path, source: Path, mirror: Path, cache: Path | None, container_user: str | None
 ) -> None:
-    if container_user is None:
+    uid_gid = _parse_container_uid_gid(container_user)
+    if uid_gid is None:
         return
-    uid, gid = map(int, container_user.split(":"))
-    if (uid, gid) == (os.getuid(), os.getgid()):
-        return
+    uid, gid = uid_gid
     _grant_bind_access(work_dir, uid, gid, writable=False, traverse=True)
-    for tree in (source, mirror, cache):
-        if tree is None:
-            continue
-        writable = tree == source
-        _grant_bind_access(tree, uid, gid, writable=writable)
-        for directory, dirs, files in os.walk(tree):
-            # Other worktrees' admin files may be changing concurrently.
-            if Path(directory) == mirror / "worktrees":
-                dirs[:] = [name for name in dirs if name == source.name]
-            for name in (*dirs, *files):
-                path = Path(directory) / name
-                _grant_bind_access(path, uid, gid, writable=writable and path != source / ".git")
+    _grant_tree_bind_access(source, uid, gid, writable=True, readonly_file=source / ".git")
+    _grant_tree_bind_access(mirror, uid, gid, writable=False, skip_children_of=mirror / "worktrees")
+    wt_admin = mirror / "worktrees" / source.name
+    if wt_admin.exists() and not wt_admin.is_symlink():
+        _grant_tree_bind_access(wt_admin, uid, gid, writable=False)
+    if cache is not None:
+        _grant_tree_bind_access(cache, uid, gid, writable=False)
 
 
 def validate_local_repo_path(repo_path: Path, *, allowed_roots: tuple[Path, ...] = ()) -> Path:
@@ -177,6 +256,11 @@ class WorkspaceManager:
         self._warm_pool: dict[str, list[Path]] = {}
         self._warm_allocated: dict[str, int] = {}
         self._warm_active: set[Path] = set()
+        self._mirror_full_gen: dict[Path, int] = {}
+        self._mirror_fetch_gen: dict[Path, int] = {}
+        self._prepared_mirrors: dict[tuple[Path, str], tuple[int, int]] = {}
+        self._prepared_caches: dict[tuple[Path, str], tuple[int, int]] = {}
+        self._cache_prep_locks: dict[Path, threading.Lock] = {}
         self._owner_id = self._ensure_owner_id()
 
     def _ensure_owner_id(self) -> str:
@@ -266,6 +350,9 @@ class WorkspaceManager:
                 except Exception:
                     shutil.rmtree(tmp_mirror, ignore_errors=True)
                     raise
+                with self._meta_lock:
+                    self._mirror_full_gen[mirror] = self._mirror_full_gen.get(mirror, 0) + 1
+                    self._prepared_mirrors = {k: v for k, v in self._prepared_mirrors.items() if k[0] != mirror}
             chk = subprocess.run(
                 ["git", "--git-dir", str(mirror), "cat-file", "-e", f"{commit_sha}^{{commit}}"],
                 capture_output=True,
@@ -275,6 +362,8 @@ class WorkspaceManager:
                 _run_git(
                     ["--git-dir", str(mirror), "fetch", "--no-tags", "--", str(safe_repo), commit_sha]
                 )
+                with self._meta_lock:
+                    self._mirror_fetch_gen[mirror] = self._mirror_fetch_gen.get(mirror, 0) + 1
                 chk2 = subprocess.run(
                     ["git", "--git-dir", str(mirror), "cat-file", "-e", f"{commit_sha}^{{commit}}"],
                     capture_output=True,
@@ -388,8 +477,110 @@ class WorkspaceManager:
             fcntl.flock(lock, mode)
             yield
 
+    def _cache_prep_lock(self, cache_dir: Path) -> threading.Lock:
+        with self._meta_lock:
+            lock = self._cache_prep_locks.get(cache_dir)
+            if lock is None:
+                lock = threading.Lock()
+                self._cache_prep_locks[cache_dir] = lock
+            return lock
+
+    def _ensure_mirror_bind_access(
+        self,
+        pid: str,
+        mirror: Path,
+        uid: int,
+        gid: int,
+        container_user: str,
+        *,
+        mirror_lock_held: bool = False,
+    ) -> None:
+        key = (mirror, container_user)
+        with self._meta_lock:
+            target_full = self._mirror_full_gen.get(mirror, 0)
+            target_fetch = self._mirror_fetch_gen.get(mirror, 0)
+            prepared = self._prepared_mirrors.get(key)
+        if prepared == (target_full, target_fetch):
+            return
+        lock_ctx = nullcontext() if mirror_lock_held else self._mirror_locked(pid)
+        with lock_ctx:
+            with self._meta_lock:
+                target_full = self._mirror_full_gen.get(mirror, 0)
+                target_fetch = self._mirror_fetch_gen.get(mirror, 0)
+                prepared = self._prepared_mirrors.get(key)
+            if prepared == (target_full, target_fetch):
+                return
+            if prepared is not None and prepared[0] == target_full:
+                _grant_mirror_fetch_bind_access(mirror, uid, gid)
+            else:
+                _grant_tree_bind_access(
+                    mirror,
+                    uid,
+                    gid,
+                    writable=False,
+                    skip_children_of=mirror / "worktrees",
+                )
+            with self._meta_lock:
+                if self._mirror_full_gen.get(mirror, 0) == target_full:
+                    self._prepared_mirrors[key] = (target_full, target_fetch)
+
+    def _ensure_cache_bind_access(
+        self, cache_dir: Path | None, uid: int, gid: int, container_user: str
+    ) -> None:
+        if cache_dir is None:
+            return
+        key = (cache_dir, container_user)
+        info = os.lstat(cache_dir)
+        ident = (info.st_dev, info.st_ino)
+        with self._meta_lock:
+            if self._prepared_caches.get(key) == ident:
+                return
+        with self._cache_prep_lock(cache_dir):
+            info = os.lstat(cache_dir)
+            ident = (info.st_dev, info.st_ino)
+            with self._meta_lock:
+                if self._prepared_caches.get(key) == ident:
+                    return
+            _grant_tree_bind_access(cache_dir, uid, gid, writable=False)
+            with self._meta_lock:
+                self._prepared_caches[key] = ident
+
+    @staticmethod
+    def _prepare_worktree_admin_bind_access(mirror: Path, worktree_name: str, uid: int, gid: int) -> None:
+        wt_root = mirror / "worktrees"
+        try:
+            wt_root_info = os.lstat(wt_root)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(wt_root_info.st_mode):
+            _grant_bind_access_stat(wt_root, wt_root_info, uid, gid, writable=False)
+        wt_admin = wt_root / worktree_name
+        try:
+            wt_admin_info = os.lstat(wt_admin)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(wt_admin_info.st_mode):
+            _grant_tree_bind_access(wt_admin, uid, gid, writable=False)
+
+    def _prepare_checkout_local_bind_access(
+        self,
+        work_dir: Path,
+        source_dir: Path,
+        mirror: Path,
+        cache_dir: Path | None,
+        uid: int,
+        gid: int,
+        container_user: str,
+    ) -> None:
+        """Prepare worktree-private & cached bind permissions strictly outside `_mirror_locked`."""
+        self._ensure_cache_bind_access(cache_dir, uid, gid, container_user)
+        self._prepare_worktree_admin_bind_access(mirror, source_dir.name, uid, gid)
+        _grant_bind_access(work_dir, uid, gid, writable=False, traverse=True)
+        _grant_tree_bind_access(source_dir, uid, gid, writable=True, readonly_file=source_dir / ".git")
+
     def _checkout(self, pid, source_repo, commit_sha, cache_dir, use_warm_pool, container_user, t0):
         mirror = self.ensure_commit(pid, source_repo, commit_sha)
+        uid_gid = _parse_container_uid_gid(container_user)
         warm_slot: Path | None = None
         allocate_warm = False
         if use_warm_pool and self.warm_pool_size > 0:
@@ -414,9 +605,14 @@ class WorkspaceManager:
                     try:
                         _run_git(["checkout", "--detach", "--force", commit_sha], cwd=source_dir)
                         _run_git(["clean", "-fdx"], cwd=source_dir)
-                        if container_user is not None:
-                            with self._mirror_locked(pid):
-                                _prepare_bind_access(work_dir, source_dir, mirror, cache_dir, container_user)
+                        if uid_gid is not None and container_user is not None:
+                            uid, gid = uid_gid
+                            self._ensure_mirror_bind_access(
+                                pid, mirror, uid, gid, container_user, mirror_lock_held=False
+                            )
+                            self._prepare_checkout_local_bind_access(
+                                work_dir, source_dir, mirror, cache_dir, uid, gid, container_user
+                            )
                         checkout_ok = True
                         yield PreparedWorkspace(
                             work_dir=work_dir,
@@ -498,7 +694,14 @@ class WorkspaceManager:
                                 commit_sha,
                             ]
                         )
-                        _prepare_bind_access(work_dir, source_dir, mirror, cache_dir, container_user)
+                        if uid_gid is not None and container_user is not None:
+                            self._ensure_mirror_bind_access(
+                                pid, mirror, uid_gid[0], uid_gid[1], container_user, mirror_lock_held=True
+                            )
+                    if uid_gid is not None and container_user is not None:
+                        self._prepare_checkout_local_bind_access(
+                            work_dir, source_dir, mirror, cache_dir, uid_gid[0], uid_gid[1], container_user
+                        )
                     worktree_ok = True
                     yield PreparedWorkspace(
                         work_dir=work_dir,
@@ -685,6 +888,8 @@ class WorkspaceManager:
                     if mirror.is_symlink():
                         raise ValidationError(f"unexpected mirror symlink: {mirror}")
                     _run_git(["--git-dir", str(mirror), "gc", "--auto", "--quiet"], timeout=120)
+                    with self._meta_lock:
+                        self._mirror_fetch_gen[mirror] = self._mirror_fetch_gen.get(mirror, 0) + 1
                     ran += 1
             except (OSError, subprocess.SubprocessError, UnicodeError, ValidationError) as exc:
                 errors.append(str(exc))
@@ -736,6 +941,8 @@ class WorkspaceManager:
                         continue
                     retired = trash / uuid.uuid4().hex
                     path.rename(retired)
+                    with self._meta_lock:
+                        self._prepared_caches = {k: v for k, v in self._prepared_caches.items() if k[0] != path}
                 shutil.rmtree(retired)
                 total -= size
                 removed += 1

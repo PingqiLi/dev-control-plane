@@ -17,6 +17,7 @@ from .client import (_LocalAppError, _check_origin, _default_db_path, _q,
                      _resolve_optional_project_id)
 from .errors import UsageError
 from .output_views import add_raw_arg, format_operations_list, print_operations_text
+from .runtime_paths import add_runtime_storage_args
 
 
 def register(sub):
@@ -25,6 +26,7 @@ def register(sub):
     up.add_argument("--host", default="127.0.0.1")
     up.add_argument("--port", type=int, default=8780)
     up.add_argument("--workers", type=int, default=4)
+    add_runtime_storage_args(up, include_warm_pool=True, suppress_defaults=True)
     modes = up.add_mutually_exclusive_group()
     modes.add_argument("--foreground", action="store_true")
     modes.add_argument("--detach", "--background", action="store_true", help="run in the background (default)")
@@ -109,6 +111,12 @@ def up(args, emit, *, foreground=None):
                 health, url = existing, existing_url
     options = ["--db", str(db), "serve", "--host", raw_host, "--port", str(args.port or 0),
                "--workers", str(args.workers)]
+    if getattr(args, "workspace_dir", None) is not None:
+        options.extend(["--workspace-dir", str(args.workspace_dir)])
+    if getattr(args, "capacity_db", None) is not None:
+        options.extend(["--capacity-db", str(args.capacity_db)])
+    if getattr(args, "warm_pool_size", None) is not None:
+        options.extend(["--warm-pool-size", str(args.warm_pool_size)])
 
     def summary(info, state):
         receipt = {"status": state, "db": info.get("db"), "listen_url": url,

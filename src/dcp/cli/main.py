@@ -46,7 +46,7 @@ from ..core.logging import (
     DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES, close_rotating_handler, configure_rotating_file_logging,
 )
 from ..core.schema import check_sha256, load_config_file, loads_strict_json
-from ..executors import DockerLimits, HostBudget, HostCapacityGate, parse_cpus, parse_memory_mb
+from ..executors import DockerLimits, WorkspaceManager
 from ..executors.acceptance_reviewer import run_pre_land_candidate_review
 from ..executors.docker_host import parse_container_user
 from ..pipeline.compound import load_reviewer_solution_catalog
@@ -73,6 +73,11 @@ from .failures_cli import register_failures_commands, run_failures_command
 from .patrol import run_patrol_command
 from .pre_land_worker import candidate_checkout, drain_pre_land_slots, maybe_compact_preland_workdir
 from .preview import local_preview_client
+from .runtime_paths import (
+    add_runtime_storage_args,
+    build_capacity_gate as _capacity_gate,
+    resolve_runtime_storage,
+)
 from .serve_config import load_webhook_secrets
 from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, output_views, path_observation, project_policy, quickstart
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
@@ -206,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--core-url", help="optional remote Core base URL (e.g. http://127.0.0.1:8780)")
     parser.add_argument("--token-env", help="env var name holding Bearer token for --core-url")
+    add_runtime_storage_args(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
     from . import backup
@@ -336,6 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="show control plane health, queues, tasks & storage")
     p_status.add_argument("--project", dest="project_id")
     p_status.add_argument("--operation", help="show the receipt for one project operation")
+    add_runtime_storage_args(p_status, suppress_defaults=True)
 
     p_guide = sub.add_parser("guide", help="show dynamic project collaboration guide and standard commands")
     _add_project_arg(p_guide)
@@ -804,7 +811,8 @@ def build_parser() -> argparse.ArgumentParser:
     # 7. recover
     p_rec = sub.add_parser("recover", help="lease expiry, uncertain CAS resolution & storage prune")
     p_rec_sub = p_rec.add_subparsers(dest="action", required=True)
-    p_rec_sub.add_parser("expire-leases", help="expire leases in the local state database")
+    p_exp = p_rec_sub.add_parser("expire-leases", help="expire leases in the local state database")
+    add_runtime_storage_args(p_exp, suppress_defaults=True)
     p_res = p_rec_sub.add_parser("resolve", description="After checking the operation receipt and external side effects, settle the operation at its observed version.")
     _add_project_arg(p_res)
     p_res.add_argument("--operation", required=True)
@@ -814,6 +822,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prune = p_rec_sub.add_parser("prune", help="prune local terminal records, storage and Git refs")
     p_prune.add_argument("--older-than-days", type=float, default=14.0)
     p_prune.add_argument("--cas-max-mb", type=float, default=2048.0)
+    add_runtime_storage_args(p_prune, suppress_defaults=True)
 
     # 8. serve
     p_srv = sub.add_parser("serve", help="run the authenticated HTTP API & TaskBoard Web UI")
@@ -829,6 +838,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--trusted-proxy-config", type=Path, help="Trusted proxy and portal JSON/TOML settings")
     p_srv.add_argument("--webhook-secrets-config", type=Path, help="GitHub webhook secrets JSON/TOML (overrides DCP_WEBHOOK_SECRETS_JSON)")
     p_srv.add_argument("--workers", type=int, default=4, help="embedded worker threads (0..16)")
+    add_runtime_storage_args(p_srv, include_warm_pool=True, suppress_defaults=True)
     _add_verify_capacity_args(p_srv)
     p_srv.add_argument(
         "--log-file",
@@ -853,10 +863,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_wrk.add_argument("--once", action="store_true")
     p_wrk.add_argument("--workers", type=int, default=4)
     p_wrk.add_argument("--poll-seconds", type=float, default=0.5)
+    add_runtime_storage_args(p_wrk, include_warm_pool=True, suppress_defaults=True)
 
     p_run = sub.add_parser("runner", help="run cross-host pull runner against a remote Core")
     p_run.add_argument("--runner-id", default=f"runner-{os.uname().nodename}")
     p_run.add_argument("--workspace-root", type=Path, default=Path.home() / ".local/state/dcp/runner")
+    add_runtime_storage_args(p_run, include_workspace_dir=False, suppress_defaults=True)
     _add_verify_capacity_args(p_run)
     p_run.add_argument("--project")
     p_run.add_argument("--once", action="store_true")
@@ -1222,31 +1234,21 @@ def _build_award_payload(args: argparse.Namespace) -> dict[str, Any]:
     return payload
 
 
-def _capacity_gate(args, root, scratch_dir):
-    raw_mem = getattr(args, "max_verify_memory", None) or os.environ.get("DCP_MAX_VERIFY_MEMORY") or "32g"
-    raw_cpus = getattr(args, "max_verify_cpus", None) or os.environ.get("DCP_MAX_VERIFY_CPUS")
-    max_cpus = parse_cpus(str(raw_cpus)) if raw_cpus else float(max(2, os.cpu_count() or 4))
-    return HostCapacityGate(
-        root / "host_capacity.sqlite3",
-        HostBudget(
-            host_id=os.uname().nodename,
-            max_cpu_cores=max_cpus,
-            max_memory_mb=parse_memory_mb(str(raw_mem)),
-            scratch_dir=scratch_dir,
-        ),
-    )
-
-
 def _build_local_app(args: argparse.Namespace) -> ControlPlaneApp:
     db = StateDB((args.db or _default_db_path()).expanduser())
+    storage = resolve_runtime_storage(args, db.path)
     auth = Authenticator.from_dict(load_config_file(args.auth_config)) if getattr(args, "auth_config", None) else None
     proxy_access = TrustedProxyConfig.from_file(args.trusted_proxy_config) if getattr(args, "trusted_proxy_config", None) else None
-    capacity_gate = (_capacity_gate(args, db.path.parent, db.path.parent / "workspaces")
-                     if args.command in ("serve", "worker") else None)
+    workspaces = WorkspaceManager(storage.workspace_dir, warm_pool_size=storage.warm_pool_size)
+    capacity_gate = (
+        _capacity_gate(args, db.path.parent, storage.workspace_dir, capacity_db_path=storage.capacity_db_path)
+        if args.command in ("serve", "worker") else None
+    )
     webhook_secrets = (load_webhook_secrets(getattr(args, "webhook_secrets_config", None))
                        if args.command == "serve" or getattr(args, "webhook_secrets_config", None) else None)
     return ControlPlaneApp(
-        db, auth=auth, proxy_access=proxy_access, webhook_secrets=webhook_secrets, capacity_gate=capacity_gate,
+        db, workspaces=workspaces, auth=auth, proxy_access=proxy_access, webhook_secrets=webhook_secrets,
+        capacity_gate=capacity_gate, capacity_db_path=storage.capacity_db_path,
         docker_limits=DockerLimits(container_user=getattr(args, "verify_container_user", None)),
     )
 

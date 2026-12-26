@@ -215,6 +215,14 @@ The `task decision` subcommand supports two input modes depending on the open de
 
 `dcp serve --host ::1` binds IPv6 loopback. A bracketed literal is also accepted, for example `dcp serve --host '[::1]'`. Open the UI using brackets around the address in the URL. To verify GitHub webhooks with HMAC-SHA256, pass `--webhook-secrets-config <PATH>` (a JSON/TOML `project_id -> secret` map) or set `DCP_WEBHOOK_SECRETS_JSON` when starting `dcp serve` (the config file overrides matching project entries from the environment variable). [GitHub webhooks](../guides/github.md#webhooks-optional)
 
+To separate hot verification scratch from the durable SQLite state database and CAS directory, configure `--workspace-dir` (`DCP_WORKSPACE_DIR`, defaults to `<db_dir>/workspaces`), `--capacity-db` (`DCP_CAPACITY_DB`, defaults to `<db_dir>/host_capacity.sqlite3`), and `--warm-pool-size` (`DCP_WARM_POOL_SIZE`, integer >= 0). When `--warm-pool-size` / `DCP_WARM_POOL_SIZE` is unset, `dcp serve` auto-scales warm worktrees per project to `min(max(2, workers), 8)` while one-off local commands keep the default `2`. Host capacity disk headroom checks automatically monitor `--workspace-dir`. Pass the same `--workspace-dir` / `--capacity-db` flags (or environment variables) to `serve`, `worker`, `status`, and `recover` so local inspection and cleanup target the same scratch volume:
+
+```sh
+dcp --db <DB_PATH> serve --workers 8 --workspace-dir /srv/dcp/workspaces --capacity-db /srv/dcp/host_capacity.sqlite3 --warm-pool-size 8
+dcp --db <DB_PATH> status --workspace-dir /srv/dcp/workspaces --capacity-db /srv/dcp/host_capacity.sqlite3
+dcp --db <DB_PATH> recover prune --workspace-dir /srv/dcp/workspaces --capacity-db /srv/dcp/host_capacity.sqlite3
+```
+
 Backup snapshots contain the selected SQLite database and its reachable CAS objects. Restore installs them together into an offline directory as `state.sqlite3` and `state.cas/`. [Backup and restore](../operations/backup-and-restore.md)
 
 ## Compound settings and summary language
