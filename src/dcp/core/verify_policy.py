@@ -122,6 +122,18 @@ def validate_verify(cfg, *, generic):
     if "full_timeout_seconds" in cfg:
         require(check_finite_number(cfg["full_timeout_seconds"], "verify.full_timeout_seconds") > 0,
                 "verify.full_timeout_seconds must be positive")
+    if "targeted_fast_shard_threshold" in cfg:
+        val = cfg["targeted_fast_shard_threshold"]
+        require(
+            type(val) is int and val >= 0,
+            "verify.targeted_fast_shard_threshold must be a non-negative integer",
+        )
+    if "max_targeted_fast_shards" in cfg:
+        val = cfg["max_targeted_fast_shards"]
+        require(
+            type(val) is int and val >= 1,
+            "verify.max_targeted_fast_shards must be a positive integer",
+        )
     commands = tuple(parse_commands(cfg))
     early = string_list(cfg.get("before_review", []), "verify.before_review")
     require(len(set(early)) == len(early), "verify.before_review must use distinct command names")

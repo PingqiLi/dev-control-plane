@@ -267,6 +267,27 @@ def _candidate_absolute_bases(current_path: str, test_roots: tuple[str, ...]) ->
     return bases
 
 
+@dataclass(frozen=True)
+class TestCacheInputsAnalysis:
+    """Complete AST analysis of selected test files, ancestor fixtures/initializers, and imports."""
+
+    test_files: tuple[str, ...]
+    imported_modules: frozenset[str]
+
+
+def _extract_string_literals(expr: ast.AST) -> list[str] | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [expr.value]
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        values: list[str] = []
+        for elt in expr.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            values.append(elt.value)
+        return values
+    return None
+
+
 def _resolve_imports_from_ast(
     current_path: str,
     tree: ast.AST,
@@ -274,8 +295,8 @@ def _resolve_imports_from_ast(
     test_roots: tuple[str, ...],
     *,
     require_complete: bool = False,
-) -> list[str] | None:
-    """Extract all in-repo test `.py` modules imported by `tree` (both relative and absolute)."""
+) -> tuple[list[str], set[str]] | None:
+    """Extract in-repo test `.py` modules and absolute module imports from `tree`."""
     current_dir = PurePosixPath(current_path).parent
     current_parts = () if str(current_dir) in ("", ".") else current_dir.parts
     local_bases = _candidate_absolute_bases(current_path, test_roots)
@@ -284,6 +305,7 @@ def _resolve_imports_from_ast(
 
     resolved: list[str] = []
     seen: set[str] = set()
+    imported_modules: set[str] = set()
 
     def _record(paths: Sequence[str]) -> None:
         for p in paths:
@@ -295,6 +317,10 @@ def _resolve_imports_from_ast(
         parts = tuple(p for p in dotted.split(".") if p)
         if not parts:
             return
+        imported_modules.add(".".join(parts))
+        for name in extra_names:
+            if name and name != "*":
+                imported_modules.add(".".join((*parts, name)))
         # 1. Always resolve against repo root (e.g. `tests.unit.helpers_a`).
         _record(_match_module_under_base(repo_root, parts, known_py_files))
         for name in extra_names:
@@ -310,12 +336,56 @@ def _resolve_imports_from_ast(
                         _record(_match_module_under_base(base, (*parts, name), known_py_files))
 
     for node in ast.walk(tree):
-        if require_complete and isinstance(node, ast.Call):
+        if isinstance(node, ast.Call):
             func = node.func
-            if ((isinstance(func, ast.Name) and func.id in ("__import__", "import_module"))
-                    or (isinstance(func, ast.Attribute) and func.attr == "import_module")):
+            if require_complete and (
+                (isinstance(func, ast.Name) and func.id in ("__import__", "import_module"))
+                or (isinstance(func, ast.Attribute) and func.attr == "import_module")
+            ):
                 return None  # A runtime import need not be present in the static graph.
-        if isinstance(node, ast.Import):
+            is_importorskip = (
+                (isinstance(func, ast.Name) and func.id == "importorskip")
+                or (isinstance(func, ast.Attribute) and func.attr == "importorskip")
+            )
+            if is_importorskip:
+                arg_expr: ast.AST | None = node.args[0] if node.args else None
+                if arg_expr is None:
+                    for kw in node.keywords:
+                        if kw.arg == "modname":
+                            arg_expr = kw.value
+                            break
+                if isinstance(arg_expr, ast.Constant) and isinstance(arg_expr.value, str):
+                    _resolve_absolute(arg_expr.value)
+                elif require_complete:
+                    return None
+        elif isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
+                plugins = _extract_string_literals(node.value)
+                if plugins is None:
+                    if require_complete:
+                        return None
+                else:
+                    for plugin in plugins:
+                        _resolve_absolute(plugin)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "pytest_plugins" and node.value is not None:
+                plugins = _extract_string_literals(node.value)
+                if plugins is None:
+                    if require_complete:
+                        return None
+                else:
+                    for plugin in plugins:
+                        _resolve_absolute(plugin)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "pytest_plugins":
+                plugins = _extract_string_literals(node.value)
+                if plugins is None:
+                    if require_complete:
+                        return None
+                else:
+                    for plugin in plugins:
+                        _resolve_absolute(plugin)
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 _resolve_absolute(alias.name)
         elif isinstance(node, ast.ImportFrom):
@@ -345,10 +415,10 @@ def _resolve_imports_from_ast(
             elif node.module:
                 _resolve_absolute(node.module, alias_names)
 
-    return resolved
+    return resolved, imported_modules
 
 
-def collect_test_cache_inputs(
+def analyze_test_cache_inputs(
     repo_path: Path | None,
     commit_sha: str,
     selected_tests: Sequence[str],
@@ -357,13 +427,13 @@ def collect_test_cache_inputs(
     max_depth: int = 8,
     max_files: int = 256,
     require_complete: bool = False,
-) -> tuple[str, ...] | None:
-    """Collect in-repo test helper modules imported by `selected_tests` and ancestor fixtures and initializers.
+) -> TestCacheInputsAnalysis | None:
+    """Collect in-repo test helper modules, ancestor fixtures/initializers, and static imports.
 
     Reads files directly from `repo_path` at `commit_sha` (works with bare repos), performs
     bounded BFS AST import resolution with cycle protection, and degrades safely on syntax
-    errors or Git failures. For lane caching, require_complete returns None if
-    any selected or discovered file could not be examined within the bounds.
+    errors or Git failures. For lane caching, `require_complete=True` returns None if any
+    selected or discovered file could not be examined within the bounds.
     """
     if (
         not selected_tests
@@ -372,11 +442,11 @@ def collect_test_cache_inputs(
         or not commit_sha
         or commit_sha.startswith("-")
     ):
-        return None if require_complete else ()
+        return None if require_complete else TestCacheInputsAnalysis((), frozenset())
 
     norm_selected = tuple(dict.fromkeys(p.strip("/") for p in selected_tests if p and p.strip("/")))
     if not norm_selected:
-        return None if require_complete else ()
+        return None if require_complete else TestCacheInputsAnalysis((), frozenset())
 
     root_candidates: list[str] = [r.strip("/") for r in (*test_roots, "tests") if r and r.strip("/")]
     for test_path in norm_selected:
@@ -393,10 +463,11 @@ def collect_test_cache_inputs(
         (*eff_test_roots, *norm_selected, *ancestor_inputs),
     )
     if not known_py_files:
-        return None if require_complete else ()
+        return None if require_complete else TestCacheInputsAnalysis((), frozenset())
 
     existing = [p for p in ancestor_inputs if p in known_py_files]
     discovered: set[str] = set(existing)
+    imported_modules: set[str] = set()
 
     frontier: list[str] = [p for p in (*norm_selected, *existing) if p in known_py_files]
     visited: set[str] = set()
@@ -425,11 +496,13 @@ def collect_test_cache_inputs(
                 if require_complete:
                     return None
                 continue
-            deps = _resolve_imports_from_ast(
+            parsed = _resolve_imports_from_ast(
                 path, tree, known_py_files, eff_test_roots, require_complete=require_complete,
             )
-            if deps is None:
+            if parsed is None:
                 return None
+            deps, mods = parsed
+            imported_modules.update(mods)
             for dep in deps:
                 discovered.add(dep)
                 if dep not in visited:
@@ -439,14 +512,42 @@ def collect_test_cache_inputs(
     if require_complete:
         if not {*norm_selected, *discovered} <= visited:
             return None
-        # An absent initializer also defines a package boundary. Include its
-        # path in the command digest so older, incomplete keys cannot match.
-        discovered.update(path for path in ancestor_inputs if path.endswith("__init__.py"))
-    return tuple(sorted(discovered))
+        # Absent initializers and conftest.py files also define package/fixture
+        # boundaries; include them so creating one invalidates older cache keys.
+        discovered.update(ancestor_inputs)
+    return TestCacheInputsAnalysis(
+        test_files=tuple(sorted(discovered)),
+        imported_modules=frozenset(imported_modules),
+    )
+
+
+def collect_test_cache_inputs(
+    repo_path: Path | None,
+    commit_sha: str,
+    selected_tests: Sequence[str],
+    *,
+    test_roots: Sequence[str] = (),
+    max_depth: int = 8,
+    max_files: int = 256,
+    require_complete: bool = False,
+) -> tuple[str, ...] | None:
+    """Collect in-repo test helper modules imported by `selected_tests` and ancestor fixtures and initializers."""
+    analysis = analyze_test_cache_inputs(
+        repo_path,
+        commit_sha,
+        selected_tests,
+        test_roots=test_roots,
+        max_depth=max_depth,
+        max_files=max_files,
+        require_complete=require_complete,
+    )
+    return None if analysis is None else analysis.test_files
 
 
 __all__ = [
+    "TestCacheInputsAnalysis",
     "TieredSelectionResult",
+    "analyze_test_cache_inputs",
     "collect_test_cache_inputs",
     "merge_tiered_targets",
 ]

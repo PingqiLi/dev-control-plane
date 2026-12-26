@@ -34,6 +34,15 @@ from ..core.contracts import CheckCommand, RunSpec
 from ..core.errors import ValidationError
 from ..core.projects import ProjectSpec
 from ..core.verify_policy import require_selected_commands, select_commands, validate_verify, verify_executor
+from .python_monorepo_cache import (
+    WorkspaceSourceGraph,
+    _is_frontend_dir,
+    _member_dependencies,
+    _normalized_name,
+    compute_targeted_lane_inputs,
+    inspect_workspace_source_graph,
+    partition_targeted_fast_tests,
+)
 from .python_test_inputs import collect_test_cache_inputs, merge_tiered_targets
 from .python_wiring import _WIRING_ENTRYPOINT_GLOBS, _hollow_call_kwargs, inspect_python_wiring_in_git
 
@@ -315,13 +324,6 @@ class _WorkspaceLayout:
     directories: frozenset[str] | None = None
 
 
-def _is_frontend_dir(path: str, frontend_prefixes: tuple[str, ...]) -> bool:
-    if not frontend_prefixes:
-        return False
-    norm = path.rstrip("/") + "/"
-    return any(norm.startswith(fp.rstrip("/") + "/") for fp in frontend_prefixes if fp)
-
-
 def _inspect_workspace(
     repo_path: Path | None,
     commit_sha: str,
@@ -390,50 +392,6 @@ def _inspect_workspace(
     )
 
 
-_PROJECT_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-
-
-def _normalized_name(name: str) -> str:
-    if not re.fullmatch(_PROJECT_NAME, name):
-        raise ValueError("invalid project name")
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
-def _member_dependencies(manifest: dict[str, Any]) -> tuple[set[str], set[str]]:
-    project = manifest["project"]
-    if project.get("dynamic"):
-        raise ValueError("dynamic project metadata")
-    uv = manifest.get("tool", {}).get("uv", {})
-    groups = [
-        project.get("dependencies", []),
-        *project.get("optional-dependencies", {}).values(),
-        *manifest.get("dependency-groups", {}).values(),
-        uv.get("dev-dependencies", []),
-        manifest.get("build-system", {}).get("requires", []),
-    ]
-    names: set[str] = set()
-    for group in groups:
-        if not isinstance(group, list):
-            raise ValueError("invalid dependency list")
-        for requirement in group:
-            # Include extras and marked dependencies unconditionally. Direct URL
-            # or path requirements need resolution beyond the project-name map.
-            match = re.fullmatch(
-                rf"\s*({_PROJECT_NAME})(?:\s*\[[^\]]+\])?"
-                r"(?:\s*[<>=!~(][^@;]*)?(?:\s*;.+)?\s*",
-                requirement,
-            )
-            if not match:
-                raise ValueError("unsupported requirement")
-            names.add(_normalized_name(match[1]))
-    workspace_names = set()
-    for name, source in uv.get("sources", {}).items():
-        if not isinstance(source, dict) or source.get("workspace") is not True:
-            raise ValueError("unsupported dependency source")
-        workspace_names.add(_normalized_name(name))
-    return names, workspace_names
-
-
 def _domain_cache_inputs(
     repo: Path,
     commit: str,
@@ -447,6 +405,8 @@ def _domain_cache_inputs(
     requirements: dict[str, tuple[set[str], set[str]]] = {}
     unknown_names = False
     for member in layout.members:
+        if _is_frontend_dir(member, preset.frontend_prefixes):
+            continue
         raw = _git_output(repo, ["show", f"{commit}:{member}/pyproject.toml"])
         try:
             manifest = tomllib.loads(raw or "")
@@ -1428,34 +1388,77 @@ def _compute_lane_inputs(
     *,
     repo: Path | None = None,
     commit_sha: str = "",
+    ownership_map: dict[str, list[str]] | None = None,
+    fast_shards: Sequence[tuple[str, tuple[str, ...]]] = (),
+    source_graph: WorkspaceSourceGraph | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Compute deterministic per-lane cache input paths for full and targeted runs."""
     mig_input_roots = _derive_migration_input_roots(eff)
     top_src_inputs = tuple(r.rstrip("/") for r in eff.legacy_src_roots if r and "/" not in r)
-    src_inputs = tuple(dict.fromkeys((*(r.rstrip("/") for r in eff.legacy_src_roots if r), "src")))
-    targeted_shared = (*src_inputs, "tests/conftest.py", "tests/unit/conftest.py", "pyproject.toml", "uv.lock")
     test_roots = tuple(dict.fromkeys(("tests", *eff.legacy_test_roots, *layout.member_tests)))
+    omap = ownership_map or {}
 
     def with_shared(paths: Sequence[str]) -> tuple[str, ...]:
         return tuple(dict.fromkeys((*paths, *layout.shared_inputs)))
 
-    def targeted_inputs(tests: Sequence[str], extra: Sequence[str] = ()) -> tuple[str, ...]:
-        deps = collect_test_cache_inputs(
-            repo, commit_sha, tests, test_roots=test_roots, require_complete=True,
-        )
-        if deps is None:
-            return ()  # No lane reuse, even when shared inputs are available.
-        return with_shared(sorted({*changed_files, *tests, *deps, *targeted_shared, *extra}))
-
+    out: dict[str, tuple[str, ...]] = {}
     if plan.full_suite:
-        fast_inputs = with_shared(_derive_fast_full_inputs(eff))
-        integ_inputs = with_shared(
+        out["fast"] = with_shared(_derive_fast_full_inputs(eff))
+        out["integration"] = with_shared(
             (*top_src_inputs, *mig_input_roots, *eff.legacy_integration_roots, "pyproject.toml", "uv.lock")
         )
     else:
-        fast_inputs = targeted_inputs(plan.targeted_tests)
-        integ_inputs = targeted_inputs(
-            plan.targeted_integration_tests, (*mig_input_roots, "tests/integration/conftest.py")
+        graph = source_graph
+        if graph is None and (fast_shards or plan.targeted_tests or plan.targeted_integration_tests):
+            graph = inspect_workspace_source_graph(
+                repo,
+                commit_sha,
+                layout_members=layout.members,
+                layout_directories=layout.directories,
+                workspace_roots=eff.workspace_roots,
+                legacy_src_roots=eff.legacy_src_roots,
+                legacy_test_roots=eff.legacy_test_roots,
+                frontend_prefixes=eff.frontend_prefixes,
+                docs_prefixes=eff.docs_prefixes,
+            )
+
+        def _targeted(
+            tests: Sequence[str],
+            *,
+            extra: Sequence[str] = (),
+            extra_scan_dirs: Sequence[str] = (),
+            scoped: bool = False,
+        ) -> tuple[str, ...]:
+            return compute_targeted_lane_inputs(
+                repo,
+                commit_sha,
+                tests=tests,
+                changed_files=changed_files,
+                test_roots=test_roots,
+                layout_shared_inputs=layout.shared_inputs,
+                legacy_src_roots=eff.legacy_src_roots,
+                frontend_prefixes=eff.frontend_prefixes,
+                graph=graph,
+                extra=extra,
+                extra_scan_dirs=extra_scan_dirs,
+                ownership_map=omap,
+                scope_changed_files_to_tests=scoped,
+            )
+
+        if fast_shards:
+            out["fast"] = ()
+            for shard_name, shard_tests in fast_shards:
+                out[shard_name] = _targeted(shard_tests, scoped=True)
+        else:
+            out["fast"] = _targeted(plan.targeted_tests) if plan.targeted_tests else ()
+        out["integration"] = (
+            _targeted(
+                plan.targeted_integration_tests,
+                extra=(*mig_input_roots, "tests/integration/conftest.py"),
+                extra_scan_dirs=mig_input_roots,
+            )
+            if plan.targeted_integration_tests
+            else ()
         )
 
     gov_inputs = _derive_governance_inputs(eff)
@@ -1468,13 +1471,10 @@ def _compute_lane_inputs(
         gov_inputs = with_shared(gov_inputs)
     fe_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.frontend_prefixes if p))
     wf_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.workflow_prefixes if p))
-    return {
-        "fast": fast_inputs,
-        "integration": integ_inputs,
-        "frontend": fe_inputs,
-        "governance": gov_inputs,
-        "workflow": wf_inputs,
-    }
+    out["frontend"] = fe_inputs
+    out["governance"] = gov_inputs
+    out["workflow"] = wf_inputs
+    return out
 
 
 class PythonMonorepoVerifyProvider:
@@ -1677,10 +1677,40 @@ class PythonMonorepoVerifyProvider:
             else {}
         )
 
+        fast_shards: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        shard_threshold = int(vcfg.get("targeted_fast_shard_threshold", 0))
+        max_fast_shards = int(vcfg.get("max_targeted_fast_shards", 3))
+        if not plan.full_suite and "fast" in plan.lanes and plan.targeted_tests and shard_threshold > 0:
+            fast_shards = partition_targeted_fast_tests(
+                plan.targeted_tests,
+                threshold=shard_threshold,
+                max_shards=max_fast_shards,
+                layout_members=layout.members,
+                legacy_fast_roots=eff.legacy_fast_roots,
+            )
+
         # Input paths for Git tree-SHA `lane_cache` reuse!
-        lane_inputs = _compute_lane_inputs(eff, plan, layout, changed_files, repo=repo, commit_sha=commit_sha)
+        lane_inputs = _compute_lane_inputs(
+            eff,
+            plan,
+            layout,
+            changed_files,
+            repo=repo,
+            commit_sha=commit_sha,
+            ownership_map=omap,
+            fast_shards=fast_shards,
+        )
 
         lanes = list(plan.lanes)
+        shard_reasons: list[str] = []
+        if fast_shards:
+            fast_idx = lanes.index("fast")
+            lanes[fast_idx : fast_idx + 1] = [name for name, _ in fast_shards]
+            lane_cmds["fast"] = []
+            for name, shard_tests in fast_shards:
+                lane_cmds[name] = [*_maybe_tune_xdist(fast_prefix, len(shard_tests)), *shard_tests]
+            shard_reasons.append(f"targeted_fast_sharded:{len(fast_shards)}:{len(plan.targeted_tests)}")
+
         domain_inputs = (
             _domain_cache_inputs(repo, commit_sha, layout, domain_targets, preset=eff)
             if repo and domain_targets
@@ -1700,7 +1730,7 @@ class PythonMonorepoVerifyProvider:
         commands: list[CheckCommand] = []
         pythonpath = ":".join([*(f"/workspace/{path}" for path in layout.src_roots if path), "/workspace"])
         for name in lanes:
-            lane = "fast" if name.startswith("fast-domain-") else name
+            lane = "fast" if name.startswith(("fast-domain-", "fast-shard-")) else name
             argv = lane_cmds.get(name)
             if not argv:
                 continue
@@ -1751,7 +1781,7 @@ class PythonMonorepoVerifyProvider:
 
         extra = select_commands(vcfg, changed_files, mode)
         commands.extend(extra)
-        reasons = [*plan.reasons, *(f"selected:{command.name}" for command in extra)]
+        reasons = [*plan.reasons, *shard_reasons, *(f"selected:{command.name}" for command in extra)]
         require_selected_commands(commands, vcfg, executor=executor, changed_files=changed_files, mode=mode)
         return RunSpec(
             project_id=spec.project_id,
