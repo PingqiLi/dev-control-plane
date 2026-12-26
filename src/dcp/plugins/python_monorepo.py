@@ -144,6 +144,7 @@ class PythonMonorepoPreset:
     full_governance_prefixes: tuple[str, ...] = ()
     core_governance_tests: tuple[str, ...] = ()
     governance_input_paths: tuple[str, ...] = ()
+    core_governance_input_paths: tuple[str, ...] = ()
     full_triggers: tuple[str, ...] = DEFAULT_FULL_TRIGGERS
     broad_pytest_path_args: frozenset[str] = DEFAULT_BROAD_PYTEST_PATH_ARGS
     pg_url_env: str = "DATABASE_URL"
@@ -283,6 +284,9 @@ def resolve_preset(preset: PythonMonorepoPreset, config: dict[str, Any]) -> Pyth
         core_governance_tests=_tuple_override(vcfg, "core_governance_tests", preset.core_governance_tests),
         governance_input_paths=_tuple_override(
             vcfg, "governance_input_paths", preset.governance_input_paths
+        ),
+        core_governance_input_paths=_tuple_override(
+            vcfg, "core_governance_input_paths", preset.core_governance_input_paths
         ),
         full_triggers=_tuple_override(vcfg, "full_triggers", preset.full_triggers),
         broad_pytest_path_args=eff_broad,
@@ -993,8 +997,10 @@ def _discover_targets_from_repo(
     reasons.extend(unit_merged.reasons)
     reasons.extend(integ_merged.reasons)
 
-    # Core product governance guards that actually exist at commit_sha
+    # Core product governance guards + directly edited governance tests that exist at commit_sha
     gov_core = tuple(p for p in preset.core_governance_tests if p in idx.governance_tests)
+    gov_changed = tuple(sorted(p for p in changed_files if p in idx.governance_tests))
+    gov_targets = tuple(dict.fromkeys((*gov_core, *gov_changed)))
 
     # Targeted frontend tests when only isolated frontend files changed
     fe_changed = [p for p in changed_files if fe_prefixes and p.startswith(fe_prefixes)]
@@ -1034,7 +1040,7 @@ def _discover_targets_from_repo(
         integ_targets=integ_merged.selected,
         mandatory_unit_tests=unit_merged.mandatory,
         mandatory_integ_tests=integ_merged.mandatory,
-        gov_targets=gov_core,
+        gov_targets=gov_targets,
         fe_targets=tuple(sorted(set(fe_targets))),
         full_recommended=full_recommended,
         reasons=tuple(reasons),
@@ -1229,6 +1235,8 @@ def classify_monorepo_changes(
 
     legacy_fast_prefixes = tuple(f"{r.rstrip('/')}/" for r in preset.legacy_fast_roots if r)
     legacy_integ_prefixes = tuple(f"{r.rstrip('/')}/" for r in preset.legacy_integration_roots if r)
+    gov_prefix = f"{preset.governance_dir.strip('/')}/" if preset.governance_dir.strip("/") else ""
+    changed_gov_tests: list[str] = []
 
     for path in changed_files:
         if any(path == t or path.startswith(t) for t in eff_full_triggers):
@@ -1251,6 +1259,9 @@ def classify_monorepo_changes(
             kind = _workspace_test_kind(path, eff_workspace_roots, extra_member_prefixes=extra_members)
             if kind:
                 (targeted_integ if kind == "integration" else targeted_unit).append(path)
+            elif gov_prefix and path.startswith(gov_prefix) and path.endswith(".py"):
+                if _is_pytest_filename(PurePosixPath(path).name):
+                    changed_gov_tests.append(path)
             elif legacy_integ_prefixes and path.startswith(legacy_integ_prefixes) and path.endswith(".py"):
                 if _is_pytest_filename(PurePosixPath(path).name):
                     targeted_integ.append(path)
@@ -1320,11 +1331,12 @@ def classify_monorepo_changes(
     legacy_test_prefixes = tuple(
         dict.fromkeys(("tests/", *legacy_fast_prefixes, *legacy_integ_prefixes))
     )
+    has_gov_dir_edit = bool(gov_prefix) and any(p.startswith(gov_prefix) for p in changed_files)
     tests_only = all(
         p.startswith(legacy_test_prefixes)
         or _member_path(p, "tests", eff_workspace_roots, extra_member_prefixes=extra_members)
         for p in changed_files
-    ) and not needs_full_governance
+    ) and not needs_full_governance and not has_gov_dir_edit
 
     source_hint_prefixes = tuple(
         dict.fromkeys(
@@ -1360,7 +1372,7 @@ def classify_monorepo_changes(
     if not lanes and has_governance:
         lanes.append("governance")
 
-    gov_targets = () if needs_full_governance else tuple(eff_core_gov_tests)
+    gov_targets = () if needs_full_governance else tuple(dict.fromkeys((*eff_core_gov_tests, *changed_gov_tests)))
 
     return SelectionPlan(
         lanes=tuple(lanes),
@@ -1514,14 +1526,25 @@ def _compute_lane_inputs(
         if nopg_integration_tests:
             out["integration-nopg"] = _targeted(nopg_integration_tests)
 
-    gov_inputs = _derive_governance_inputs(eff)
-    if not plan.full_suite and not eff.governance_input_paths and plan.targeted_governance_tests:
-        deps = collect_test_cache_inputs(
-            repo, commit_sha, plan.targeted_governance_tests, test_roots=test_roots, require_complete=True,
-        )
-        gov_inputs = () if deps is None else with_shared((*gov_inputs, *deps))
+    if not plan.full_suite and plan.targeted_governance_tests and eff.core_governance_input_paths:
+        extra_gov = tuple(t for t in plan.targeted_governance_tests if t not in eff.core_governance_tests)
+        extra_gov_deps: tuple[str, ...] = ()
+        if extra_gov and repo is not None:
+            deps = collect_test_cache_inputs(
+                repo, commit_sha, extra_gov, test_roots=test_roots, require_complete=False,
+            )
+            if deps:
+                extra_gov_deps = deps
+        gov_inputs = tuple(dict.fromkeys((*eff.core_governance_input_paths, *plan.targeted_governance_tests, *extra_gov_deps)))
     else:
-        gov_inputs = with_shared(gov_inputs)
+        gov_inputs = _derive_governance_inputs(eff)
+        if not plan.full_suite and not eff.governance_input_paths and plan.targeted_governance_tests:
+            deps = collect_test_cache_inputs(
+                repo, commit_sha, plan.targeted_governance_tests, test_roots=test_roots, require_complete=True,
+            )
+            gov_inputs = () if deps is None else with_shared((*gov_inputs, *deps))
+        else:
+            gov_inputs = with_shared(gov_inputs)
     fe_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.frontend_prefixes if p))
     wf_inputs: tuple[str, ...] = tuple(dict.fromkeys(p.rstrip("/") for p in eff.workflow_prefixes if p))
     out["frontend"] = fe_inputs

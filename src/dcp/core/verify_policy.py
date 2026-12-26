@@ -141,6 +141,8 @@ def validate_verify(cfg, *, generic):
         )
     if "pg_integration_markers" in cfg and cfg["pg_integration_markers"] is not None:
         string_list(cfg["pg_integration_markers"], "verify.pg_integration_markers")
+    if "core_governance_input_paths" in cfg and cfg["core_governance_input_paths"] is not None:
+        string_list(cfg["core_governance_input_paths"], "verify.core_governance_input_paths", paths=True)
     if "incremental_lint_argv" in cfg and cfg["incremental_lint_argv"] is not None:
         lint_argv = string_list(cfg["incremental_lint_argv"], "verify.incremental_lint_argv", argv=True)
         if lint_argv:
