@@ -137,6 +137,9 @@ def record_mirror_sync_status(
                 "updated_at": _utc_iso(ts),
                 "updated_epoch": ts,
             }
+            if status.startswith("skipped_"):
+                entry["skipped_since_epoch"] = prev.get("skipped_since_epoch") or ts
+                entry["consecutive_skips"] = int(prev.get("consecutive_skips") or 0) + 1
             if status == "skipped_dirty":
                 dirty_since = prev.get("dirty_since_epoch")
                 if not isinstance(dirty_since, (int, float)) or dirty_since <= 0:
@@ -251,7 +254,13 @@ def collect_doctor_guard_warnings(
     if not mirrors:
         warnings.append("No local mirrors registered yet. Run `dcp project init` or `dcp mirror register`.")
     for m in mirrors:
-        if m.get("dirty_stall"):
+        if m.get("relation") in ("ahead", "diverged"):
+            warnings.append(
+                f"Mirror '{m['project_id']}' {m['relation']} (ahead={m['ahead_count']}, "
+                f"behind={m['behind_count']}, skipped={m['consecutive_skips']}). "
+                "Preserve local commits and reconcile the branch before resuming fast-forward sync."
+            )
+        elif m.get("dirty_stall"):
             skips = m.get("consecutive_dirty_skips") or 0
             dur = _format_duration_short(int(m.get("dirty_duration_seconds") or 0))
             warnings.append(

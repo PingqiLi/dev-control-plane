@@ -1003,3 +1003,82 @@ def test_single_goal_shared_prereq_and_unconfigured_modes_preserved(tmp_path: Pa
     refs_n = {(r["source_task_id"], r["referenced_task_id"]): r for r in board_goal["diagnostics"]["missing_links"]}
     assert refs_n[("N-1", "DONE-1")]["classification"] == "terminal_background_reference"
     assert refs_n[("N-1", "N-2")]["classification"] == "downstream_reference"
+
+
+@pytest.mark.parametrize("resume", ["manual", "due", "expired", "sync"])
+def test_conditional_start_stays_pending_on_resume(tmp_path: Path, resume: str) -> None:
+    app, _ = _setup_app(tmp_path)
+    board = app.tasks
+    board.add_task("demo", TaskSpec("A-1", "Prerequisite"))
+    gate = {"task_id": "A-1", "kind": "conditional", "gate_phase": "start",
+            "condition": {"type": "label_present", "label": "heavy"}}
+    child = board.add_task("demo", TaskSpec("C-2", "Dependent", dependency_links=(gate,),
+                                           labels=() if resume == "expired" else ("heavy",)))
+    if resume == "expired":
+        board.claim_task("demo", child.task_id, owner_thread="owner", harness="codex", now=100, lease_seconds=10)
+        board.update_task("demo", child.task_id, labels=["heavy"])
+        assert board.expire_task_leases(now=120)[0]["state"] == "pending"
+    elif resume == "sync":
+        board.upsert_external_task("demo", TaskSpec(child.task_id, child.title, context={"labels": ["heavy"]}))
+    else:
+        assert child.state == "pending"
+        board.block_task("demo", child.task_id, reason="pause", defer_until=110, now=100)
+        if resume == "manual":
+            board.unblock_task("demo", child.task_id)
+        else:
+            assert board.unblock_due_tasks(now=120)[0]["state"] == "pending"
+    assert board.get("demo", child.task_id).state == "pending"
+    assert [t.task_id for t in board.next_ready_tasks("demo")] == ["A-1"]
+    board.complete_task("demo", "A-1")
+    assert board.get("demo", child.task_id).state == "ready"
+
+
+def test_next_and_claim_recheck_live_conditional_states(tmp_path: Path) -> None:
+    app, _ = _setup_app(tmp_path)
+    board = app.tasks
+    board.add_task("demo", TaskSpec("A-1", "Prerequisite"))
+    gate = {"task_id": "A-1", "kind": "conditional", "gate_phase": "start",
+            "condition": {"type": "task_state_in", "states": ["ready", "done"]}}
+    board.add_task("demo", TaskSpec("C-2", "Dependent", dependency_links=(gate,)))
+    assert {t.task_id for t in board.next_ready_tasks("demo")} == {"A-1", "C-2"}
+    board.claim_task("demo", "A-1", owner_thread="one", harness="codex")
+    assert not board.next_ready_tasks("demo")
+    status, _ = _req(app, "POST", "/v1/projects/demo/tasks/C-2/claim", {"owner_thread": "two", "harness": "codex"})
+    assert status == 409
+    board.complete_task("demo", "A-1")
+    assert board.claim_task("demo", "C-2", owner_thread="two", harness="codex").state == "claimed"
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_alias_and_canonical_id_keep_each_link_on_its_own_target(tmp_path: Path, update: bool) -> None:
+    app, _ = _setup_app(tmp_path)
+    board = app.tasks
+    board.add_task("demo", TaskSpec("A-1", "Prerequisite"))
+    board.update_task_context("demo", "A-1", {"legacy_task_ids": ["T-99"]})
+    board.add_task("demo", TaskSpec("B-2", "Optional"))
+    links = ({"task_id": "A-1", "kind": "optional"}, {"task_id": "T-99", "kind": "acceptance"},
+             {"task_id": "B-2", "kind": "optional"}, {"task_id": "T-99", "kind": "optional"})
+    board.add_task("demo", TaskSpec("C-3", "Dependent", dependency_links=() if update else links))
+    if update:
+        board.update_task("demo", "C-3", dependency_links=links)
+    saved = board.get("demo", "C-3").dependency_links
+    assert [(link["task_id"], link["kind"]) for link in saved] == [
+        ("A-1", "optional"), ("A-1", "acceptance"), ("B-2", "optional"),
+    ]
+    board.complete_task("demo", "B-2")
+    status, body = _req(app, "POST", "/v1/projects/demo/tasks/C-3/complete", {})
+    assert status == 200 and body["task"]["state"] == "awaiting_acceptance"
+    assert body["unsatisfied_acceptance_dependencies"][0]["task_id"] == "A-1"
+
+
+@pytest.mark.parametrize("before,after,expected", [("full", "smoke", "ready"), ("smoke", "full", "pending")])
+def test_decision_uses_final_context_for_start_gate(tmp_path: Path, before: str, after: str, expected: str) -> None:
+    app, _ = _setup_app(tmp_path)
+    board = app.tasks
+    board.add_task("demo", TaskSpec("A-1", "Prerequisite"))
+    gate = {"task_id": "A-1", "kind": "conditional", "gate_phase": "start",
+            "condition": {"type": "context_equals", "key": "profile", "value": "full"}}
+    board.add_task("demo", TaskSpec("C-2", "Dependent", dependency_links=(gate,), context={"profile": before}))
+    board.escalate_task("demo", "C-2", reason="Select profile")
+    updated = board.submit_decision("demo", "C-2", action="approve_and_unblock", extra_context_updates={"profile": after})
+    assert updated.state == expected

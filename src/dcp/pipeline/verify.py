@@ -2,7 +2,7 @@
 
 Fixes all v2 adversarial findings:
 - Stores full skeleton in `verification_runs` at start AND reads core columns directly in
-  `_row_to_result()`, eliminating `KeyError: 'run_id'` HTTP 500 on running/crashed runs.
+  `_read_result()`, eliminating `KeyError: 'run_id'` HTTP 500 on running/crashed runs.
 - Registers ALL CAS digests (evidence + every step stdout/stderr) in `cas_pins` so GC can
   never dangle step logs.
 - Supports lane-level incremental reuse via `lane_cache` keyed by
@@ -86,7 +86,7 @@ class _ReviewPrefix:
         for cmd, step in zip(self.commands, result.steps):
             if cmd not in plan.commands or not step.passed or step.name != cmd.name or step.argv != cmd.argv:
                 return {}
-            steps[step.name] = step
+            steps[step.name] = replace(step, reused_from_run_id=result.run_id, reuse_reason="before_review")
         return steps
 
 
@@ -309,7 +309,7 @@ class VerificationService:
                 continue
             env_key = self._lane_env_key(spec, run_spec, cmd)
             row = conn.execute(
-                "SELECT result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
+                "SELECT run_id, result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
                 "AND tree_sha = ? AND env_key = ? AND cmd_digest = ? AND created_at >= ?",
                 (spec.project_id, cmd.name, tsha, env_key, cmd.cmd_digest, now - LANE_CACHE_TTL_SECONDS),
             ).fetchone()
@@ -324,6 +324,8 @@ class VerificationService:
                     exit_code=0,
                     duration_seconds=0.0,
                     cached=True,
+                    reused_from_run_id=row["run_id"],
+                    reuse_reason="lane_cache",
                     tree_sha=tsha,
                     stdout_cas_sha256=raw.get("stdout_cas_sha256"),
                     stderr_cas_sha256=raw.get("stderr_cas_sha256"),
@@ -334,43 +336,26 @@ class VerificationService:
                 self.db.pin_cas(conn, "verification_attempt", f"{spec.project_id}:{run_id}", logs, now=now)
         return hits
 
-    def _record_lane_cache(
-        self,
-        spec: ProjectSpec,
-        run_spec: RunSpec,
-        result: VerificationResult,
-        tree_shas: dict[str, str],
-        *,
-        now: float,
-    ) -> None:
-        if not tree_shas:
-            return
-        cmd_by_name = {c.name: c for c in run_spec.commands}
-        with self.db.write() as conn:
-            for step in result.steps:
-                if not step.passed or step.cached:
-                    continue
-                tsha = tree_shas.get(step.name)
-                cmd = cmd_by_name.get(step.name)
-                if not tsha or cmd is None:
-                    continue
-                env_key = self._lane_env_key(spec, run_spec, cmd)
+    def _record_lane_cache(self, conn, spec, plan, result, tree_shas, now):
+        """Publish or retire lane evidence in the same transaction as the authoritative result."""
+        steps = {step.name: step for step in result.steps}
+        for cmd in plan.commands:
+            tree = tree_shas.get(cmd.name)
+            if not tree:
+                continue
+            step = steps.get(cmd.name)
+            key = (spec.project_id, cmd.name, tree, self._lane_env_key(spec, plan, cmd), cmd.cmd_digest)
+            if not step or not step.passed or result.status == "uncertain":
+                conn.execute(
+                    "DELETE FROM lane_cache WHERE project_id=? AND lane_name=? AND tree_sha=? "
+                    "AND env_key=? AND cmd_digest=?", key,
+                )
+            elif not step.cached:
                 conn.execute(
                     "INSERT OR REPLACE INTO lane_cache("
                     "project_id, lane_name, tree_sha, env_key, cmd_digest, run_id, "
-                    "commit_sha, result_json, created_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        spec.project_id,
-                        step.name,
-                        tsha,
-                        env_key,
-                        cmd.cmd_digest,
-                        result.run_id,
-                        result.commit_sha,
-                        canonical_text(step.to_dict()),
-                        now,
-                    ),
+                    "commit_sha, result_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (*key, result.run_id, result.commit_sha, canonical_text(step.to_dict()), now),
                 )
 
     def _pin_attempt(self, pid: str, rid: str, digests: list[str]) -> None:
@@ -406,6 +391,24 @@ class VerificationService:
             capacity_gate=self.capacity_gate, pin_digests=lambda refs: self._pin_attempt(spec.project_id, run_id, refs),
         )
 
+    def _reuse_candidate(self, plan, digest, compat_digest, now):
+        """Return an exact result or active attempt, and whether lane evidence is eligible."""
+        fields = dict(commit_sha=plan.commit_sha, plan_digest=digest)
+        row = self._latest_ci_row(plan.project_id, **fields)
+        if row is None:
+            if compat_digest:
+                running = self.find_running(plan.project_id, commit_sha=plan.commit_sha,
+                                            plan_digest=compat_digest, now=now)
+                if running:
+                    return running, False
+            return None, True
+        if row["status"] == "passed":
+            return self._read_result(row).reused_for(plan.aggregate_key, "exact_plan"), False
+        if row["status"] == "running":
+            return self.find_running(plan.project_id, now=now, **fields), False
+        # A negative or unresolved exact attempt supersedes all older lane hits too.
+        return None, False
+
     def _reserve_run(self, spec, plan, summary, tree_shas, lookup, now):
         """Check again in the INSERT transaction after computing lane hashes outside the writer."""
         rid = summary["run_id"]
@@ -414,7 +417,8 @@ class VerificationService:
             with self.db.write() as conn:
                 if parts:
                     self.db.transfer_publication(conn, rid, parts)
-                if lookup and (existing := lookup()) is not None:
+                existing, reuse_lanes = lookup() if lookup else (None, False)
+                if existing is not None:
                     return existing, {}
                 ts = time.time() if now is None else now
                 conn.execute(
@@ -424,7 +428,8 @@ class VerificationService:
                     (spec.project_id, rid, plan.aggregate_key, plan.commit_sha, plan.executor, initial_json,
                      summary["owner_id"], summary["boot_epoch"], ts, ts),
                 )
-                return None, self._lookup_lane_cache(conn, spec, plan, tree_shas, rid, ts)
+                hits = self._lookup_lane_cache(conn, spec, plan, tree_shas, rid, ts) if reuse_lanes else {}
+                return None, hits
 
     def execute_spec(
         self,
@@ -474,31 +479,24 @@ class VerificationService:
                         self._inflight[inflight_key] = inflight_owner
                         break
 
-                # Wait for in-process concurrent run of the identical plan instead of duplicating sandboxes
+                # The request owns cancellation. A cancelled leader wakes live peers
+                # to compete for a new attempt instead of sharing its cancellation.
                 while not wait_on.done.wait(timeout=0.05):
                     if cancel_event is not None and cancel_event.is_set():
-                        running = self.find_running(
-                            spec.project_id,
-                            commit_sha=resolved_spec.commit_sha,
-                            plan_digest=plan_digest,
-                            max_age_seconds=self._stale_running_seconds,
-                            now=now,
-                        )
-                        if running is not None:
-                            return running
-                        return VerificationResult(
-                            run_id=f"vr-{uuid.uuid4().hex[:16]}",
-                            project_id=spec.project_id,
-                            aggregate_key=resolved_spec.aggregate_key,
-                            commit_sha=resolved_spec.commit_sha,
-                            executor=resolved_spec.executor,
-                            status="failed",
-                            steps=(),
-                            duration_seconds=0.0,
-                            error="cancelled_while_waiting_for_inflight_verification",
-                        )
+                        break
+                if cancel_event is not None and cancel_event.is_set():
+                    return VerificationResult(
+                        run_id=f"vr-{uuid.uuid4().hex[:16]}", project_id=spec.project_id,
+                        aggregate_key=resolved_spec.aggregate_key, commit_sha=resolved_spec.commit_sha,
+                        executor=resolved_spec.executor, status="failed", steps=(), duration_seconds=0.0,
+                        error="cancelled_while_waiting_for_inflight_verification",
+                    )
                 if wait_on.result is not None:
-                    return wait_on.result
+                    # A forced attempt can supersede the leader while peers wait.
+                    current = self._latest_ci_row(spec.project_id, commit_sha=resolved_spec.commit_sha,
+                                                  plan_digest=plan_digest)
+                    if current and current["run_id"] == wait_on.result.run_id:
+                        return wait_on.result.reused_for(resolved_spec.aggregate_key, "inflight")
 
         committed_result: VerificationResult | None = None
         try:
@@ -520,18 +518,14 @@ class VerificationService:
                 "owner_id": owner_id,
                 "boot_epoch": boot_epoch,
             }
+
             def lookup():
-                fields = {"commit_sha": resolved_spec.commit_sha, "plan_digest": plan_digest}
-                existing = self.find_passing(spec.project_id, **fields) or self.find_running(spec.project_id, now=now, **fields)
-                if existing is None and compat_running_digest is not None:
-                    existing = self.find_running(spec.project_id, commit_sha=resolved_spec.commit_sha,
-                                                 plan_digest=compat_running_digest, now=now)
-                return existing
+                return self._reuse_candidate(resolved_spec, plan_digest, compat_running_digest, now)
 
             tree_shas = None
             reserved_run_id: str | None = None
             while True:
-                existing = lookup() if allow_reuse else None
+                existing, _ = lookup() if allow_reuse else (None, False)
                 if existing is None:
                     if tree_shas is None:
                         tree_shas = self._lane_tree_shas(spec, resolved_spec) if allow_reuse else {}
@@ -567,6 +561,9 @@ class VerificationService:
                     cached_steps=cached_steps,
                 )
 
+                if not allow_reuse and result.status != "passed" and mode not in ("precheck", "targeted_rerun"):
+                    # A forced failure invalidates older successes even on sibling commits.
+                    tree_shas = self._lane_tree_shas(spec, resolved_spec)
                 done_ts = time.time() if now is None else now + result.duration_seconds
                 executed_names = {s.name for s in result.steps}
                 skipped_lanes = [c.name for c in resolved_spec.commands if c.name not in executed_names]
@@ -608,6 +605,11 @@ class VerificationService:
                         now=done_ts,
                     )
                     self._release_attempt(conn, spec.project_id, run_id)
+                    if tree_shas:
+                        latest = self._latest_ci_row(spec.project_id, commit_sha=resolved_spec.commit_sha,
+                                                     plan_digest=plan_digest)
+                        if latest and latest["run_id"] == run_id:
+                            self._record_lane_cache(conn, spec, resolved_spec, result, tree_shas, done_ts)
                     try:
                         ingest_verification_result(
                             conn,
@@ -644,16 +646,14 @@ class VerificationService:
                 raise
 
             committed_result = result
-            if mode != "targeted_rerun":
-                self._record_lane_cache(spec, resolved_spec, result, tree_shas, now=done_ts)
             return result
         finally:
             if inflight_owner is not None:
-                inflight_owner.result = committed_result
-                inflight_owner.done.set()
                 with self._inflight_lock:
-                    if self._inflight.get(inflight_key) is inflight_owner:
-                        del self._inflight[inflight_key]
+                    del self._inflight[inflight_key]
+                    if cancel_event is None or not cancel_event.is_set():
+                        inflight_owner.result = committed_result
+                    inflight_owner.done.set()
 
     def _existing_central_cas_digest(self, raw: Any) -> str | None:
         if not isinstance(raw, str) or len(raw) != 64:
@@ -691,6 +691,7 @@ class VerificationService:
                 sanitized_steps_list.append(
                     replace(
                         parsed,
+                        reused_from_run_id=None, reuse_reason=None,
                         tail_excerpt=parsed.tail_excerpt[-1200:],
                         stdout_cas_sha256=self._existing_central_cas_digest(parsed.stdout_cas_sha256),
                         stderr_cas_sha256=self._existing_central_cas_digest(parsed.stderr_cas_sha256),
@@ -748,6 +749,8 @@ class VerificationService:
         )
         if "mode:precheck" in run_spec.reasons:
             mode = "precheck"
+        elif "mode:targeted_rerun" in run_spec.reasons:
+            mode = "targeted_rerun"
         raw_res = reported_result if isinstance(reported_result, dict) else {}
         ts = time.time() if now is None else float(now)
         plan_digest = run_spec.plan_digest
@@ -898,6 +901,18 @@ class VerificationService:
                 self.insert_external_result(conn, prepared)
         return prepared.result
 
+    def _latest_ci_row(self, project_id, *, commit_sha, plan_digest=None, aggregate_key=None):
+        # Order attempts by admission. A late finish from an older worker cannot
+        # hide a newer attempt. rowid breaks ties when the clock has not advanced.
+        with self.db.read() as conn:
+            return conn.execute(
+                "SELECT * FROM verification_runs WHERE project_id=? AND commit_sha=? "
+                "AND (? IS NULL OR aggregate_key=?) "
+                "AND (? IS NULL OR json_extract(summary_json, '$.plan_digest')=?) "
+                f"AND {_CI_ROWS} ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (project_id, commit_sha, aggregate_key, aggregate_key, plan_digest, plan_digest),
+            ).fetchone()
+
     def find_passing(
         self,
         project_id: str,
@@ -905,15 +920,8 @@ class VerificationService:
         commit_sha: str,
         plan_digest: str | None = None,
     ) -> VerificationResult | None:
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM verification_runs "
-                "WHERE project_id = ? AND commit_sha = ? AND status = 'passed' "
-                "AND (? IS NULL OR json_extract(summary_json, '$.plan_digest') = ?) "
-                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
-                (project_id, commit_sha, plan_digest, plan_digest),
-            ).fetchone()
-        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas)) if row else None
+        row = self._latest_ci_row(project_id, commit_sha=commit_sha, plan_digest=plan_digest)
+        return self._read_result(row) if row and row["status"] == "passed" else None
 
     def find_running(
         self,
@@ -928,15 +936,11 @@ class VerificationService:
         """Return an active in-flight `running` verification matching `(project_id, commit_sha, plan_digest)`."""
         ts = time.time() if now is None else now
         age_limit = self._stale_running_seconds if max_age_seconds is None else float(max_age_seconds)
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM verification_runs WHERE project_id=? AND commit_sha=? AND status='running' "
-                "AND (? IS NULL OR aggregate_key=?) AND (? <= 0 OR updated_at>=?) "
-                "AND (? IS NULL OR json_extract(summary_json, '$.plan_digest')=?) "
-                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
-                (project_id, commit_sha, aggregate_key, aggregate_key, age_limit, ts - age_limit, plan_digest, plan_digest),
-            ).fetchone()
-        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas)) if row else None
+        row = self._latest_ci_row(project_id, commit_sha=commit_sha, plan_digest=plan_digest,
+                                  aggregate_key=aggregate_key)
+        if not row or row["status"] != "running" or (age_limit > 0 and row["updated_at"] < ts - age_limit):
+            return None
+        return self._read_result(row)
 
     def _classify_running_runs(
         self,
@@ -1126,58 +1130,17 @@ class VerificationService:
     def latest_for_head(
         self, project_id: str, aggregate_key: str, commit_sha: str
     ) -> VerificationResult | None:
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM verification_runs "
-                "WHERE project_id = ? AND aggregate_key = ? AND commit_sha = ? "
-                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
-                (project_id, aggregate_key, commit_sha),
-            ).fetchone()
-        if row is None:
-            return None
-        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas))
+        row = self._latest_ci_row(project_id, commit_sha=commit_sha, aggregate_key=aggregate_key)
+        return self._read_result(row) if row else None
 
-    def latest_for_commit(
-        self, project_id: str, commit_sha: str
-    ) -> VerificationResult | None:
+    def latest_for_commit(self, project_id: str, commit_sha: str) -> VerificationResult | None:
         """Return most recent verification run for `commit_sha` across any aggregate_key."""
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM verification_runs "
-                "WHERE project_id = ? AND commit_sha = ? "
-                f"AND {_CI_ROWS} ORDER BY updated_at DESC LIMIT 1",
-                (project_id, commit_sha),
-            ).fetchone()
-        if row is None:
-            return None
-        return self._row_to_result(row, unpack_summary(row["summary_json"], self.db.cas))
+        row = self._latest_ci_row(project_id, commit_sha=commit_sha)
+        return self._read_result(row) if row else None
 
-    @staticmethod
-    def _row_to_result(row: Any, summary: dict[str, Any]) -> VerificationResult:
-        steps = tuple(
-            StepResult(
-                name=s["name"],
-                argv=tuple(s["argv"]),
-                exit_code=int(s["exit_code"]),
-                duration_seconds=float(s["duration_seconds"]),
-                timed_out=bool(s.get("timed_out", False)),
-                cancelled=bool(s.get("cancelled", False)),
-                stop_reason=s.get("stop_reason"),
-                oom_killed=s.get("oom_killed"),
-                oom_target=s.get("oom_target"),
-                queue_wait_seconds=float(s.get("queue_wait_seconds", 0.0)),
-                timeout_seconds=float(s["timeout_seconds"]) if s.get("timeout_seconds") is not None else None,
-                truncated=bool(s.get("truncated", False)),
-                cached=bool(s.get("cached", False)),
-                tree_sha=s.get("tree_sha"),
-                stdout_cas_sha256=s.get("stdout_cas_sha256"),
-                stderr_cas_sha256=s.get("stderr_cas_sha256"),
-                tail_excerpt=str(s.get("tail_excerpt", "")),
-                test_events_cas_sha256=s.get("test_events_cas_sha256"),
-                test_summary=dict(s["test_summary"]) if isinstance(s.get("test_summary"), dict) else None,
-            )
-            for s in summary.get("steps", [])
-        )
+    def _read_result(self, row: sqlite3.Row) -> VerificationResult:
+        summary = unpack_summary(row["summary_json"], self.db.cas)
+        steps = tuple(StepResult.from_dict(s) for s in summary.get("steps", []))
         return VerificationResult(
             run_id=row["run_id"],
             project_id=row["project_id"],

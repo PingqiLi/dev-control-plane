@@ -7,6 +7,7 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+from ...core.verification_evidence import verification_summary
 from .path_progress import progress_files, progress_text
 from .common import (
     _clean_display_title,
@@ -421,7 +422,9 @@ def _op_detail(o: dict[str, Any], *, omit_commit_subject: bool = False) -> str:
             pv = att.get("prior_verify") if isinstance(att.get("prior_verify"), dict) else {}
             pv_st = str(pv.get("status") or "")
             pv_txt = f"（verify:{pv_st}）" if pv_st else ""
-            parts.append(f'<span class="badge st-awaiting">skip-CI{_esc(pv_txt)}</span>')
+            count = res.get("local_check_count", len(att.get("local_checks") or []))
+            evidence = f"申报本地检查 {count} 项" if count else "未附本地检查记录"
+            parts.append(f'<span class="badge st-awaiting">skip-CI{_esc(pv_txt)}</span> {_esc(evidence)}')
         gov = res.get("catalog_governance")
         if isinstance(gov, dict) and gov.get("authorized"):
             gov_r = _truncate_text(str(gov.get("reason") or ""), 80)
@@ -472,13 +475,15 @@ def _render_delivery_overview_strip(
     held_locks: int,
     has_serial_cfg: bool,
 ) -> str:
-    ok_cnt = sum(1 for o in recent_history_ops if o.get("state") == "succeeded")
-    fail_cnt = sum(1 for o in recent_history_ops if o.get("state") == "failed")
+    recent = [o for o in recent_history_ops if o.get("kind") in ("deliver", "verify")
+              and o.get("state") in ("succeeded", "failed")]
+    ok_cnt = sum(o["state"] == "succeeded" for o in recent)
+    fail_cnt = len(recent) - ok_cnt
     queue_val = f"{len(active_ops)} 项进行中" if active_ops else "空闲"
     queue_cls = " is-accent" if active_ops else ""
     lock_val = f"{held_locks} 项占用" if held_locks else ("全部空闲" if has_serial_cfg else "无串行锁")
     lock_cls = " is-warn" if held_locks else ""
-    hist_val = f"{ok_cnt} 成功 / {fail_cnt} 失败" if recent_history_ops else "暂无记录"
+    hist_val = f"{ok_cnt} 成功 / {fail_cnt} 失败" if recent else "暂无记录"
     hist_cls = " is-warn" if fail_cnt > 0 and ok_cnt == 0 else ""
     return (
         '<div class="delivery-overview-grid" aria-label="交付流水线概览">'
@@ -489,7 +494,7 @@ def _render_delivery_overview_strip(
         f'<div class="delivery-stat{lock_cls}"><span class="delivery-stat-lbl">串行保护资源</span>'
         f'<strong>{_esc(lock_val)}</strong><small class="muted">数据库迁移等须按序串行合入的关键资源</small></div>'
         f'<div class="delivery-stat{hist_cls}"><span class="delivery-stat-lbl">近期交付回执</span>'
-        f'<strong>{_esc(hist_val)}</strong><small class="muted">最近 {len(recent_history_ops)} 次已结束的验证与合入</small></div>'
+        f'<strong>{_esc(hist_val)}</strong><small class="muted">近期 {len(recent)} 次验证与合入操作，含跳过和复用</small></div>'
         "</div>"
     )
 
@@ -569,7 +574,9 @@ def render_delivery_panel(
         ci_mode = str(res.get("ci_mode") or "")
         lock = op.get("lock_key") or ""
         waiting_on_lock = bool(state == "queued" and lock in holders)
-        status, stage_note = _humanize_op_stage(kind, state, ci_mode=ci_mode, waiting_on_lock=waiting_on_lock)
+        evidence = res if "verification_kind" in res else verification_summary(op)
+        status, stage_note = _humanize_op_stage(kind, state, ci_mode=ci_mode, waiting_on_lock=waiting_on_lock,
+                                                verification_kind=evidence.get("verification_kind", "unknown"))
         tid = op_task(op)
         payload = op.get("payload") if isinstance(op.get("payload"), dict) else {}
         commit = str(payload.get("commit_sha") or "")
@@ -604,6 +611,8 @@ def render_delivery_panel(
             elif state in ("running", "cancel_requested", "uncertain"):
                 dur = max(0.0, ts_now - float(started_ts))
                 meta_parts.append(f'已运行 {_fmt_duration_compact(dur)}')
+        if wait := evidence.get("max_queue_wait_seconds"):
+            meta_parts.append(f'步骤最长排队 {_fmt_duration_compact(wait)}')
         if worker and state != "queued":
             meta_parts.append(f'执行 worker：{_esc(worker)}')
         if waiting_on_lock:
@@ -631,6 +640,8 @@ def render_delivery_panel(
         details = f'<div>操作　<code>{_esc(op["operation_id"])}</code></div>'
         if commit:
             details += f'<div>提交　<code>{_esc(commit)}</code></div>'
+        if source := evidence.get("reused_from_run_id"):
+            details += f'<div>复用验证　<code>{_esc(source)}</code></div>'
         if lock:
             details += f'<div>调度资源　<code>{_esc(lock)}</code></div>'
         file_label = (

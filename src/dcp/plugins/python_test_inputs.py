@@ -132,24 +132,14 @@ def merge_tiered_targets(
     )
 
 
-def _ancestor_conftest_paths(paths: Sequence[str]) -> list[str]:
-    """Return candidate `conftest.py` paths from each file's directory up to the repo root."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in paths:
-        clean = raw.strip("/")
-        if not clean:
-            continue
-        parent = PurePosixPath(clean).parent
-        while True:
-            cand = "conftest.py" if str(parent) in ("", ".") else f"{parent.as_posix()}/conftest.py"
-            if cand not in seen:
-                seen.add(cand)
-                out.append(cand)
-            if str(parent) in ("", "."):
-                break
-            parent = parent.parent
-    return out
+def _ancestor_inputs(paths: Sequence[str]) -> tuple[str, ...]:
+    """Pytest loads ancestor fixtures and Python imports each package initializer."""
+    return tuple(dict.fromkeys(
+        (parent / name).as_posix()
+        for path in paths
+        for parent in PurePosixPath(path).parents
+        for name in ("conftest.py", "__init__.py")
+    ))
 
 
 def _list_repo_py_files(
@@ -282,7 +272,9 @@ def _resolve_imports_from_ast(
     tree: ast.AST,
     known_py_files: frozenset[str],
     test_roots: tuple[str, ...],
-) -> list[str]:
+    *,
+    require_complete: bool = False,
+) -> list[str] | None:
     """Extract all in-repo test `.py` modules imported by `tree` (both relative and absolute)."""
     current_dir = PurePosixPath(current_path).parent
     current_parts = () if str(current_dir) in ("", ".") else current_dir.parts
@@ -318,6 +310,11 @@ def _resolve_imports_from_ast(
                         _record(_match_module_under_base(base, (*parts, name), known_py_files))
 
     for node in ast.walk(tree):
+        if require_complete and isinstance(node, ast.Call):
+            func = node.func
+            if ((isinstance(func, ast.Name) and func.id in ("__import__", "import_module"))
+                    or (isinstance(func, ast.Attribute) and func.attr == "import_module")):
+                return None  # A runtime import need not be present in the static graph.
         if isinstance(node, ast.Import):
             for alias in node.names:
                 _resolve_absolute(alias.name)
@@ -325,28 +322,26 @@ def _resolve_imports_from_ast(
             alias_names = [a.name for a in node.names]
             if node.level > 0:
                 up = node.level - 1
-                if up > len(current_parts):
+                if up >= len(current_parts):
+                    if require_complete:
+                        return None
                     continue
-                base_parts = current_parts[: len(current_parts) - up]
-                base_dir = PurePosixPath(*base_parts) if base_parts else repo_root
-                if node.module:
-                    mod_parts = tuple(p for p in node.module.split(".") if p)
-                    _record(_match_module_under_base(base_dir, mod_parts, known_py_files))
-                    for name in alias_names:
-                        if name and name != "*":
-                            _record(_match_module_under_base(base_dir, (*mod_parts, name), known_py_files))
-                else:
-                    for name in alias_names:
-                        if name == "*":
-                            init_cand = (
-                                "__init__.py"
-                                if str(base_dir) in ("", ".")
-                                else f"{base_dir.as_posix()}/__init__.py"
-                            )
-                            if init_cand in known_py_files:
-                                _record((init_cand,))
-                        elif name:
-                            _record(_match_module_under_base(base_dir, (name,), known_py_files))
+                base_dir = PurePosixPath(*current_parts[: len(current_parts) - up])
+                init = (base_dir / "__init__.py").as_posix()
+                if init in known_py_files:
+                    _record((init,))  # Includes named re-exports in "from . import VALUE".
+                mod_parts = tuple(node.module.split(".")) if node.module else ()
+                if mod_parts:
+                    hits = _match_module_under_base(base_dir, mod_parts, known_py_files)
+                    module = base_dir.joinpath(*mod_parts)
+                    if require_complete and not {f"{module}.py", f"{module}/__init__.py"}.intersection(hits):
+                        return None
+                    _record(hits)
+                for name in alias_names:
+                    hits = [] if name == "*" else _match_module_under_base(base_dir, (*mod_parts, name), known_py_files)
+                    if require_complete and not mod_parts and not hits and init not in known_py_files:
+                        return None
+                    _record(hits)
             elif node.module:
                 _resolve_absolute(node.module, alias_names)
 
@@ -363,7 +358,7 @@ def collect_test_cache_inputs(
     max_files: int = 256,
     require_complete: bool = False,
 ) -> tuple[str, ...] | None:
-    """Collect in-repo test helper modules imported by `selected_tests` and ancestor `conftest.py` files.
+    """Collect in-repo test helper modules imported by `selected_tests` and ancestor fixtures and initializers.
 
     Reads files directly from `repo_path` at `commit_sha` (works with bare repos), performs
     bounded BFS AST import resolution with cycle protection, and degrades safely on syntax
@@ -391,19 +386,19 @@ def collect_test_cache_inputs(
                 root_candidates.append(top)
     eff_test_roots = tuple(dict.fromkeys(root_candidates))
 
-    ancestor_conftests = _ancestor_conftest_paths(norm_selected)
+    ancestor_inputs = _ancestor_inputs(norm_selected)
     known_py_files = _list_repo_py_files(
         repo_path,
         commit_sha,
-        (*eff_test_roots, *norm_selected, *ancestor_conftests),
+        (*eff_test_roots, *norm_selected, *ancestor_inputs),
     )
     if not known_py_files:
         return None if require_complete else ()
 
-    existing_conftests = [p for p in ancestor_conftests if p in known_py_files]
-    discovered: set[str] = set(existing_conftests)
+    existing = [p for p in ancestor_inputs if p in known_py_files]
+    discovered: set[str] = set(existing)
 
-    frontier: list[str] = [p for p in (*norm_selected, *existing_conftests) if p in known_py_files]
+    frontier: list[str] = [p for p in (*norm_selected, *existing) if p in known_py_files]
     visited: set[str] = set()
 
     for _depth in range(max(0, max_depth) + 1):
@@ -426,19 +421,27 @@ def collect_test_cache_inputs(
             try:
                 source = raw.decode("utf-8")
                 tree = ast.parse(source, filename=path)
-            except (UnicodeDecodeError, SyntaxError, ValueError):
+            except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
                 if require_complete:
                     return None
                 continue
-            deps = _resolve_imports_from_ast(path, tree, known_py_files, eff_test_roots)
+            deps = _resolve_imports_from_ast(
+                path, tree, known_py_files, eff_test_roots, require_complete=require_complete,
+            )
+            if deps is None:
+                return None
             for dep in deps:
                 discovered.add(dep)
                 if dep not in visited:
                     next_frontier.append(dep)
         frontier = next_frontier
 
-    if require_complete and not {*norm_selected, *discovered} <= visited:
-        return None
+    if require_complete:
+        if not {*norm_selected, *discovered} <= visited:
+            return None
+        # An absent initializer also defines a package boundary. Include its
+        # path in the command digest so older, incomplete keys cannot match.
+        discovered.update(path for path in ancestor_inputs if path.endswith("__init__.py"))
     return tuple(sorted(discovered))
 
 

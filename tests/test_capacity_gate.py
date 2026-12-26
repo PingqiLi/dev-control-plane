@@ -401,3 +401,28 @@ def test_cancellation_bounds_checks_and_concurrent_budget_invariants(tmp_path: P
     assert not violations, violations
     final = gate.summary()
     assert final["active_leases"] == 0 and final["unclean_releases"] == 0
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+def test_local_lane_records_capacity_wait_separately(tmp_path, exit_code):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from dcp.core import StateDB
+    from dcp.core.contracts import CheckCommand
+    from dcp.executors import LocalSandboxExecutor, WorkspaceManager
+
+    executor = LocalSandboxExecutor(WorkspaceManager(tmp_path / "ws"), StateDB(tmp_path / "db").cas)
+    gate = executor.capacity_gate = Mock()
+    lease = None if exit_code is None else SimpleNamespace(lease_id="slot")
+    gate.acquire_blocking.return_value = lease, 42.5
+    step, _ = executor._run_admitted(
+        CheckCommand(name="probe", argv=("false" if exit_code else "true",)),
+        run_id="test", source_dir=tmp_path, base_env={}, cancel_event=None,
+    )
+    assert step.queue_wait_seconds == step.to_dict()["queue_wait_seconds"] == 42.5
+    assert step.cancelled == (lease is None)
+    if lease is None:
+        gate.release.assert_not_called()
+    else:
+        assert step.exit_code == exit_code
+        gate.release.assert_called_once_with("slot", cleanup_verified=True)

@@ -21,6 +21,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -36,6 +37,7 @@ from .guard_session import (
     collect_doctor_guard_warnings,
     evaluate_guard_watch_message,
     evaluate_mirror_dirty_stall,
+    load_mirror_sync_status,
     guard_content_fingerprint,
     record_mirror_sync_status,
     record_session_guard_injection,
@@ -1280,23 +1282,19 @@ def _inspect_workspace_against_canonical(
     broken_git = head_res.returncode != 0
     ws_head = "" if broken_git else head_res.stdout.decode("utf-8", errors="ignore").strip()
 
-    behind_count: int | None = None
-    if ws_head and ws_head != canonical_sha:
-        cnt = _git_bytes(mirror_dir, "rev-list", "--count", f"{ws_head}..{canonical_sha}", timeout=2)
-        if cnt.returncode == 0:
-            try:
-                behind_count = int(cnt.stdout.decode().strip())
-            except ValueError:
-                behind_count = None
-        else:
-            cnt2 = _git_bytes(root, "rev-list", "--count", f"HEAD..{canonical_ref}", timeout=2)
-            if cnt2.returncode == 0:
+    ahead = behind_count = None
+    if ws_head == canonical_sha:
+        ahead = behind_count = 0
+    elif ws_head:
+        # A low behind count alone does not mean fast-forward is possible.
+        for repo, refs in ((mirror_dir, f"{ws_head}...{canonical_sha}"), (root, f"HEAD...{canonical_ref}")):
+            counts = _git_bytes(repo, "rev-list", "--left-right", "--count", refs, timeout=2)
+            if counts.returncode == 0:
                 try:
-                    behind_count = int(cnt2.stdout.decode().strip())
+                    ahead, behind_count = map(int, counts.stdout.split())
                 except ValueError:
-                    behind_count = None
-    elif ws_head == canonical_sha:
-        behind_count = 0
+                    continue
+                break
 
     return {
         "project_id": entry["project_id"],
@@ -1309,6 +1307,7 @@ def _inspect_workspace_against_canonical(
         "stale_files": stale_files,
         "broken_git": broken_git,
         "ws_head": ws_head,
+        "ahead_count": ahead,
         "behind_count": behind_count,
     }
 
@@ -2333,13 +2332,27 @@ def inspect_mirrors_health(*, registry_path: Path | None = None) -> list[dict[st
             ws = _inspect_workspace_against_canonical(mirror_dir, entry, canon_sha, canon_files)
             info["head_sha"] = ws["ws_head"][:12]
             info["canonical_sha"] = canon_sha[:12]
-            info["behind_count"] = ws["behind_count"]
+            ahead, behind = ws["ahead_count"], ws["behind_count"]
+            if ahead is None or behind is None:
+                relation = "unknown"
+            elif ahead:
+                relation = "diverged" if behind else "ahead"
+            else:
+                relation = "behind" if behind else "equal"
+            saved = load_mirror_sync_status(pid)
+            since = saved.get("skipped_since_epoch")
+            info.update(ahead_count=ahead, behind_count=behind, relation=relation,
+                        can_fast_forward=relation in ("equal", "behind"), last_sync_status=saved.get("status"),
+                        consecutive_skips=saved.get("consecutive_skips", 0),
+                        skipped_seconds=max(0, int(time.time() - since)) if isinstance(since, (float, int)) else 0)
+            if not info["can_fast_forward"]:
+                info["issue"] = f"mirror_{relation}"
             info["missing_guard_files"] = ws["missing_files"]
             info["stale_guard_files"] = ws["stale_files"]
-            stall = evaluate_mirror_dirty_stall(info)
+            stall = evaluate_mirror_dirty_stall(info, saved)
             info.update(stall)
             info["healthy"] = (
-                not ws["broken_git"]
+                info["can_fast_forward"] and not ws["broken_git"]
                 and not ws["missing_files"]
                 and not ws["stale_files"]
                 and not stall["dirty_stall"]

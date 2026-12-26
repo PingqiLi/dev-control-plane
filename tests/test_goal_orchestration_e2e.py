@@ -403,3 +403,32 @@ def test_e2e_legacy_plain_depends_on_project_compatibility(
     assert st2 == 200 and b2["task"]["state"] == "done"
     WorkerPool(app).run_once(worker_id="legacy-w1", run_maintenance=True)
     assert app.coordination.list_inbox("demo") == []
+
+
+def test_unavailable_catalog_cannot_report_formal_acceptance_ready(tmp_path: Path) -> None:
+    from test_task_track_contract import _inline_catalog
+
+    path = tmp_path / "catalog.json"
+    config = {"goal_catalog": {"file_path": str(path), "require_explicit_catalog_accept": True}}
+    catalog = _inline_catalog("A-1")
+    path.write_text(json.dumps(catalog))
+    app = _make_app(tmp_path / "board.db", config=config)
+    app.tasks.add_task("demo", TaskSpec("A-1", "Anchor"))
+    app.tasks.complete_task("demo", "A-1")
+
+    def gap():
+        status, result = _dispatch(app, "GET", "/v1/projects/demo/goals/orchestration?anchor=A-1")
+        assert status == 200
+        return result["goals"][0]["end_state_gap"]
+
+    assert gap()["business_go_blocked_reasons"] == ["unaccepted_goal_catalog_items"]
+    path.unlink()
+    for broken in (None, "{"):
+        if broken:
+            path.write_text(broken)
+        view = gap()
+        assert view["all_hard_tasks_done"] and not view["formal_acceptance_ready"]
+        assert view["business_go_blocked_reasons"] == ["goal_catalog_unavailable"]
+    catalog["groups"][0]["nodes"][0]["earned"] = 10
+    path.write_text(json.dumps(catalog))
+    assert gap()["formal_acceptance_ready"]

@@ -115,7 +115,7 @@ def try_candidate(app, spec, plugin, op, cancel):
             fields = {"commit_sha": plan.commit_sha, "plan_digest": plan.plan_digest}
             previous = app.verifier.find_passing(spec.project_id, **fields)
             if previous:
-                return previous
+                return previous.reused_for(plan.aggregate_key, "exact_plan")
             if app.verifier.find_running(spec.project_id, **fields):
                 return None
         request = plan.to_dict()

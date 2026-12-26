@@ -396,8 +396,10 @@ project = args[args.index('--project') + 1]
 with open('calls', 'a') as stream:
     print(json.dumps(args), file=stream)
 if args[2] == 'status':
+    from dcp.cli.output_views import format_project_status
     config = {'enabled': not project.startswith('disabled'), 'collect': True, 'distill': True}
-    print(json.dumps({'project': {'config': {'compound': config, 'verify': {'repo_path': '/repo.git'}}}}))
+    status = {'project': {'config': {'compound': config, 'verify': {'repo_path': '/repo.git'}}}}
+    print(json.dumps(format_project_status(status, raw='--raw' in args)))
 elif args[3] == 'collect':
     print(json.dumps({'triggers': {'due': not project.startswith('idle')},
                       'effective': {'distill': not project.startswith('collect-only')}}))
@@ -414,6 +416,7 @@ else:
     monkeypatch.setenv("PATH", str(commands) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("DCP_CONFIG_FILE", str(tmp_path / "client.toml"))
     monkeypatch.setenv("DCP_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     monkeypatch.setenv("DCP_REMOTE_SSH_HOST", "mirror-host")
     monkeypatch.setenv("DCP_COMPOUND_PROFILE", "local-reviewer")
     monkeypatch.setenv("DCP_COMPOUND_MODE", "fast")

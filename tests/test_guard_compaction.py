@@ -375,3 +375,30 @@ def test_post_compact_and_guard_watch_fast_path_zero_heavy_imports_and_fail_open
     assert "post-compact" in capsys.readouterr().out
     assert cli_main(["hook", "guard-watch", "--help"]) == 0
     assert "guard-watch" in capsys.readouterr().out
+
+
+def test_clean_local_commits_must_not_hide_a_stalled_mirror(tmp_path, monkeypatch):
+    from dcp.cli.guard_session import record_mirror_sync_status
+
+    mirrors_file = tmp_path / "mirrors.json"
+    monkeypatch.setenv("DCP_STATE_DIR", str(tmp_path / "state"))
+    _, mirror, pusher = _init_canonical_and_mirror(tmp_path, "split")
+    register_local_mirror("split", mirror, registry_path=mirrors_file)
+    def health():
+        return inspect_mirrors_health(registry_path=mirrors_file)[0]
+
+    assert health()["relation"] == "equal"
+    (mirror / "my.txt").write_text("local")
+    _git(mirror, "add", ".")
+    _git(mirror, "commit", "-m", "local")
+    local = _git(mirror, "rev-parse", "HEAD")
+    assert health()["relation"] == "ahead" and not health()["healthy"]
+    _push_commit(pusher, "theirs.txt", "remote", "remote")
+    _git(mirror, "fetch", "canonical-local", "main")
+    record_mirror_sync_status("split", "skipped_diverged", now=1)
+    record_mirror_sync_status("split", "skipped_diverged", now=2)
+    info = health()
+    assert info["relation"] == "diverged" and not info["can_fast_forward"] and not info["healthy"]
+    assert info["behind_count"] == info["ahead_count"] == 1
+    assert info["consecutive_skips"] == 2 and info["skipped_seconds"] > 0
+    assert _git(mirror, "rev-parse", "HEAD") == local

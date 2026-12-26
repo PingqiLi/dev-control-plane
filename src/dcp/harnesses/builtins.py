@@ -883,5 +883,6 @@ def compose(name, spec):
         full_writer = CommandInvocation(name, spec["full_cmd"], env)
     headless = HeadlessRunner(read, writer, name=name, full_writer=full_writer, max_permission=ceiling,
                               model=spec.get("model", ""), schema=spec.get("json_schema"),
-                              timeout_sec=spec.get("timeout_sec", 600), binary=spec.get("binary", ""))
+                              timeout_sec=spec.get("timeout_sec", 600), binary=spec.get("binary", ""),
+                              env_allowlist=env)
     return Harness(name, identity, hooks, wake, headless, family, aliases)

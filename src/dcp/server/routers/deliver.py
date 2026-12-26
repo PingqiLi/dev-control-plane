@@ -27,6 +27,7 @@ from ...core import (
 )
 from ...core.contracts import RunSpec
 from ...core.verify_policy import new_verify_attempt_id
+from ...core.verification_evidence import local_checks
 from ...core.schedules import validate_schedule_kind
 from ...core.projects import is_patrol_enabled
 from ...core.policy import delivery_mode_for
@@ -732,12 +733,9 @@ class DeliverRouterMixin:
         if raw_claim_token is not None and not isinstance(raw_claim_token, str):
             raise ValidationError("claim_token must be a string")
         clean_claim_token = raw_claim_token.strip() or None if isinstance(raw_claim_token, str) else None
-        raw_ack_rev = body.get("ack_spec_rev")
-        ack_spec_rev: int | None = None
-        if raw_ack_rev is not None:
-            if type(raw_ack_rev) is not int or raw_ack_rev < 1:
-                raise ValidationError("ack_spec_rev must be an integer >= 1")
-            ack_spec_rev = raw_ack_rev
+        ack_spec_rev = body.get("ack_spec_rev")
+        if ack_spec_rev is not None and (type(ack_spec_rev) is not int or ack_spec_rev < 1):
+            raise ValidationError("ack_spec_rev must be an integer >= 1")
         raw_author_model = body.get("author_model")
         if raw_author_model is not None and not isinstance(raw_author_model, str):
             raise ValidationError("author_model must be a string")
@@ -919,7 +917,9 @@ class DeliverRouterMixin:
             path_delivery.check_unbound(self.db, proj.spec, changed, catalog_governance, diff_base, head)
 
         skip_reason = body.get("skip_ci_reason")
-        skip_attestation: dict[str, Any] | None = None
+        if skip_reason is None and "local_checks" in body:
+            raise ValidationError("local_checks requires skip_ci_reason")
+        skip_attestation = None
         if skip_reason is not None:
             reason_text = str(skip_reason).strip()
             if not reason_text:
@@ -961,7 +961,7 @@ class DeliverRouterMixin:
                 "expected_base_sha": expected_base,
                 "changed_files": list(changed),
                 "reason": reason_text[:500],
-                "local_checks": list(body.get("local_checks", ())),
+                "local_checks": local_checks(body.get("local_checks", []), head),
                 "prior_verify": prior_verify,
                 "attested_at": time.time(),
             }

@@ -4,7 +4,6 @@ import json
 import math
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -16,6 +15,11 @@ from types import SimpleNamespace
 from urllib.error import URLError
 
 from .permissions import DEFAULT_MAX_PERMISSION, resolve_permission
+from .stream_monitor import (
+    DEFAULT_TERMINATE_GRACE_SEC,
+    StreamTracker,
+    run_streaming_popen,
+)
 
 if TYPE_CHECKING:
     from .registry import HarnessRegistry
@@ -92,6 +96,7 @@ class PreparedReviewerInvocation:
     output_file: Path | None = None
     terminate_after_sec: float | None = None
     request: Callable[[dict[str, str]], str] | None = None
+    supports_streaming: bool = False
 
 
 @runtime_checkable
@@ -175,7 +180,8 @@ class AgyReviewerHarness:
         cmd.extend(["--output-format", "json"])
         if schema is not None:
             cmd.extend(["--json-schema", str(schema_path)])
-        cmd.extend(["--print-timeout", f"{profile.timeout_sec}s", "--print", effective_prompt])
+        timeout_arg = 0 if (profile.timeout_sec is None or profile.timeout_sec == 0) else profile.timeout_sec
+        cmd.extend(["--print-timeout", f"{timeout_arg}s", "--print", effective_prompt])
         return PreparedReviewerInvocation(argv=tuple(cmd), cwd=workdir)
 
     def extract_output(
@@ -210,14 +216,17 @@ class CodexReviewerHarness:
         binary = profile.binary or resolve_codex_binary() or "codex"
         in_git_repo = any((p / ".git").exists() for p in (workdir, *workdir.parents))
         session_id = str(getattr(profile, "session_id", "") or "").strip()
+        persist_session = bool(getattr(profile, "persist_session", False))
+        stream_events = bool(getattr(profile, "stream_events", False))
+        terminate_sec = None if (profile.timeout_sec is None or profile.timeout_sec == 0) else profile.timeout_sec
         if session_id:
             cmd_parts = [
                 binary,
                 "exec",
                 "resume",
+                "--json",
                 "-c",
                 'sandbox_mode="read-only"',
-                "--ephemeral",
             ]
             if not in_git_repo:
                 cmd_parts.append("--skip-git-repo-check")
@@ -231,14 +240,14 @@ class CodexReviewerHarness:
             if prompt.startswith("-") or session_id.startswith("-"):
                 cmd_parts.append("--")
             cmd_parts.extend([session_id, prompt])
+            supports_streaming = True
         else:
-            cmd_parts = [
-                binary,
-                "exec",
-                "--sandbox",
-                "read-only",
-                "--ephemeral",
-            ]
+            cmd_parts = [binary, "exec"]
+            if stream_events:
+                cmd_parts.append("--json")
+            cmd_parts.extend(["--sandbox", "read-only"])
+            if not persist_session:
+                cmd_parts.append("--ephemeral")
             if not in_git_repo:
                 cmd_parts.append("--skip-git-repo-check")
             cmd_parts.extend(["-C", str(workdir)])
@@ -252,10 +261,15 @@ class CodexReviewerHarness:
             if prompt.startswith("-"):
                 cmd_parts.append("--")
             cmd_parts.append(prompt)
-        # Codex has no --print-timeout. The supervisor sends TERM at the
-        # effective reviewer timeout and reserves its outer grace for cleanup.
+            supports_streaming = stream_events
+        # Codex has no --print-timeout. The supervisor enforces idle/wall limits
+        # via stream_monitor with graceful SIGTERM before PGID cleanup.
         return PreparedReviewerInvocation(
-            argv=tuple(cmd_parts), cwd=workdir, output_file=output_file, terminate_after_sec=profile.timeout_sec,
+            argv=tuple(cmd_parts),
+            cwd=workdir,
+            output_file=output_file,
+            terminate_after_sec=terminate_sec,
+            supports_streaming=supports_streaming,
         )
 
     def extract_output(
@@ -467,9 +481,49 @@ def normalize_harness_output(
                 out["structured_output"] = envelope["structured_output"]
             if isinstance(envelope.get("usage"), dict):
                 out["usage"] = envelope["usage"]
-            if envelope.get("is_error") is True:
+            subtype = str(envelope.get("subtype") or "")
+            if subtype in ("error_max_turns", "error_max_budget_usd"):
+                err_msg = str(envelope.get("result") or f"claude-code reached {subtype}").strip()
+                failure = ("budget_exceeded", err_msg[:500])
+            elif envelope.get("is_error") is True:
                 err_msg = str(envelope.get("result") or "claude-code returned is_error=true").strip()
                 failure = ("harness_status_error", err_msg[:500])
+        else:
+            # Handle `--output-format stream-json --verbose` NDJSON stream.
+            texts: list[str] = []
+            result_env: dict[str, Any] | None = None
+            for line in stdout_text.splitlines():
+                ev = _parse_json_object(line)
+                if not ev:
+                    continue
+                sid = ev.get("session_id")
+                if isinstance(sid, str) and sid:
+                    session_id = sid
+                etype = ev.get("type")
+                if etype == "assistant" and isinstance(ev.get("message"), dict):
+                    for block in ev["message"].get("content") or ():
+                        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                            texts.append(block["text"])
+                elif etype == "result":
+                    result_env = ev
+            if result_env is not None:
+                if isinstance(result_env.get("result"), str):
+                    out["response"] = result_env["result"]
+                elif texts:
+                    out["response"] = "\n".join(texts)
+                if isinstance(result_env.get("structured_output"), dict):
+                    out["structured_output"] = result_env["structured_output"]
+                if isinstance(result_env.get("usage"), dict):
+                    out["usage"] = result_env["usage"]
+                subtype = str(result_env.get("subtype") or "")
+                if subtype in ("error_max_turns", "error_max_budget_usd"):
+                    err_msg = str(result_env.get("result") or f"claude-code reached {subtype}").strip()
+                    failure = ("budget_exceeded", err_msg[:500])
+                elif result_env.get("is_error") is True:
+                    err_msg = str(result_env.get("result") or "claude-code returned is_error=true").strip()
+                    failure = ("harness_status_error", err_msg[:500])
+            elif texts and (not raw or raw == stdout_text):
+                out["response"] = "\n".join(texts)
 
     if session_id:
         out["session_id"] = session_id
@@ -480,22 +534,67 @@ def normalize_harness_output(
 
 class HeadlessRunner:
     def __init__(self, reviewer, writer=None, *, name=None, full_writer=None, max_permission=DEFAULT_MAX_PERMISSION,
-                 model="", schema=None, timeout_sec=600, binary=""):
+                 model="", schema=None, timeout_sec=600, binary="", env_allowlist=()):
         self.name = name or getattr(reviewer or writer or full_writer, "name", "harness")
         self.max_permission = max_permission
         self.binary = binary
         self.model = model
         self.schema = schema
         self.timeout_sec = timeout_sec
+        self.env_allowlist = tuple(env_allowlist)
         self.reviewer = reviewer
         self.writer = writer
         self.full_writer = full_writer
 
+    def _native_protocol_kind(self, permission: str, *, transport: str = "auto") -> tuple[str | None, str]:
+        """Determine whether a built-in bidirectional protocol driver should handle this run."""
+        if transport not in ("auto", "protocol"):
+            return None, ""
+        from .commands import WorkspaceInvocation
+        slot = {"readonly": self.reviewer, "workspace_dev": self.writer, "workspace_full": self.full_writer}.get(permission)
+        if self.name == "codex" and (isinstance(slot, CodexReviewerHarness) or isinstance(slot, WorkspaceInvocation)):
+            from .builtins import resolve_codex_binary
+            from .codex_app_server import supports_codex_app_server
+            binary = self.binary or resolve_codex_binary() or ""
+            if binary and (transport == "protocol" or supports_codex_app_server(binary)):
+                return "codex_app_server", binary
+        if self.name == "antigravity" and (isinstance(slot, AgyReviewerHarness) or isinstance(slot, WorkspaceInvocation)):
+            from .acp import supports_agy_acp
+            from .presets import find_binary
+            binary = self.binary or find_binary(("agy",)) or ""
+            if binary and (transport == "protocol" or supports_agy_acp(binary)):
+                return "acp", binary
+        return None, ""
+
+    def supports_streaming(
+        self, permission: str = "readonly", *, stream_events: bool = True, transport: str = "auto"
+    ) -> bool:
+        proto, _ = self._native_protocol_kind(permission, transport=transport)
+        if proto is not None:
+            return True
+        harness = {"readonly": self.reviewer, "workspace_dev": self.writer, "workspace_full": self.full_writer}.get(permission)
+        if harness is None:
+            return False
+        if isinstance(harness, CodexReviewerHarness):
+            return bool(stream_events)
+        fn = getattr(harness, "_supports_streaming", None)
+        if callable(fn):
+            try:
+                return bool(fn(stream_events=stream_events))
+            except TypeError:
+                return bool(fn())
+        return False
+
     def run(self, *, mode="readonly", permission: str | None = None, clamp_permission: bool = False,
-            prompt, workdir, json_schema=None, timeout_sec=None, profile=None, required_keys=(),
-            cancel_event=None, model=None, effort: str = "", session_id: str = "",
+            prompt, workdir, json_schema=None, timeout_sec=None, idle_timeout_sec=None, profile=None,
+            required_keys=(), cancel_event=None, model=None, effort: str = "", session_id: str = "",
             force_sandbox: bool = False, ceiling_override: str | None = None,
-            extra_env: dict[str, str] | None = None, dry_run: bool = False, **env_policy):
+            extra_env: dict[str, str] | None = None, dry_run: bool = False,
+            persist_session: bool = False, stream_events: bool = False,
+            artifacts_dir: Path | None = None,
+            on_progress: Callable[[dict[str, Any]], None] | None = None,
+            transport: str = "cli", max_tool_calls: int | None = None, max_tokens: int | None = None,
+            max_turns: int | None = None, max_budget_usd: float | None = None, **env_policy):
         ceiling = self.max_permission if ceiling_override is None else ceiling_override
         grant = resolve_permission(mode if permission is None else permission, ceiling=ceiling,
                                    clamp=clamp_permission, harness=self.name)
@@ -507,25 +606,134 @@ class HeadlessRunner:
             json_schema = self.schema
         explicit_timeout = timeout_sec is not None
         timeout_sec = self.timeout_sec if timeout_sec is None else timeout_sec
-        if not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec):
+            raise ValueError("timeout_sec must be a finite number")
+        if idle_timeout_sec is not None and (
+            isinstance(idle_timeout_sec, bool)
+            or not isinstance(idle_timeout_sec, (int, float))
+            or not math.isfinite(idle_timeout_sec)
+            or idle_timeout_sec < 0
+        ):
+            raise ValueError("idle_timeout_sec must be non-negative and finite")
+        effective_idle = None if (idle_timeout_sec is None or idle_timeout_sec == 0) else float(idle_timeout_sec)
+        if timeout_sec < 0 or (timeout_sec == 0 and effective_idle is None):
             raise ValueError("timeout_sec must be positive and finite")
+        wall_timeout_sec = None if timeout_sec == 0 else float(timeout_sec)
+        ephemeral = not persist_session and grant.effective_permission == "readonly" and self.name == "codex" and not session_id
+
+        # A protocol probe and any safe CLI fallback share one caller deadline.
+        started_mono = time.monotonic() if transport in ("auto", "protocol") else None
+        proto_kind, proto_bin = self._native_protocol_kind(grant.effective_permission, transport=transport)
+        proto_fallback_reason: str | None = None
+        merged_env_policy = dict(env_policy)
+        if self.env_allowlist and merged_env_policy.get("env_allowlist") is None:
+            merged_env_policy["env_allowlist"] = (*RUNTIME_ENV, *self.env_allowlist)
+        if proto_kind == "codex_app_server":
+            from .codex_app_server import ProtocolStartupError, run_codex_app_server
+            try:
+                return run_codex_app_server(
+                    binary=proto_bin,
+                    started_mono=started_mono,
+                    grant=grant,
+                    prompt=prompt,
+                    workdir=Path(workdir),
+                    model=model or self.model,
+                    effort=effort or "",
+                    session_id=session_id or "",
+                    force_sandbox=bool(force_sandbox),
+                    json_schema=json_schema,
+                    required_keys=required_keys,
+                    wall_timeout_sec=wall_timeout_sec,
+                    idle_timeout_sec=effective_idle,
+                    persist_session=bool(persist_session),
+                    max_tool_calls=max_tool_calls,
+                    max_tokens=max_tokens,
+                    cancel_event=cancel_event,
+                    artifacts_dir=artifacts_dir,
+                    on_progress=on_progress,
+                    extra_env=extra_env,
+                    dry_run=dry_run,
+                    **merged_env_policy,
+                )
+            except ProtocolStartupError as exc:
+                if transport == "protocol":
+                    return {**_failure(f"codex_app_server startup failed: {exc}"), "transport": "codex_app_server", **asdict(grant)}
+                proto_fallback_reason = f"codex_app_server: {exc}"
+        elif proto_kind == "acp":
+            from .acp import ACPStartupError, run_native_agy_acp
+            try:
+                return run_native_agy_acp(
+                    binary=proto_bin,
+                    started_mono=started_mono,
+                    effective_permission=grant.effective_permission,
+                    ceiling=grant.ceiling,
+                    force_sandbox=bool(force_sandbox),
+                    extra_env_allowlist=self.env_allowlist,
+                    prompt=prompt,
+                    workdir=Path(workdir),
+                    model=model or self.model,
+                    effort=effort or "",
+                    session_id=session_id or "",
+                    json_schema=json_schema,
+                    required_keys=required_keys,
+                    timeout_sec=0 if wall_timeout_sec is None else wall_timeout_sec,
+                    idle_timeout_sec=effective_idle,
+                    max_tool_calls=max_tool_calls,
+                    max_tokens=max_tokens,
+                    cancel_event=cancel_event,
+                    artifacts_dir=artifacts_dir,
+                    on_progress=on_progress,
+                    extra_env=extra_env,
+                    dry_run=dry_run,
+                    **env_policy,
+                )
+            except ACPStartupError as exc:
+                if transport == "protocol":
+                    return {**_failure(f"acp startup failed: {exc}"), "transport": "acp", **asdict(grant)}
+                proto_fallback_reason = f"acp: {exc}"
+        elif transport == "protocol":
+            return {**_failure(f"{self.name}: native protocol transport unavailable"), "transport": "protocol", **asdict(grant)}
+
         profile = profile or SimpleNamespace(
             model=model or self.model,
             effort=effort or "",
             binary=self.binary,
-            timeout_sec=timeout_sec,
+            timeout_sec=0 if wall_timeout_sec is None else timeout_sec,
             timeout_override=explicit_timeout,
             session_id=session_id or "",
             force_sandbox=bool(force_sandbox),
+            persist_session=bool(persist_session),
+            stream_events=bool(stream_events),
+            ephemeral=bool(ephemeral),
+            max_turns=max_turns,
+            max_budget_usd=max_budget_usd,
         )
         if dry_run:
             preview = _prepare_dry_run(harness, profile, prompt, workdir, json_schema, extra_env=extra_env, **env_policy)
+            preview["transport"] = "cli"
+            preview["capabilities"] = {
+                "streaming": self.supports_streaming(grant.effective_permission, stream_events=bool(stream_events), transport="cli"),
+                "steer": False,
+                "graceful_interrupt": False,
+            }
             preview.update(asdict(grant))
             return preview
         result = _execute(
             harness, profile, prompt, workdir, json_schema, required_keys, cancel_event,
-            extra_env=extra_env, **env_policy,
+            extra_env=extra_env,
+            harness_name=self.name,
+            started_mono=started_mono,
+            wall_timeout_sec=wall_timeout_sec,
+            idle_timeout_sec=effective_idle,
+            artifacts_dir=artifacts_dir,
+            on_progress=on_progress,
+            max_tool_calls=max_tool_calls,
+            max_tokens=max_tokens,
+            **env_policy,
         )
+        result.setdefault("transport", "cli")
+        if proto_fallback_reason:
+            result["transport_fallback_reason"] = proto_fallback_reason[:240]
         result.update(asdict(grant))
         if result["ok"]:
             normalized = normalize_harness_output(
@@ -540,7 +748,13 @@ class HeadlessRunner:
             if failure is not None:
                 result["ok"] = False
                 result["error_code"], result["error"] = failure
-        elif result.get("returncode") not in (None, 0) and (result.get("stdout_text") or result.get("stderr_text")):
+            elif artifacts_dir is not None:
+                try:
+                    (artifacts_dir / "partial_response.txt").unlink(missing_ok=True)
+                    result["partial_response_file"] = None
+                except OSError:
+                    pass
+        elif result.get("stdout_text") or result.get("stderr_text"):
             normalized = normalize_harness_output(
                 self.name,
                 raw=result.get("raw_output", ""),
@@ -552,7 +766,13 @@ class HeadlessRunner:
             for key in ("denied_actions", "usage", "session_id", "structured_output"):
                 if normalized.get(key) and not result.get(key):
                     result[key] = normalized[key]
-            if normalized.get("response") and not result.get("response"):
+            # Preserve strict context hygiene: never flood parent context with partial response on timeout/cancel/budget.
+            if (
+                result.get("error_code") not in ("idle_timeout", "wall_timeout", "cancelled", "budget_exceeded")
+                and not result.get("cancelled")
+                and normalized.get("response")
+                and not result.get("response")
+            ):
                 result["response"] = normalized["response"]
             if failure is not None and not result.get("error_code"):
                 fail_code, fail_msg = failure
@@ -562,7 +782,6 @@ class HeadlessRunner:
                 ):
                     result["error"] = fail_msg
         if grant.effective_permission != "readonly" and result["ok"] and not result.get("session_id"):
-            # Codex emits JSONL thread.started, while print-mode hosts return a JSON envelope.
             for line in result["stdout_text"].splitlines():
                 try:
                     event = json.loads(line)
@@ -575,6 +794,9 @@ class HeadlessRunner:
                     if isinstance(session, str) and session:
                         result["session_id"] = session
                         break
+        if result.get("error_code") == "budget_exceeded":
+            result.setdefault("budget_detected_at", "completion")
+        result["resumable"] = bool(result.get("session_id")) and not ephemeral
         return result
 
 
@@ -638,67 +860,8 @@ def _prepare_dry_run(
         }
 
 
-def _signal_popen(popen: Any, sig: int) -> None:
-    pid = getattr(popen, "pid", None)
-    if isinstance(pid, int) and pid > 1:
-        try:
-            os.killpg(pid, sig)
-            return
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-    try:
-        if sig == signal.SIGKILL:
-            popen.kill()
-        else:
-            popen.terminate()
-    except Exception:
-        pass
-
-
-def _kill_popen_group(popen: Any, *, grace_sec: float = 0.2) -> None:
-    _signal_popen(popen, signal.SIGTERM)
-    pid = getattr(popen, "pid", None)
-    deadline = time.monotonic() + max(0.02, grace_sec)
-    if isinstance(pid, int) and pid > 1:
-        while time.monotonic() < deadline:
-            try:
-                popen.poll()
-            except Exception:
-                pass
-            try:
-                os.killpg(pid, 0)
-            except (ProcessLookupError, PermissionError, OSError):
-                break
-            time.sleep(0.01)
-        else:
-            _signal_popen(popen, signal.SIGKILL)
-        try:
-            popen.wait(timeout=1.0)
-        except Exception:
-            pass
-    else:
-        try:
-            popen.wait(timeout=max(0.05, grace_sec))
-        except Exception:
-            _signal_popen(popen, signal.SIGKILL)
-            try:
-                popen.wait(timeout=1.0)
-            except Exception:
-                pass
-
-
-def _close_popen_streams(popen: Any) -> None:
-    for stream_name in ("stdin", "stdout", "stderr"):
-        stream = getattr(popen, stream_name, None)
-        if stream is not None:
-            try:
-                stream.close()
-            except Exception:
-                pass
-
-
-def _cancelled_result(started: float, *, stdout_text: str = "", stderr_text: str = "") -> dict[str, Any]:
-    return {
+def _cancelled_result(started: float, *, stdout_text: str = "", stderr_text: str = "", extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "ok": False,
         "cancelled": True,
         "elapsed_s": round(time.time() - started, 2),
@@ -706,86 +869,39 @@ def _cancelled_result(started: float, *, stdout_text: str = "", stderr_text: str
         "stdout_text": stdout_text,
         "stderr_text": stderr_text,
         "raw_output": "",
+        "response": "",
         "payload": None,
+        "error_code": "cancelled",
         "error": "cancelled",
     }
+    if extra:
+        out.update(extra)
+    return out
 
 
-def _run_popen_invocation(
-    cmd: list[str],
-    *,
-    run_cwd: str,
-    run_env: dict[str, str] | None,
-    stdin_text: str | None,
-    hard_timeout: float,
-    terminate_after_sec: float | None,
-    profile_timeout_sec: float,
-    cancel_event: threading.Event | None,
-) -> tuple[str, str, int, bool]:
-    """Run subprocess via Popen in its own session, supporting cancellation and PGID cleanup."""
-    if cancel_event is not None and cancel_event.is_set():
-        return "", "", 0, True
-    popen_kwargs: dict[str, Any] = {
-        "cwd": run_cwd,
-        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "start_new_session": True,
-    }
-    if run_env is not None:
-        popen_kwargs["env"] = run_env
-    popen = subprocess.Popen(cmd, **popen_kwargs)
-    pending_stdin: str | None = stdin_text
-    stdout_text = ""
-    stderr_text = ""
-    returncode = 0
-    launched = time.monotonic()
-    deadline = launched + hard_timeout
-    terminate_at = launched + terminate_after_sec if terminate_after_sec is not None else None
-    timed_out = False
-    try:
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                _kill_popen_group(popen, grace_sec=0.2)
-                return stdout_text, stderr_text, 0, True
-            now = time.monotonic()
-            if terminate_at is not None and now >= terminate_at:
-                _signal_popen(popen, signal.SIGTERM)
-                timed_out = True
-                terminate_at = None
-            rem = (terminate_at if terminate_at is not None else deadline) - now
-            if rem <= 0:
-                _signal_popen(popen, signal.SIGKILL)
-                try:
-                    popen.communicate(timeout=2.0)
-                except Exception:
-                    pass
-                raise subprocess.TimeoutExpired(cmd=cmd, timeout=hard_timeout)
-            try:
-                chunk_in = pending_stdin
-                pending_stdin = None
-                wait_for = min(0.05, rem) if cancel_event is not None else rem
-                stdout_text, stderr_text = popen.communicate(input=chunk_in, timeout=wait_for)
-                returncode = popen.returncode
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        if cancel_event is not None and cancel_event.is_set():
-            _kill_popen_group(popen, grace_sec=0.1)
-            return stdout_text, stderr_text, 0, True
-        if timed_out:
-            _signal_popen(popen, signal.SIGKILL)
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=profile_timeout_sec)
-        return stdout_text, stderr_text, returncode, False
-    finally:
-        _close_popen_streams(popen)
+def _format_timeout_error(outcome: str, limit_sec: float | None, elapsed_s: float, progress: dict[str, Any]) -> str:
+    limit_str = f"{int(limit_sec) if limit_sec is not None and float(limit_sec).is_integer() else limit_sec}s"
+    events = progress.get("event_count", 0)
+    last_summary = progress.get("last_event_summary") or ""
+    if outcome == "idle_timeout":
+        detail = f"idle timeout after {limit_str} (elapsed {elapsed_s}s, {events} events"
+        if last_summary:
+            detail += f", last: {last_summary}"
+        return detail + ")"
+    idle_s = progress.get("idle_s")
+    if events and idle_s is not None:
+        return f"timeout after {limit_str} (active {idle_s}s ago, {events} events)"
+    return f"timeout after {limit_str}"
 
 
 def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_event,
              strip_env_prefixes=(), strip_env_keys=frozenset(), strip_env_values=frozenset(), env_allowlist=None,
-             disable_dcp_config=False, extra_env=None):
+             disable_dcp_config=False, extra_env=None, *, harness_name: str | None = None,
+             started_mono: float | None = None, wall_timeout_sec: float | None = None, idle_timeout_sec: float | None = None,
+             artifacts_dir: Path | None = None, on_progress: Callable[[dict[str, Any]], None] | None = None,
+             max_tool_calls: int | None = None, max_tokens: int | None = None):
     started = time.time()
+    effective_name = harness_name or getattr(harness, "name", "harness")
     with tempfile.TemporaryDirectory(prefix="dcp-harness-") as td:
         tmp = Path(td)
         schema_path = tmp / "schema.json"
@@ -831,10 +947,21 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
             run_env["DCP_CONFIG"] = os.devnull
         run_env = _merge_extra_env(run_env, extra_env)
         stdin_text = invocation.stdin_text
-        hard_timeout = profile.timeout_sec + _SUBPROCESS_GRACE_SEC
+
+        effective_wall = wall_timeout_sec
+        if effective_wall is None and profile.timeout_sec:
+            effective_wall = float(profile.timeout_sec)
+        if invocation.terminate_after_sec is not None:
+            popen_wall: float | None = float(invocation.terminate_after_sec)
+        elif effective_wall is not None:
+            popen_wall = effective_wall if started_mono is not None else effective_wall + _SUBPROCESS_GRACE_SEC
+        else:
+            popen_wall = None
+
         stdout_text = ""
         stderr_text = ""
         returncode = 0
+        stream_meta: dict[str, Any] = {}
         try:
             if invocation.request is not None:
                 if cancel_event is not None and cancel_event.is_set():
@@ -843,53 +970,114 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
                     stdout_text = invocation.request(run_env)
                 except (TimeoutError, URLError) as exc:
                     if isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError):
-                        raise subprocess.TimeoutExpired("HTTP request", invocation.terminate_after_sec or profile.timeout_sec) from exc
+                        limit = invocation.terminate_after_sec or effective_wall or profile.timeout_sec
+                        return {
+                            "ok": False,
+                            "cancelled": False,
+                            "elapsed_s": round(time.time() - started, 2),
+                            "returncode": None,
+                            "stdout_text": "",
+                            "stderr_text": "",
+                            "raw_output": "",
+                            "response": "",
+                            "payload": None,
+                            "error_code": "wall_timeout",
+                            "timeout_kind": "wall",
+                            "error": f"timeout after {limit}s",
+                            "uncertain": True,
+                        }
                     raise
-            elif cancel_event is None and invocation.terminate_after_sec is None:
-                run_kwargs: dict[str, Any] = {
-                    "cwd": run_cwd,
-                    "text": True,
-                    "capture_output": True,
-                    "timeout": hard_timeout,
-                    "check": False,
-                    "start_new_session": True,
-                }
-                if run_env is not None:
-                    run_kwargs["env"] = run_env
-                if stdin_text is not None:
-                    run_kwargs["input"] = stdin_text
-                else:
-                    run_kwargs["stdin"] = subprocess.DEVNULL
-                proc = subprocess.run(cmd, **run_kwargs)
-                stdout_text = proc.stdout or ""
-                stderr_text = proc.stderr or ""
-                returncode = proc.returncode
             else:
-                stdout_text, stderr_text, returncode, was_cancelled = _run_popen_invocation(
+                caps = {"streaming": invocation.supports_streaming, "steer": False, "graceful_interrupt": False}
+                if on_progress is not None:
+                    try:
+                        on_progress({"transport": "cli", "capabilities": caps})
+                    except Exception:
+                        pass
+                tracker = StreamTracker(
+                    effective_name,
+                    artifacts_dir=artifacts_dir,
+                    on_progress=on_progress,
+                    max_tool_calls=max_tool_calls,
+                    max_tokens=max_tokens,
+                )
+                active_limits = [v for v in (popen_wall, idle_timeout_sec) if v is not None and v > 0]
+                grace = min(DEFAULT_TERMINATE_GRACE_SEC, max(0.2, min(active_limits))) if active_limits else DEFAULT_TERMINATE_GRACE_SEC
+                stream_res = run_streaming_popen(
                     cmd,
                     run_cwd=run_cwd,
                     run_env=run_env,
                     stdin_text=stdin_text,
-                    hard_timeout=hard_timeout,
-                    terminate_after_sec=invocation.terminate_after_sec,
-                    profile_timeout_sec=profile.timeout_sec,
+                    started_mono=started_mono,
+                    wall_timeout_sec=popen_wall,
+                    idle_timeout_sec=idle_timeout_sec,
+                    supports_streaming=invocation.supports_streaming,
+                    tracker=tracker,
                     cancel_event=cancel_event,
+                    grace_sec=grace,
+                    mock_grace_sec=_SUBPROCESS_GRACE_SEC,
+                    popen_factory=subprocess.Popen,
                 )
-                if was_cancelled:
-                    return _cancelled_result(started, stdout_text=stdout_text, stderr_text=stderr_text)
-        except subprocess.TimeoutExpired as exc:
-            return {
-                "ok": False,
-                "cancelled": False,
-                "elapsed_s": round(time.time() - started, 2),
-                "returncode": None,
-                "stdout_text": stdout_text,
-                "stderr_text": stderr_text,
-                "raw_output": "",
-                "payload": None,
-                "error": f"timeout after {exc.timeout}s",
-                "uncertain": True,
-            }
+                stdout_text = stream_res.stdout_text
+                stderr_text = stream_res.stderr_text
+                stream_meta = {
+                    "transport": "cli",
+                    "capabilities": caps,
+                    "session_id": stream_res.session_id,
+                    "usage": stream_res.usage,
+                    "progress": stream_res.progress,
+                    "partial_response_preview": stream_res.partial_response_preview,
+                    "events_file": stream_res.events_file,
+                    "partial_response_file": stream_res.partial_response_file,
+                }
+                if stream_res.outcome == "cancelled":
+                    return _cancelled_result(
+                        started,
+                        stdout_text=stdout_text,
+                        stderr_text=stderr_text,
+                        extra=stream_meta,
+                    )
+                if stream_res.outcome == "budget_exceeded":
+                    return {
+                        "ok": False,
+                        "cancelled": False,
+                        "elapsed_s": stream_res.elapsed_s,
+                        "returncode": stream_res.returncode,
+                        "stdout_text": stdout_text,
+                        "stderr_text": stderr_text,
+                        "raw_output": "",
+                        "response": "",
+                        "payload": None,
+                        "error_code": "budget_exceeded",
+                        "budget_detected_at": "completion" if stream_res.returncode is not None else "runtime",
+                        "error": stream_res.budget_reason or "budget exceeded",
+                        "uncertain": False,
+                        **stream_meta,
+                    }
+                if stream_res.outcome in ("idle_timeout", "wall_timeout"):
+                    timeout_kind = "idle" if stream_res.outcome == "idle_timeout" else "wall"
+                    limit = stream_res.timeout_limit_sec
+                    if timeout_kind == "wall" and invocation.terminate_after_sec is None and effective_wall is not None:
+                        limit = effective_wall
+                    return {
+                        "ok": False,
+                        "cancelled": False,
+                        "elapsed_s": stream_res.elapsed_s,
+                        "returncode": None,
+                        "stdout_text": stdout_text,
+                        "stderr_text": stderr_text,
+                        "raw_output": "",
+                        "response": "",
+                        "payload": None,
+                        "error_code": stream_res.outcome,
+                        "timeout_kind": timeout_kind,
+                        "error": _format_timeout_error(
+                            stream_res.outcome, limit, stream_res.elapsed_s, stream_res.progress
+                        ),
+                        "uncertain": True,
+                        **stream_meta,
+                    }
+                returncode = 0 if stream_res.returncode is None else stream_res.returncode
         except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
             operation = "HTTP generation failed" if invocation.request is not None else "cli launch failed"
             return {
@@ -918,6 +1106,7 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
                 "raw_output": "",
                 "payload": None,
                 "error": raw_err,
+                **stream_meta,
             }
 
         raw = harness.extract_output(
@@ -941,6 +1130,7 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
                 "payload": None,
                 "error": f"invalid JSON output: {exc}",
                 "parse_error": str(exc),
+                **stream_meta,
             }
         return {
             "ok": True,
@@ -952,4 +1142,5 @@ def _execute(harness, profile, prompt, workdir, schema, required_keys, cancel_ev
             "raw_output": raw,
             "payload": payload,
             "error": None,
+            **stream_meta,
         }

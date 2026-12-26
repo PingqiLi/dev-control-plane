@@ -842,3 +842,27 @@ def test_legacy_preview_and_forced_restore_preserve_neighbor_database(tmp_path):
         app = ControlPlaneApp(db)
         assert app.tasks.read_task_text("p", "T", "description")["text"] == name
         db.close()
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_local_command_uses_private_child_of_configured_scratch(app, tmp_path, code):
+    repo, head = git_repo(tmp_path)
+    scratch = tmp_path / "chosen scratch"
+    scratch.mkdir()
+    sentinel = scratch / "unrelated"
+    sentinel.write_text("keep")
+    probe = ("import os,json,pathlib,sys; p=pathlib.Path(os.environ['TMPDIR']); "
+             "print(json.dumps([str(p), os.environ['PYTEST_BASETEMP'], p.stat().st_mode & 0o777])); "
+             "p.joinpath('file').touch(); sys.exit(int(sys.argv[1]))")
+    commands = tuple(CheckCommand(f"check-{i}", (sys.executable, "-c", probe, str(code)),
+                                  env={"TMPDIR": str(scratch)}) for i in range(2))
+    plan = RunSpec("p", "task:1", head, "local_sandbox", commands, str(repo))
+    run = app.verifier.local_executor.execute("scratch", plan)
+    assert run.status == ("failed" if code else "passed")
+    dirs = set()
+    for step in run.steps:
+        folder, pytest_dir, permissions = json.loads(app.db.cas.get_text(step.stdout_cas_sha256))
+        assert Path(folder).parent == scratch and Path(pytest_dir).parent == Path(folder)
+        assert permissions == 0o700 and not Path(folder).exists()
+        dirs.add(folder)
+    assert len(dirs) == 2 and list(scratch.iterdir()) == [sentinel]

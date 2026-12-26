@@ -446,8 +446,9 @@ def test_reviewed_first_pass_and_strict_expansion_use_review_and_edit_evidence(b
         board.update_task("demo", tid, owned_paths=("src/pkg",), now=now + 1)
     board.update_task("demo", "expand", owned_paths=("src/pkg", "lib"), now=now + 2)
     metrics = board.progress_summary("demo", now=now + 3)["rework_metrics"]
-    for window, reviewed, first_pass, rate in [("all_time", 6, 2, 33.3), ("last_7d", 5, 1, 20.0)]:
+    for window, reviewed, first_pass, rate in [("all_time", 5, 1, 20.0), ("last_7d", 5, 1, 20.0)]:
         m = metrics[window]
+        assert m["completed_without_review"] == (1 if window == "all_time" else 0)
         assert (m["reviewed_tasks"], m["reviewed_first_pass_count"], m["reviewed_first_pass_rate"]) == (
             reviewed, first_pass, rate,
         )

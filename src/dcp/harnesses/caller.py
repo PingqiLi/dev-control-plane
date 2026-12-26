@@ -70,6 +70,12 @@ class ResolvedTarget:
     profile_name: str | None = None
     explicit_ceiling: str | None = None
     timeout_sec: float | None = None
+    idle_timeout_sec: float | None = None
+    transport: str | None = None
+    max_tool_calls: int | None = None
+    max_tokens: int | None = None
+    max_turns: int | None = None
+    max_budget_usd: float | None = None
     fallbacks: tuple[str, ...] = ()
 
 
@@ -667,8 +673,27 @@ def resolve_agent_target(
     profile_name: str | None = None
     profile_ceiling: str | None = None
     timeout_sec: float | None = None
+    idle_timeout_sec: float | None = None
+    transport: str | None = None
+    max_tool_calls: int | None = None
+    max_tokens: int | None = None
+    max_turns: int | None = None
+    max_budget_usd: float | None = None
     fallbacks: tuple[str, ...] = ()
     source = "explicit"
+
+    def _apply_spec_extras(spec: dict[str, Any]) -> None:
+        nonlocal profile_ceiling, timeout_sec, idle_timeout_sec, transport
+        nonlocal max_tool_calls, max_tokens, max_turns, max_budget_usd, fallbacks
+        profile_ceiling = spec.get("max_permission")
+        timeout_sec = spec.get("timeout_sec")
+        idle_timeout_sec = spec.get("idle_timeout_sec")
+        transport = spec.get("transport")
+        max_tool_calls = spec.get("max_tool_calls")
+        max_tokens = spec.get("max_tokens")
+        max_turns = spec.get("max_turns")
+        max_budget_usd = spec.get("max_budget_usd")
+        fallbacks = tuple(spec.get("fallback") or ())
 
     if target and target.strip():
         raw_target = target.strip()
@@ -681,9 +706,7 @@ def resolve_agent_target(
                 resolved_model = str(spec.get("model") or "").strip()
             if not resolved_effort:
                 resolved_effort = _parse_effort(spec.get("effort"))
-            profile_ceiling = spec.get("max_permission")
-            timeout_sec = spec.get("timeout_sec")
-            fallbacks = tuple(spec.get("fallback") or ())
+            _apply_spec_extras(spec)
         elif ":" in raw_target:
             t_harness, t_model, t_effort = _parse_target_spec(raw_target)
             if resolved_harness is None:
@@ -711,9 +734,7 @@ def resolve_agent_target(
             resolved_model = str(spec.get("model") or "").strip()
             if not resolved_effort:
                 resolved_effort = _parse_effort(spec.get("effort"))
-            profile_ceiling = spec.get("max_permission")
-            timeout_sec = spec.get("timeout_sec")
-            fallbacks = tuple(spec.get("fallback") or ())
+            _apply_spec_extras(spec)
         if resolved_harness is None:
             resolved_harness, inferred_src = _resolve_harness_for_model(registry, resolved_model)
             source = inferred_src if source == "explicit" else f"{source}+{inferred_src}"
@@ -726,6 +747,12 @@ def resolve_agent_target(
     explicit_ceilings: dict[str, str] = getattr(registry, "explicit_ceilings", {})
     harness_ceiling = explicit_ceilings.get(host.name)
     combined_ceiling = _min_ceiling(harness_ceiling, profile_ceiling)
+    if timeout_sec is None:
+        timeout_sec = getattr(registry, "harness_timeouts", {}).get(host.name)
+    if idle_timeout_sec is None:
+        idle_timeout_sec = getattr(registry, "harness_idle_timeouts", {}).get(host.name)
+    if transport is None:
+        transport = getattr(registry, "harness_transports", {}).get(host.name)
 
     return ResolvedTarget(
         harness=host.name,
@@ -735,5 +762,11 @@ def resolve_agent_target(
         profile_name=profile_name,
         explicit_ceiling=combined_ceiling,
         timeout_sec=timeout_sec,
+        idle_timeout_sec=idle_timeout_sec,
+        transport=transport,
+        max_tool_calls=max_tool_calls,
+        max_tokens=max_tokens,
+        max_turns=max_turns,
+        max_budget_usd=max_budget_usd,
         fallbacks=fallbacks,
     )

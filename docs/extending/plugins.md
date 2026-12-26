@@ -29,3 +29,7 @@ Package that module and declare its factory in the extension's pyproject.toml:
 ```
 
 Install the distribution into the environment running Core and any CLI that lints its manifests. Set `adapter = "orchard.v1"` in the project header. Test discovery with `default_registry().get("orchard.v1")`, build a RunSpec for representative changed paths and exercise its gates on passing and failing evidence. [Protocol signatures](../../src/dcp/plugins/protocol.py) · [Registry contract tests](../../tests/test_architecture_guard.py)
+
+### File notification receipts
+
+A file inbox reports delivery after the record has been appended and flushed to disk. A repeat of the same delivery ID must not duplicate the entry. An unavailable or unconfigured destination cannot confirm receipt. The built-in file notifier returns `status=unconfigured` for a missing inbox and keeps the message pending until a later flush with a configured destination. Setting `wake.enabled` to false suspends dispatch. No consumer acknowledgement is implied by a file write.

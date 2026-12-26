@@ -368,9 +368,14 @@ class FileInboxWakeNotifier:
 
     idempotent_by_delivery_id: bool = True
 
+    path_key = "inbox_path"
+
     @staticmethod
-    def _inbox_path(spec: ProjectSpec) -> Path | None:
-        path = spec.config.get("wake", {}).get("inbox_path")
+    def _record(signal: WakeSignal) -> dict[str, Any]:
+        return {**signal.to_dict(), "delivered_at": time.time()}
+
+    def _inbox_path(self, spec: ProjectSpec) -> Path | None:
+        path = spec.config.get("wake", {}).get(self.path_key)
         return Path(str(path)).expanduser().resolve() if path else None
 
     @staticmethod
@@ -388,8 +393,7 @@ class FileInboxWakeNotifier:
     def verify_delivery(self, spec: ProjectSpec, delivery_id: str) -> bool | None:
         path = self._inbox_path(spec)
         if path is None:
-            # No destination: the configured noop has no external write to replay.
-            return False
+            return None  # An earlier write cannot be checked without its destination.
         try:
             fh = path.open("rb")
         except FileNotFoundError:
@@ -405,9 +409,9 @@ class FileInboxWakeNotifier:
     def deliver(self, spec: ProjectSpec, signal: WakeSignal) -> dict[str, Any]:
         path = self._inbox_path(spec)
         if path is None:
-            return {"delivered_to": "noop", "delivery_id": signal.delivery_id}
+            return {"status": "unconfigured", "delivery_id": signal.delivery_id}
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({**signal.to_dict(), "delivered_at": time.time()}, sort_keys=True) + "\n"
+        line = json.dumps(self._record(signal), sort_keys=True) + "\n"
         with path.open("a+b") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             duplicate = self._contains(fh, signal.delivery_id)
@@ -420,6 +424,7 @@ class FileInboxWakeNotifier:
                 fh.write(line.encode("utf-8"))
                 fh.flush()
             os.fsync(fh.fileno())
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         return {"delivered_to": str(path), "delivery_id": signal.delivery_id, "deduplicated": duplicate}
 
 

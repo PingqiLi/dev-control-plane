@@ -917,6 +917,7 @@ def test_t8_ui_polish_gate_links_breadcrumb_delivery_readability_and_clean_hints
         },
         {
             "operation_id": "op-ok-v",
+            "result": {"status": "passed"},
             "aggregate_key": "task:t-op",
             "kind": "verify",
             "state": "succeeded",

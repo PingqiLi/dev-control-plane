@@ -35,9 +35,10 @@ class CommandInvocation:
         return [part.format_map(values) for part in self.template]
 
     def prepare_invocation(self, profile, *, prompt, schema, workdir, schema_path, output_file, temp_dir=None, **_):
+        timeout_arg = 0 if (profile.timeout_sec is None or profile.timeout_sec == 0) else profile.timeout_sec
         values = dict(prompt=prompt, model=profile.model or self.model, effort=profile.effort,
                       workdir=str(workdir), json_schema=json.dumps(schema), schema_path=str(schema_path),
-                      output_file=str(output_file), timeout_sec=profile.timeout_sec)
+                      output_file=str(output_file), timeout_sec=timeout_arg)
         argv = self._argv(
             values,
             temp_dir=temp_dir,
@@ -45,15 +46,29 @@ class CommandInvocation:
             session_id=str(getattr(profile, "session_id", "") or "").strip(),
             force_sandbox=bool(getattr(profile, "force_sandbox", False)),
             workdir=workdir,
+            ephemeral=bool(getattr(profile, "ephemeral", False)),
+            stream_events=bool(getattr(profile, "stream_events", False)),
+            max_turns=getattr(profile, "max_turns", None),
+            max_budget_usd=getattr(profile, "max_budget_usd", None),
         )
         if profile.binary:
             argv[0] = profile.binary
         if not argv[0]:
             raise ValueError(f"configure a command for {self.name} or supply an explicit binary")
         env = {k: os.environ[k] for k in self.env_allowlist if k in os.environ}
-        return PreparedReviewerInvocation(tuple(argv), workdir, env=env, output_file=output_file,
-                                          stdin_text=None if any("{prompt}" in p for p in self.template) else prompt,
-                                          terminate_after_sec=profile.timeout_sec)
+        terminate_sec = None if (profile.timeout_sec is None or profile.timeout_sec == 0) else profile.timeout_sec
+        return PreparedReviewerInvocation(
+            tuple(argv),
+            workdir,
+            env=env,
+            output_file=output_file,
+            stdin_text=None if any("{prompt}" in p for p in self.template) else prompt,
+            terminate_after_sec=terminate_sec,
+            supports_streaming=self._supports_streaming(stream_events=bool(getattr(profile, "stream_events", False))),
+        )
+
+    def _supports_streaming(self, *, stream_events: bool = False) -> bool:
+        return False
 
     def extract_output(self, profile, *, stdout_text, output_file, **_):
         if output_file and output_file.exists():
@@ -76,7 +91,24 @@ class WorkspaceInvocation(CommandInvocation):
             template = (find_binary(preset.binaries) or template[0], *template[1:])
         super().__init__(preset.name, template, (*RUNTIME_ENV, *env_allowlist))
 
-    def _argv(self, values, *, temp_dir, schema, session_id="", force_sandbox=False, workdir=None, **_):
+    def _supports_streaming(self, *, stream_events: bool = False) -> bool:
+        return self.name == "codex" or (self.name == "claude-code" and stream_events)
+
+    def _argv(
+        self,
+        values,
+        *,
+        temp_dir,
+        schema,
+        session_id="",
+        force_sandbox=False,
+        workdir=None,
+        ephemeral=False,
+        stream_events=False,
+        max_turns=None,
+        max_budget_usd=None,
+        **_,
+    ):
         if self.name == "codex" and session_id:
             in_git_repo = bool(workdir is not None and any((p / ".git").exists() for p in (workdir, *workdir.parents)))
             argv = [self.template[0], "exec", "resume", "--json"]
@@ -103,10 +135,19 @@ class WorkspaceInvocation(CommandInvocation):
             values["settings_path"] = str(settings)
         argv = super()._argv(values)
         if self.name == "codex" and workdir is not None:
+            if ephemeral and "--ephemeral" not in argv:
+                insert_at = argv.index("-C") if "-C" in argv else len(argv) - 1
+                argv.insert(insert_at, "--ephemeral")
             in_git_repo = any((p / ".git").exists() for p in (workdir, *workdir.parents))
             if not in_git_repo and "--skip-git-repo-check" not in argv:
                 insert_at = argv.index("-C") if "-C" in argv else len(argv) - 1
                 argv.insert(insert_at, "--skip-git-repo-check")
+        if self.name == "claude-code" and stream_events and "--output-format" in argv:
+            idx = argv.index("--output-format")
+            if idx + 1 < len(argv) and argv[idx + 1] == "json":
+                argv[idx + 1] = "stream-json"
+                if "--verbose" not in argv:
+                    argv.insert(idx + 2, "--verbose")
         if force_sandbox:
             if self.name == "antigravity" and "--sandbox" not in argv:
                 insert_at = argv.index("--disable-slash-commands") if "--disable-slash-commands" in argv else 1
@@ -130,6 +171,11 @@ class WorkspaceInvocation(CommandInvocation):
                 options.extend(["--conversation", session_id])
             elif self.name == "claude-code":
                 options.extend(["--resume", session_id])
+        if self.name == "claude-code":
+            if max_turns is not None and max_turns > 0:
+                options.extend(["--max-turns", str(int(max_turns))])
+            if max_budget_usd is not None and max_budget_usd > 0:
+                options.extend(["--max-budget-usd", str(max_budget_usd)])
         if schema is not None:
             if self.name == "codex":
                 options.extend(["--output-schema", values["schema_path"], "-o", values["output_file"]])
@@ -235,9 +281,19 @@ class ClaudeInvocation(CommandInvocation):
         preset = PRESETS["claude-code"]
         super().__init__(preset.name, preset.readonly_cmd, preset.env_allowlist)
 
+    def _supports_streaming(self, *, stream_events: bool = False) -> bool:
+        return bool(stream_events)
+
     def prepare_invocation(self, profile, *, prompt, schema, **kwargs):
         invocation = super().prepare_invocation(profile, prompt=prompt, schema=schema, **kwargs)
         argv = list(invocation.argv)
+        stream_events = bool(getattr(profile, "stream_events", False))
+        if stream_events and "--output-format" in argv:
+            idx = argv.index("--output-format")
+            if idx + 1 < len(argv) and argv[idx + 1] == "json":
+                argv[idx + 1] = "stream-json"
+                if "--verbose" not in argv:
+                    argv.insert(idx + 2, "--verbose")
         if profile.model:
             argv.extend(["--model", profile.model])
         if profile.effort:
@@ -245,6 +301,12 @@ class ClaudeInvocation(CommandInvocation):
         session_id = str(getattr(profile, "session_id", "") or "").strip()
         if session_id:
             argv.extend(["--resume", session_id])
+        max_turns = getattr(profile, "max_turns", None)
+        if max_turns is not None and max_turns > 0:
+            argv.extend(["--max-turns", str(int(max_turns))])
+        max_budget_usd = getattr(profile, "max_budget_usd", None)
+        if max_budget_usd is not None and max_budget_usd > 0:
+            argv.extend(["--max-budget-usd", str(max_budget_usd)])
         if schema:
             argv.extend(["--json-schema", json.dumps(schema)])
-        return replace(invocation, argv=tuple(argv))
+        return replace(invocation, argv=tuple(argv), supports_streaming=stream_events)

@@ -27,6 +27,7 @@ from .models import (
 )
 from .path_reservations import load_project_config
 from .path_observations import discard_observations
+from .typed_dependencies import dependency_start_state
 
 
 def _imported_context(spec: TaskSpec) -> dict[str, Any]:
@@ -706,7 +707,7 @@ class TaskSyncStateMixin:
                     init_deps = ()
                 init_paths = norm_paths
                 # Preserve the full plan. The project decides which paths to reserve on claim.
-                state = "ready" if self._deps_satisfied(conn, project_id, init_deps) else "pending"
+                state = dependency_start_state(conn, project_id, init_deps, init_ctx)
                 conn.execute(
                     "INSERT INTO tasks("
                     "project_id, task_id, title, priority, state, depends_on_json, owned_paths_json, "
@@ -891,16 +892,14 @@ class TaskSyncStateMixin:
                 and cur.context.get("github_pending_close") is None
             ):
                 # Remote GitHub issue was genuinely reopened after previously being closed -> reopen locally.
-                new_state = "ready" if self._deps_satisfied(conn, project_id, final_deps) else "pending"  # type: ignore[attr-defined]
-                action = "updated"
                 merged_ctx.pop("github_synced_done", None)
                 merged_ctx.pop("github_pending_close", None)
-            elif not is_closed and cur.state == "pending" and self._deps_satisfied(conn, project_id, final_deps):  # type: ignore[attr-defined]
-                new_state = "ready"
+                new_state = dependency_start_state(conn, project_id, final_deps, merged_ctx)
                 action = "updated"
-            elif not is_closed and cur.state == "ready" and not self._deps_satisfied(conn, project_id, final_deps):  # type: ignore[attr-defined]
-                new_state = "pending"
-                action = "updated"
+            elif not is_closed and cur.state in ("pending", "ready"):
+                new_state = dependency_start_state(conn, project_id, final_deps, merged_ctx)
+                if new_state != cur.state:
+                    action = "updated"
 
             pin_missing = False
             if body_staged is not None and body_staged[0]:

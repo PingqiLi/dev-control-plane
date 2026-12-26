@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from dcp.core.contracts import StepResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_PATH = REPO_ROOT / "scripts" / "benchmark.py"
@@ -37,3 +44,19 @@ def test_honest_quantitative_efficiency_and_storage_redlines() -> None:
     assert m["ephemeral_leftover_bytes"] == 0
     assert m["releases_after_25_deploys_slots"] <= 3
     assert m["process_rss_mb"] < 150.0
+
+
+def test_missing_failed_cached_or_not_reused_smoke_cannot_count_as_fast():
+    smoke = runpy.run_path(str(BENCH_PATH))["_smoke"]
+    step = StepResult(name="smoke", argv=("test",), exit_code=0, duration_seconds=0.01)
+    result = SimpleNamespace(status="uncertain", error="checkout failed", steps=(), workspace_prep_seconds=0)
+    executor = SimpleNamespace(execute=lambda *args: result, workspaces=SimpleNamespace(reused=False))
+    with pytest.raises(RuntimeError, match="checkout failed"):
+        smoke(executor, None, warm=False)
+    result.status, result.steps = "passed", (step,)
+    with pytest.raises(RuntimeError, match="pool path"):
+        smoke(executor, None, warm=True)
+    for bad in (replace(step, exit_code=1), replace(step, cached=True)):
+        result.steps = (bad,)
+        with pytest.raises(RuntimeError, match="did not pass"):
+            smoke(executor, None, warm=False)

@@ -86,6 +86,17 @@ def execute_run_dir(run_dir: Path, *, cancel_event: threading.Event | None = Non
     effective = perm.get("effective", "workspace_dev")
     ceiling = perm.get("ceiling", effective)
     orig_session_id = req.get("resume_session_id") or ""
+    ephemeral = bool(req.get("ephemeral", False))
+    wall_timeout = req.get("timeout_sec")
+    idle_timeout = req.get("idle_timeout_sec")
+    transport = req.get("transport") or "auto"
+    max_tool_calls = req.get("max_tool_calls")
+    max_tokens = req.get("max_tokens")
+    max_turns = req.get("max_turns")
+    max_budget_usd = req.get("max_budget_usd")
+
+    def _on_progress(update: dict[str, Any]) -> None:
+        update_meta(run_dir, update)
 
     def _invoke(target_host, target_model: str | None, target_effort: str, target_ceiling: str, session_id: str):
         return target_host.headless_run.run(
@@ -97,12 +108,22 @@ def execute_run_dir(run_dir: Path, *, cancel_event: threading.Event | None = Non
             effort=target_effort,
             session_id=session_id,
             force_sandbox=bool(meta.get("sandbox")),
-            timeout_sec=req.get("timeout_sec"),
+            timeout_sec=wall_timeout,
+            idle_timeout_sec=idle_timeout,
             json_schema=req.get("json_schema"),
             ceiling_override=target_ceiling,
             disable_dcp_config=True,
             extra_env=req.get("extra_env"),
             cancel_event=cancel_event,
+            persist_session=not ephemeral,
+            stream_events=True,
+            artifacts_dir=run_dir,
+            on_progress=_on_progress,
+            transport=transport,
+            max_tool_calls=max_tool_calls,
+            max_tokens=max_tokens,
+            max_turns=max_turns,
+            max_budget_usd=max_budget_usd,
         )
 
     raw = _invoke(host, meta.get("model"), meta.get("effort", ""), ceiling, orig_session_id)
@@ -138,6 +159,10 @@ def execute_run_dir(run_dir: Path, *, cancel_event: threading.Event | None = Non
                 break
 
     was_cancelled = bool(raw.get("cancelled")) or (cancel_event is not None and cancel_event.is_set())
+    latest_meta = read_meta(run_dir) or meta
+    session_id = raw.get("session_id") or latest_meta.get("session_id")
+    resumable = bool(session_id) and not ephemeral
+    error_code = "cancelled" if was_cancelled else raw.get("error_code")
     receipt: dict[str, Any] = {
         "ok": False if was_cancelled else bool(raw.get("ok")),
         "cancelled": was_cancelled,
@@ -150,17 +175,27 @@ def execute_run_dir(run_dir: Path, *, cancel_event: threading.Event | None = Non
         "sandbox": bool(meta.get("sandbox")),
         "depth": meta.get("depth", 1),
         "permission": perm,
-        "session_id": raw.get("session_id"),
-        "response": raw.get("response", ""),
-        "structured_output": raw.get("structured_output"),
+        "session_id": session_id,
+        "transport": raw.get("transport") or latest_meta.get("transport"),
+        "capabilities": raw.get("capabilities") or latest_meta.get("capabilities"),
+        "resumable": resumable,
+        "timeout_kind": None if was_cancelled else raw.get("timeout_kind"),
+        "progress": raw.get("progress") or latest_meta.get("progress"),
+        "partial_response_preview": None if (not was_cancelled and raw.get("ok")) else raw.get("partial_response_preview"),
+        "response": "" if (was_cancelled or error_code in ("idle_timeout", "wall_timeout", "budget_exceeded")) else raw.get("response", ""),
+        "structured_output": None if was_cancelled else raw.get("structured_output"),
         "denied_actions": raw.get("denied_actions") or [],
         "usage": raw.get("usage"),
         "elapsed_s": raw.get("elapsed_s", round(time.monotonic() - started, 2)),
         "exit_code": None if was_cancelled else raw.get("returncode"),
         "uncertain": False if was_cancelled else bool(raw.get("uncertain")),
-        "error_code": "cancelled" if was_cancelled else raw.get("error_code"),
+        "error_code": error_code,
         "error": "cancelled" if was_cancelled else raw.get("error"),
     }
+    if error_code == "budget_exceeded" and raw.get("budget_detected_at"):
+        receipt["budget_detected_at"] = raw["budget_detected_at"]
+    if raw.get("transport_fallback_reason"):
+        receipt["transport_fallback_reason"] = raw["transport_fallback_reason"]
     if fallback_from:
         receipt["fallback_from"] = fallback_from
     if meta.get("parent_run_id"):

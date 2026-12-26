@@ -231,3 +231,27 @@ def test_authenticated_defect_note_binds_real_rejection_without_marking_automati
         assert settled["first_pass"] == 0 and settled["same_defect"] == 0
     finally:
         app.db.close()
+
+
+def test_first_delivery_uses_operations_not_review_or_final_task_state(db):
+    for tid in ("retry", "direct", "exception", "no-evidence"):
+        task(db, tid)
+    deliver(db, tid="retry", at=1, error="verification_failed:fast")
+    for tid, mode, checks in (
+        ("retry", "verified", []),
+        ("direct", "verified", []),
+        ("exception", "skip_ci_authorized", [{"command": "pytest", "result": "passed"}]),
+        ("no-evidence", "skip_ci_authorized", []),
+    ):
+        _insert_op(db, project_id="demo", operation_id=tid, kind="deliver", aggregate_key=f"task:{tid}",
+                   state="succeeded", payload={"task_id": tid, "commit_sha": "b"*40},
+                   result={"ci_mode": mode, "skip_ci_attestation": {"local_checks": checks}},
+                   created_at=NOW+20, updated_at=NOW+30)
+        TaskBoard(db).complete_task("demo", tid, now=NOW+31)
+    data = report(db)["delivery"]
+    assert data == {"first_attempt_tasks": 4, "first_attempt_succeeded": 3, "first_attempt_success_rate": .75,
+                    "incomplete_tasks": 0, "verified": 2, "authorized_skips": 2,
+                    "skips_without_local_checks": 1, "unknown_ci_mode": 0}
+    reviews = TaskBoard(db).progress_summary("demo", now=NOW+35)["rework_metrics"]["last_7d"]
+    assert reviews["reviewed_tasks"] == 0 and reviews["reviewed_first_pass_rate"] is None
+    assert reviews["completed_without_review"] == 4

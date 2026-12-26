@@ -38,6 +38,22 @@ Machine-readable errors on stderr include `{code, http_status, message, retryabl
 
 High-frequency inspection and receipt commands (`task list`, `task show`, `task add`, `task update`, `task note`, `task claim`, `operations list`, `status`, `land`, and `msg send|inbox|read|reply|ack`) emit compact default JSON views that preserve active workflow, verification and recovery semantics while omitting bulk historical logs, duplicated fields and static configuration trees. Pass `--raw` on any of these commands to emit the unmodified server JSON payload. Use `dcp task list --query <TEXT> --limit 20` to filter task listings directly and `dcp operations list --text` for a tabular queue summary.
 
+### Reading verification evidence
+
+Scripts that need project configuration should use `dcp status --raw`. The default view deliberately omits `project.config`.
+
+`dcp operations list` includes `verification_kind` for verification and delivery rows. A successful request may represent a precheck, a targeted rerun, a skipped check or an authorized exception. Inspect `reused_from_run_id` and `reuse_reason` on the full result and individual steps to trace reuse. A newer failed or unresolved authoritative attempt for the same commit and plan supersedes an earlier pass. A precheck or a targeted rerun never supersedes the authoritative verdict. `queue_wait_seconds` measures capacity admission time separately from command execution.
+
+For an already authorized CI exception, `dcp land` accepts `--local-checks-json @checks.json` alongside `--skip-ci-reason`. The file is a JSON array of up to 32 reported checks. Each entry contains `command`, `result` and optionally `log_ref` and `commit_sha`. A supplied SHA must match the candidate. The server records the candidate SHA for each check. Keep secrets out of commands and use log references instead of raw logs.
+
+```json
+[{"command":"pytest -q tests/test_example.py","result":"passed","log_ref":"build-42/unit"}]
+```
+
+Reported checks are evidence only. DCP does not execute them or use them to grant permission. The board marks an exception without attached local evidence explicitly.
+
+`dcp mirror list` reports `ahead_count`, `behind_count`, branch `relation` and the last synchronization outcome. Preserve local commits when a mirror is ahead or diverged. Automatic sync only advances clean fast-forwardable mirrors.
+
 ## Commands
 
 | Command | Purpose | Subcommands |
@@ -69,7 +85,7 @@ High-frequency inspection and receipt commands (`task list`, `task show`, `task 
 | `worktree` | Standard short-lived worktree creation and garbage collection | `create`, `gc` |
 | `doctor` | Check whether this checkout can deliver | — |
 | `harness` | Low-level local CLI runner & discovery (prefer `agent` for subagents) | `detect`, `run` |
-| `agent` | Orchestrate local subagents with permission inheritance & isolation (recommended) | `call`, `wait`, `runs`, `cancel`, `gc`, `batch`, `list`, `whoami` |
+| `agent` | Orchestrate local subagents with permission inheritance & isolation (recommended) | `call`, `wait`, `runs`, `inspect`, `steer`, `cancel`, `gc`, `batch`, `list`, `whoami` |
 | `notify` | Operator notification outbox | `status`, `list`, `test`, `claim`, `settle`, `reconcile` |
 | `msg` | Send and read cross-task or direct-session coordination messages | `wait`, `request-release`, `send`, `inbox`, `read`, `reply`, `ack`, `check-window`, `reconcile` |
 | `res` | Inspect shared resources and coordinate their leases | `list`, `acquire`, `renew`, `release`, `verify-fence` |

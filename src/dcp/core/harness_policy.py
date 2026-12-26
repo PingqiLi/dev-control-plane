@@ -37,13 +37,17 @@ def canonical_name(value, declarations=None):
     return value.strip()
 
 
-_METADATA = {"family", "aliases", "session_env", "hook_format", "model", "timeout_sec", "json_schema"}
+_METADATA = {"family", "aliases", "session_env", "hook_format", "model", "timeout_sec", "idle_timeout_sec", "transport", "json_schema"}
 _LOCAL_FIELDS = _HTTP | _METADATA | {
     "binary", *_RUN_COMMANDS, "max_permission", "wake_cmd", "wake_driver", "wake_url",
     "wake_mode", "env_allowlist", "http_llm", "session_check_cmd", "acp_cmd", "acp_wake_enabled",
     "models", "priority",
 }
-_AGENT_FIELDS = {"harness", "model", "effort", "aliases", "fallback", "timeout_sec", "max_permission", "description"}
+_AGENT_FIELDS = {
+    "harness", "model", "effort", "aliases", "fallback", "timeout_sec", "idle_timeout_sec",
+    "transport", "max_tool_calls", "max_tokens", "max_turns", "max_budget_usd",
+    "max_permission", "description",
+}
 
 
 def validate_harnesses(config, *, machine_local=False):
@@ -88,6 +92,9 @@ def validate_harnesses(config, *, machine_local=False):
         if "timeout_sec" in fields:
             val = fields["timeout_sec"]
             require(type(val) in (int, float) and math.isfinite(val) and val > 0, "invalid timeout_sec")
+        if "idle_timeout_sec" in fields:
+            val = fields["idle_timeout_sec"]
+            require(type(val) in (int, float) and math.isfinite(val) and val >= 0, "invalid idle_timeout_sec")
         if "json_schema" in fields:
             require(isinstance(fields["json_schema"], dict), "json_schema must be a table")
         for key, choices in (
@@ -96,6 +103,7 @@ def validate_harnesses(config, *, machine_local=False):
             ("wake_mode", ("hook_only", "external_queue", "observed_wake")),
             ("wake_driver", ("command", "tmux", "webhook", "acp")),
             ("wire_format", ("openai", "anthropic", "gemini")),
+            ("transport", ("auto", "protocol", "cli")),
         ):
             require(key not in fields or fields[key] in choices, f"invalid {key}")
         for key in ("api_base", "wake_url"):
@@ -198,7 +206,19 @@ def validate_agents(agents):
             )
         if "timeout_sec" in spec:
             val = spec["timeout_sec"]
-            require(type(val) in (int, float) and math.isfinite(val) and val > 0, f"agents.{name}: invalid timeout_sec")
+            require(type(val) in (int, float) and math.isfinite(val) and val >= 0, f"agents.{name}: invalid timeout_sec")
+        if "idle_timeout_sec" in spec:
+            val = spec["idle_timeout_sec"]
+            require(type(val) in (int, float) and math.isfinite(val) and val >= 0, f"agents.{name}: invalid idle_timeout_sec")
+        if "transport" in spec:
+            require(spec["transport"] in ("auto", "protocol", "cli"), f"agents.{name}: invalid transport")
+        for key in ("max_tool_calls", "max_tokens", "max_turns"):
+            if key in spec:
+                val = spec[key]
+                require(type(val) is int and val > 0, f"agents.{name}: invalid {key}")
+        if "max_budget_usd" in spec:
+            val = spec["max_budget_usd"]
+            require(type(val) in (int, float) and math.isfinite(val) and val > 0, f"agents.{name}: invalid max_budget_usd")
         if "max_permission" in spec:
             require(spec["max_permission"] in PERMISSIONS, f"agents.{name}: invalid max_permission")
         if "description" in spec:

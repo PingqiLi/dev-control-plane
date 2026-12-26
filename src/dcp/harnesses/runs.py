@@ -18,6 +18,7 @@ from typing import Any, Iterator
 import uuid
 
 from ..core.errors import ValidationError
+from .stream_monitor import DEFAULT_PARTIAL_PREVIEW_CHARS, append_steer_message, inspect_run_events
 
 ISOLATION_MODES = ("none", "scratch", "worktree")
 TERMINAL_RUN_STATES = frozenset({"succeeded", "failed", "cancelled", "orphaned", "uncertain"})
@@ -354,14 +355,62 @@ def collect_worktree_summary(run_dir: Path, meta: dict[str, Any], *, write_patch
 
 def artifact_paths(run_dir: Path) -> dict[str, str | None]:
     resp = run_dir / "response.txt"
+    partial = run_dir / "partial_response.txt"
+    events = run_dir / "events.jsonl"
     diff = run_dir / "diff.patch"
     return {
         "run_dir": str(run_dir),
         "meta_file": str(run_dir / "meta.json"),
         "receipt_file": str(run_dir / "receipt.json"),
         "response_file": str(resp) if resp.is_file() else None,
+        "partial_response_file": str(partial) if partial.is_file() else None,
+        "events_file": str(events) if events.is_file() else None,
         "diff_file": str(diff) if diff.is_file() else None,
     }
+
+
+def _compact_progress(meta: dict[str, Any]) -> dict[str, Any] | None:
+    raw = meta.get("progress")
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "phase": raw.get("phase"),
+        "event_count": raw.get("event_count", 0),
+        "tool_calls": raw.get("tool_calls", 0),
+        "in_flight_tools": raw.get("in_flight_tools", 0),
+        "last_event_type": raw.get("last_event_type") or "",
+        "last_event_summary": raw.get("last_event_summary") or "",
+    }
+
+
+def _live_idle_seconds(meta: dict[str, Any], *, now: float | None = None) -> float | None:
+    if meta.get("state") != "running":
+        return None
+    ts = now if now is not None else time.time()
+    progress = meta.get("progress")
+    last_at = (
+        progress.get("last_activity_at")
+        if isinstance(progress, dict) and isinstance(progress.get("last_activity_at"), (int, float))
+        else meta.get("started_at") or meta.get("created_at")
+    )
+    if not isinstance(last_at, (int, float)):
+        return None
+    return round(max(0.0, ts - float(last_at)), 2)
+
+
+def _read_partial_preview(run_dir: Path, max_chars: int = DEFAULT_PARTIAL_PREVIEW_CHARS) -> str | None:
+    partial = run_dir / "partial_response.txt"
+    if not partial.is_file():
+        return None
+    try:
+        text = partial.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    if len(text) <= max_chars:
+        return text
+    return "..." + text[-max(1, max_chars - 3):]
 
 
 def apply_context_hygiene(
@@ -441,12 +490,23 @@ def finalize_run(run_dir: Path, receipt: dict[str, Any]) -> dict[str, Any]:
         response = receipt.get("response")
         if isinstance(response, str) and response:
             _atomic_write_text(run_dir / "response.txt", response)
+        if final_state == "succeeded":
+            try:
+                (run_dir / "partial_response.txt").unlink(missing_ok=True)
+            except OSError:
+                pass
         wt_summary = collect_worktree_summary(run_dir, current)
         now = time.time()
         final_receipt = dict(receipt)
         final_receipt["run_id"] = current.get("run_id") or run_dir.name
         final_receipt["state"] = final_state
         final_receipt["isolation"] = current.get("isolation", "none")
+        if not final_receipt.get("session_id") and current.get("session_id"):
+            final_receipt["session_id"] = current["session_id"]
+        if final_receipt.get("progress") is None and current.get("progress") is not None:
+            final_receipt["progress"] = current["progress"]
+        if "resumable" not in final_receipt or final_receipt["resumable"] is None:
+            final_receipt["resumable"] = bool(final_receipt.get("session_id")) and not bool(current.get("ephemeral"))
         if final_state == "cancelled" and not final_receipt.get("error_code"):
             final_receipt["ok"] = False
             final_receipt["error_code"] = "cancelled"
@@ -465,6 +525,11 @@ def finalize_run(run_dir: Path, receipt: dict[str, Any]) -> dict[str, Any]:
             "effort": final_receipt.get("effort") if final_receipt.get("effort") is not None else current.get("effort"),
             "target_source": final_receipt.get("target_source") or current.get("target_source"),
             "session_id": final_receipt.get("session_id") or current.get("session_id"),
+            "transport": final_receipt.get("transport") or current.get("transport"),
+            "capabilities": final_receipt.get("capabilities") or current.get("capabilities"),
+            "resumable": bool(final_receipt.get("resumable")),
+            "progress": final_receipt.get("progress") if final_receipt.get("progress") is not None else current.get("progress"),
+            "timeout_kind": final_receipt.get("timeout_kind"),
             "ok": bool(final_receipt.get("ok")),
             "error_code": final_receipt.get("error_code"),
             "error": final_receipt.get("error"),
@@ -645,6 +710,7 @@ def list_runs(
             continue
         if state and meta.get("state") != state:
             continue
+        now = time.time()
         entries.append(
             {
                 "run_id": meta["run_id"],
@@ -655,13 +721,23 @@ def list_runs(
                 "isolation": meta.get("isolation", "none"),
                 "workdir": meta.get("workdir"),
                 "session_id": meta.get("session_id"),
+                "transport": meta.get("transport"),
+                "resumable": bool(meta.get("session_id")) and not bool(meta.get("ephemeral")),
                 "parent_run_id": meta.get("parent_run_id"),
                 "permission": (meta.get("permission") or {}).get("effective"),
                 "pid": meta.get("pid"),
                 "pgid": meta.get("pgid"),
                 "created_at": meta.get("created_at"),
                 "finished_at": meta.get("finished_at"),
-                "elapsed_s": meta.get("elapsed_s"),
+                "elapsed_s": (
+                    meta.get("elapsed_s")
+                    if meta.get("elapsed_s") is not None
+                    else round(max(0.0, now - float(meta.get("started_at") or now)), 2)
+                    if meta.get("state") == "running"
+                    else None
+                ),
+                "idle_s": _live_idle_seconds(meta, now=now),
+                "progress": _compact_progress(meta),
                 "error_code": meta.get("error_code"),
                 "artifacts": artifact_paths(child),
             }
@@ -697,16 +773,26 @@ def wait_for_runs(
                 doc = receipt if receipt is not None else {**meta, "ok": meta.get("state") == "succeeded"}
                 completed.append(apply_context_hygiene(doc, max_response_chars=max_response_chars))
             else:
-                pending.append(
-                    {
-                        "run_id": rid,
-                        "state": meta.get("state"),
-                        "harness": meta.get("harness"),
-                        "model": meta.get("model"),
-                        "pid": meta.get("pid"),
-                        "started_at": meta.get("started_at"),
-                    }
-                )
+                now = time.time()
+                started_at = meta.get("started_at")
+                pending_entry: dict[str, Any] = {
+                    "run_id": rid,
+                    "state": meta.get("state"),
+                    "harness": meta.get("harness"),
+                    "model": meta.get("model"),
+                    "effort": meta.get("effort", ""),
+                    "pid": meta.get("pid"),
+                    "started_at": started_at,
+                    "elapsed_s": round(max(0.0, now - float(started_at)), 2) if isinstance(started_at, (int, float)) else None,
+                    "idle_s": _live_idle_seconds(meta, now=now),
+                    "session_id": meta.get("session_id"),
+                    "transport": meta.get("transport"),
+                    "capabilities": meta.get("capabilities"),
+                }
+                progress = _compact_progress(meta)
+                if progress is not None:
+                    pending_entry["progress"] = progress
+                pending.append(pending_entry)
         done = (bool(completed) if any_one else not pending)
         if done:
             any_uncertain = any(bool(item.get("uncertain")) or item.get("state") in ("uncertain", "orphaned") for item in completed)
@@ -748,12 +834,119 @@ def wait_for_runs(
         time.sleep(sleep_for)
 
 
+def inspect_run(
+    run_id: str,
+    *,
+    root: Path | None = None,
+    tail: int = 10,
+    include_partial: bool = False,
+    max_response_chars: int = DEFAULT_MAX_RESPONSE_CHARS,
+) -> dict[str, Any]:
+    """Return a strictly bounded liveness and tail-event inspection snapshot for one run."""
+    if tail < 0:
+        raise ValidationError("--tail must be non-negative")
+    if max_response_chars < 0:
+        raise ValidationError("--max-response-chars must be non-negative")
+    rid = validate_run_id(run_id)
+    rdir = run_dir_for(rid, root=root)
+    meta, receipt = reconcile_run(rdir)
+    now = time.time()
+    started_at = meta.get("started_at")
+    elapsed_s = (
+        meta.get("elapsed_s")
+        if meta.get("elapsed_s") is not None
+        else round(max(0.0, now - float(started_at)), 2)
+        if isinstance(started_at, (int, float))
+        else None
+    )
+    events, events_truncated = inspect_run_events(rdir, tail=tail)
+    session_id = meta.get("session_id") or (receipt or {}).get("session_id")
+    out: dict[str, Any] = {
+        "run_id": rid,
+        "state": meta.get("state"),
+        "harness": meta.get("harness"),
+        "model": meta.get("model"),
+        "effort": meta.get("effort", ""),
+        "isolation": meta.get("isolation", "none"),
+        "workdir": meta.get("workdir"),
+        "permission": (meta.get("permission") or {}).get("effective"),
+        "session_id": session_id,
+        "transport": meta.get("transport"),
+        "capabilities": meta.get("capabilities"),
+        "resumable": bool(session_id) and not bool(meta.get("ephemeral")),
+        "elapsed_s": elapsed_s,
+        "idle_s": _live_idle_seconds(meta, now=now),
+        "timeout_sec": meta.get("timeout_sec"),
+        "idle_timeout_sec": meta.get("idle_timeout_sec"),
+        "error_code": meta.get("error_code"),
+        "error": meta.get("error"),
+        "progress": _compact_progress(meta),
+        "recent_events": events,
+        "recent_events_truncated": events_truncated,
+        "artifacts": artifact_paths(rdir),
+    }
+    if include_partial:
+        partial_path = rdir / "partial_response.txt"
+        resp_path = rdir / "response.txt"
+        src = partial_path if partial_path.is_file() else (resp_path if resp_path.is_file() else None)
+        if src is not None:
+            raw = src.read_text(encoding="utf-8", errors="replace")
+            if max_response_chars > 0 and len(raw) > max_response_chars:
+                out["partial_response"] = raw[:max_response_chars] + f"\n... [truncated {len(raw) - max_response_chars} chars; full in {src}]"
+                out["partial_response_truncated"] = True
+            else:
+                out["partial_response"] = raw
+                out["partial_response_truncated"] = False
+        else:
+            out["partial_response"] = ""
+            out["partial_response_truncated"] = False
+    return out
+
+
+def steer_run(run_id: str, prompt: str, *, root: Path | None = None) -> dict[str, Any]:
+    """Queue a live mid-turn steer prompt for a running protocol-backed agent run."""
+    text = str(prompt or "").strip()
+    if not text:
+        raise ValidationError("steer prompt must not be empty")
+    rid = validate_run_id(run_id)
+    rdir = run_dir_for(rid, root=root)
+    meta, _ = reconcile_run(rdir)
+    if meta.get("state") != "running":
+        raise ValidationError(
+            f"run {rid} is in state {meta.get('state')!r}, not running; use `dcp agent call --resume {rid}` instead"
+        )
+    caps = meta.get("capabilities")
+    if isinstance(caps, dict) and caps.get("steer") is False:
+        transport = meta.get("transport") or "cli"
+        raise ValidationError(
+            f"run {rid} (transport={transport}) does not support live mid-turn steering; "
+            f"use `dcp agent cancel {rid}` followed by `dcp agent call --resume {rid}`"
+        )
+    entry = append_steer_message(rdir, text)
+    return {
+        "ok": True,
+        "run_id": rid,
+        "steer_id": entry["steer_id"],
+        "queued": True,
+        "transport": meta.get("transport"),
+        "session_id": meta.get("session_id"),
+    }
+
+
 def cancel_run(run_id: str, *, root: Path | None = None, grace_sec: float = 2.5) -> dict[str, Any]:
     rid = validate_run_id(run_id)
     rdir = run_dir_for(rid, root=root)
     meta, receipt = reconcile_run(rdir)
     if meta.get("state") in TERMINAL_RUN_STATES:
-        return {"run_id": rid, "state": meta["state"], "already_terminal": True, "signaled": False}
+        sid = meta.get("session_id") or (receipt or {}).get("session_id")
+        return {
+            "run_id": rid,
+            "state": meta["state"],
+            "already_terminal": True,
+            "signaled": False,
+            "session_id": sid,
+            "resumable": bool(sid) and not bool(meta.get("ephemeral")),
+        }
 
     pgid = meta.get("pgid")
     pid = meta.get("pid")
@@ -794,40 +987,51 @@ def cancel_run(run_id: str, *, root: Path | None = None, grace_sec: float = 2.5)
                 except (ProcessLookupError, PermissionError):
                     pass
 
-    settled = finalize_run(
-        rdir,
-        {
-            "ok": False,
-            "state": "cancelled",
-            "cancelled": True,
-            "harness": meta.get("harness"),
-            "model": meta.get("model"),
-            "effort": meta.get("effort", ""),
-            "target_source": meta.get("target_source"),
-            "profile": meta.get("profile"),
-            "workdir": meta.get("workdir"),
-            "sandbox": bool(meta.get("sandbox")),
-            "depth": meta.get("depth", 1),
-            "permission": meta.get("permission"),
-            "session_id": meta.get("session_id") or (receipt or {}).get("session_id"),
-            "response": "",
-            "structured_output": None,
-            "denied_actions": [],
-            "usage": None,
-            "elapsed_s": round(max(0.0, time.time() - float(meta.get("started_at") or time.time())), 2),
-            "exit_code": None,
-            "uncertain": False,
-            "error_code": "cancelled",
-            "error": "cancelled by user",
-        },
-    )
+    # If the background supervisor already flushed its own lossless receipt, preserve it without overwriting.
+    settled = read_receipt(rdir)
+    latest_meta = read_meta(rdir) or meta
+    if settled is None:
+        sid = latest_meta.get("session_id") or (receipt or {}).get("session_id")
+        settled = finalize_run(
+            rdir,
+            {
+                "ok": False,
+                "state": "cancelled",
+                "cancelled": True,
+                "harness": latest_meta.get("harness"),
+                "model": latest_meta.get("model"),
+                "effort": latest_meta.get("effort", ""),
+                "target_source": latest_meta.get("target_source"),
+                "profile": latest_meta.get("profile"),
+                "workdir": latest_meta.get("workdir"),
+                "sandbox": bool(latest_meta.get("sandbox")),
+                "depth": latest_meta.get("depth", 1),
+                "permission": latest_meta.get("permission"),
+                "session_id": sid,
+                "resumable": bool(sid) and not bool(latest_meta.get("ephemeral")),
+                "progress": latest_meta.get("progress"),
+                "partial_response_preview": _read_partial_preview(rdir),
+                "response": "",
+                "structured_output": None,
+                "denied_actions": [],
+                "usage": None,
+                "elapsed_s": round(max(0.0, time.time() - float(latest_meta.get("started_at") or time.time())), 2),
+                "exit_code": None,
+                "uncertain": False,
+                "error_code": "cancelled",
+                "error": "cancelled by user",
+            },
+        )
     actual_state = settled.get("state") or "cancelled"
+    final_sid = settled.get("session_id") or latest_meta.get("session_id")
     return {
         "run_id": rid,
         "state": actual_state,
         "already_terminal": actual_state != "cancelled",
         "signaled": signaled,
         "force_killed": killed,
+        "session_id": final_sid,
+        "resumable": bool(final_sid) and not bool(latest_meta.get("ephemeral")),
     }
 
 

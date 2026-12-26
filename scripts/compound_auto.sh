@@ -147,7 +147,7 @@ print(int(data["consecutive_failures"]), int(data["next_retry_at"]))
             return
         fi
     fi
-    status=$(dcp --config "$config" status --project "$project") || { failed status_failed; return 1; }
+    status=$(dcp --config "$config" status --project "$project" --raw) || { failed status_failed; return 1; }
     settings=$(python3 -c '
 import json, sys
 cfg = json.load(sys.stdin)["project"]["config"].get("compound") or {}

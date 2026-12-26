@@ -523,7 +523,7 @@ class TaskBoardViewsMixin:
     def _compute_rework_window_metrics(
         items: list[tuple[TaskRecord, int, int, bool, int]],
     ) -> dict[str, Any]:
-        reviewed = reviewed_first_pass = rejected = strict_expansions = 0
+        reviewed = reviewed_first_pass = rejected = strict_expansions = without_review = 0
         for task, reject_count, _, _, _ in items:
             ctx = task.context
             verdicts = _review_verdicts(ctx)
@@ -534,11 +534,13 @@ class TaskBoardViewsMixin:
                 rejected += 1
                 if has_reject_time and _expanded_paths_after_reject(ctx, first_reject_at):
                     strict_expansions += 1
-            elif "pass" in verdicts or (task.state == "done" and "needs_human" not in verdicts):
+            elif "pass" in verdicts and "needs_human" not in verdicts:
                 reviewed += 1
                 reviewed_first_pass += 1
             elif "needs_human" in verdicts:
                 reviewed += 1
+            elif task.state == "done":
+                without_review += 1
 
         # The original metrics use only tasks with a landed commit or a rejection counter.
         items = [item for item in items if item[1] or item[2]]
@@ -551,6 +553,7 @@ class TaskBoardViewsMixin:
         max_depth = max((depth for _, _, _, _, depth in items), default=0)
         return {
             "active_tasks": n,
+            "first_pass_basis": "no_recorded_rejection",
             "first_pass_count": first_pass,
             "first_pass_rate": round((first_pass / n) * 100.0, 1) if n else 0.0,
             "avg_reject_count": round(sum(rrc for _, rrc, _, _, _ in items) / n, 2) if n else 0.0,
@@ -564,8 +567,9 @@ class TaskBoardViewsMixin:
             "rework_path_expansion_rate": round((path_exp / reworked) * 100.0, 1) if reworked else 0.0,
             "max_rework_chain_depth": max_depth,
             "reviewed_tasks": reviewed,
+            "completed_without_review": without_review,
             "reviewed_first_pass_count": reviewed_first_pass,
-            "reviewed_first_pass_rate": round(100.0 * reviewed_first_pass / reviewed, 1) if reviewed else 0.0,
+            "reviewed_first_pass_rate": round(100.0 * reviewed_first_pass / reviewed, 1) if reviewed else None,
             "strict_post_reject_path_expansion_count": strict_expansions,
             "strict_post_reject_path_expansion_rate": round(100.0 * strict_expansions / rejected, 1) if rejected else 0.0,
         }

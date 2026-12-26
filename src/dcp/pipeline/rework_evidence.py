@@ -80,6 +80,9 @@ class Submission:
     result_at: float
     fingerprint: str
     outcome: str
+    state: str = ""
+    ci_mode: str | None = None
+    has_local_checks: bool = False
 
 
 @dataclass
@@ -233,8 +236,12 @@ class _History:
             outcome = "unclassified"
         if outcome in ("verification", "infrastructure", "review_rejected", "unclassified"):
             self.causes.add(outcome)
-        self.attempts.append(Submission(commit, row["created_at"], row["updated_at"],
-                                        str(review.get("fingerprint") or ""), outcome))
+        attestation = result.get("skip_ci_attestation")
+        checks = attestation.get("local_checks") if isinstance(attestation, dict) else None
+        self.attempts.append(Submission(
+            commit, row["created_at"], row["updated_at"], str(review.get("fingerprint") or ""), outcome,
+            row["state"], result.get("ci_mode"), isinstance(checks, list) and bool(checks),
+        ))
 
     def classify(self, diff, at):
         if diff.get("kind") != "defect_ref" or diff.get("cas_sha256"):

@@ -869,44 +869,42 @@ def test_large_batch_cascading_quota_failover_not_truncated_by_old_16_cap(
 
 def test_cli_hidden_quota_errors_in_long_stderr_or_zero_exit_json_trigger_failover(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import subprocess
+    import sys
+
     from dcp.executors.acceptance_reviewer import _run_reviewer_profile_impl, infer_task_author_family
+    from dcp.harnesses.builtins import compose
+    from dcp.harnesses.registry import HarnessRegistry
 
-    prof = ReviewerProfile("claude_opus_high", "agy", "claude-opus-5-5-high", "high", family="claude")
-
-    # 1. Non-zero exit with noisy 600-char stderr prefix and quota error in stdout
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *a, **kw: subprocess.CompletedProcess(
-            a[0],
-            1,
-            stdout='{"error":"Third-party quota reached. Resets in 12h"}',
-            stderr="warning: noisy banner\n" * 40,
-        ),
+    # Exercise the real subprocess boundary, without consulting local harness settings or PATH.
+    fake = tmp_path / "fake-agy"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import sys
+if sys.argv[-1].startswith("noisy"):
+    sys.stderr.write("warning: noisy banner\\n" * 40)
+    print('{"error":"Third-party quota reached. Resets in 12h"}')
+    sys.exit(1)
+print('{"status":"RESOURCE_EXHAUSTED","message":"You have hit your usage limit"}')
+""",
+        encoding="utf-8",
     )
-    r1 = _run_reviewer_profile_impl(prof, prompt="audit", workdir=tmp_path)
-    assert r1["ok"] is False
-    assert r1["error_info"]["category"] == "quota_exhausted"
-    assert is_reviewer_infra_error(r1) is True
-
-    # 2. Zero exit code returning JSON quota error envelope instead of verdict schema
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *a, **kw: subprocess.CompletedProcess(
-            a[0],
-            0,
-            stdout='{"status":"RESOURCE_EXHAUSTED","message":"You have hit your usage limit"}',
-            stderr="",
-        ),
+    fake.chmod(0o700)
+    registry = HarnessRegistry(load_builtins=False)
+    registry.register(compose("antigravity", {"binary": str(fake)}))
+    prof = ReviewerProfile(
+        "claude_opus_high", "agy", "claude-opus-5-5-high", "high",
+        family="claude", binary=str(fake), registry=registry,
     )
-    r2 = _run_reviewer_profile_impl(prof, prompt="audit", workdir=tmp_path)
-    assert r2["ok"] is False
-    assert r2["error_info"]["category"] == "quota_exhausted"
-    assert is_reviewer_infra_error(r2) is True
+    for prompt, marker in (
+        ("noisy stderr with nonzero exit", "noisy banner"),
+        ("quota envelope with zero exit", "RESOURCE_EXHAUSTED"),
+    ):
+        result = _run_reviewer_profile_impl(prof, prompt=prompt, workdir=tmp_path)
+        assert result["ok"] is False and marker in result["error"]
+        assert result["error_info"]["category"] == "quota_exhausted"
+        assert is_reviewer_infra_error(result) is True
 
     # 3. Auth/model/overloaded patterns classify as infra failover eligible
     for raw_err, expected_cat in (

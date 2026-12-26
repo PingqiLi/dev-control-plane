@@ -431,20 +431,37 @@ def evaluate_conditional_link(
     }
 
 
+def resolve_dependency_targets(conn: Any, project_id: str, deps: Sequence[str]) -> dict[str, str]:
+    """Resolve by original ID so distinct aliases of one task keep their own edges."""
+    if not deps:
+        return {}
+    rows = conn.execute(
+        "SELECT t.task_id, a.value AS alias, 'gh-' || json_extract(t.context_json, '$.issue_number') AS issue_ref "
+        "FROM tasks t "
+        "LEFT JOIN json_each(t.context_json, '$.legacy_task_ids') a WHERE t.project_id = ?1 "
+        "AND (t.task_id IN (SELECT value FROM json_each(?2)) OR a.value IN (SELECT value FROM json_each(?2)) "
+        "OR issue_ref IN (SELECT value FROM json_each(?2)))",
+        (project_id, canonical_text(list(deps))),
+    )
+    existing = set()
+    aliases = {}
+    for row in rows:
+        existing.add(row["task_id"])
+        if row["issue_ref"]:
+            aliases[row["issue_ref"]] = row["task_id"]
+        aliases[row["alias"]] = row["task_id"]
+    return {dep: dep if dep in existing else aliases.get(dep, dep) for dep in deps}
+
+
 def resolve_dependency_link_aliases(
     conn: Any,
     project_id: str,
     task_id: str,
     links: tuple[dict[str, Any], ...],
-    resolve_ids: Callable[[Any, str, str, tuple[str, ...]], tuple[str, ...]],
 ) -> tuple[dict[str, Any], ...]:
-    """Resolve legacy task ID aliases on typed `dependency_links` targets."""
-    if not links:
-        return ()
-    raw_targets = tuple(dict.fromkeys(str(link["task_id"]) for link in links))
-    resolved_targets = resolve_ids(conn, project_id, task_id, raw_targets)
-    mapping = dict(zip(raw_targets, resolved_targets, strict=False))
-    remapped = [{**link, "task_id": mapping.get(link["task_id"], link["task_id"])} for link in links]
+    """Canonicalize link targets before deduplicating equivalent edges."""
+    targets = resolve_dependency_targets(conn, project_id, [link["task_id"] for link in links])
+    remapped = [{**link, "task_id": targets[link["task_id"]]} for link in links]
     return normalize_dependency_links(remapped, self_task_id=task_id)
 
 
@@ -497,36 +514,58 @@ def has_hard_dependency_cycle(
     return False
 
 
+def _start_conditions(ctx: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    return [link for link in get_dependency_links(ctx)
+            if link["kind"] == "conditional" and link.get("gate_phase") == "start"]
+
+
+def load_start_dependency_states(
+    conn: Any,
+    project_id: str,
+    plans: Iterable[tuple[tuple[str, ...], Mapping[str, Any] | None]],
+) -> dict[str, str]:
+    """Fetch only the referenced targets in one query, even for a whole ready queue."""
+    needed: set[str] = set()
+    for deps, ctx in plans:
+        needed.update(deps)
+        needed.update(link["task_id"] for link in _start_conditions(ctx))
+    if not needed:
+        return {}
+    return dict(conn.execute(
+        "SELECT task_id, state FROM tasks WHERE project_id = ? AND task_id IN (SELECT value FROM json_each(?))",
+        (project_id, canonical_text(sorted(needed))),
+    ))
+
+
+def start_dependencies_satisfied_in_snapshot(
+    states: Mapping[str, str],
+    deps: tuple[str, ...],
+    ctx: Mapping[str, Any] | None,
+) -> bool:
+    """Apply the same start gates to a queue snapshot and an individual task."""
+    if any(states.get(dep) != "done" for dep in deps):
+        return False
+    task = {"context": ctx or {}}
+    return not any(
+        evaluate_conditional_link(link, task, states.get(link["task_id"]), phase="start")["blocking"]
+        for link in _start_conditions(ctx)
+    )
+
+
 def start_dependencies_satisfied(
     conn: Any,
     project_id: str,
     deps: tuple[str, ...],
     ctx: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Check whether all `start` (`depends_on`) and active `start`-phase `conditional` links are satisfied."""
-    links = get_dependency_links(ctx)
-    start_conds = [lnk for lnk in links if lnk["kind"] == "conditional" and lnk.get("gate_phase") == "start"]
-    if not deps and not start_conds:
-        return True
-    needed = sorted({*deps, *(lnk["task_id"] for lnk in start_conds)})
-    placeholders = ",".join("?" for _ in needed)
-    states = {
-        str(row["task_id"]): str(row["state"])
-        for row in conn.execute(
-            f"SELECT task_id, state FROM tasks WHERE project_id = ? AND task_id IN ({placeholders})",
-            [project_id, *needed],
-        ).fetchall()
-    }
-    if any(states.get(dep) != "done" for dep in deps):
-        return False
-    if not start_conds:
-        return True
-    pseudo_task = {"context": ctx or {}}
-    for lnk in start_conds:
-        ev = evaluate_conditional_link(lnk, pseudo_task, states.get(lnk["task_id"]), phase="start")
-        if ev["blocking"]:
-            return False
-    return True
+    """Check live start prerequisites inside the caller's transaction."""
+    states = load_start_dependency_states(conn, project_id, [(deps, ctx)])
+    return start_dependencies_satisfied_in_snapshot(states, deps, ctx)
+
+
+def dependency_start_state(conn: Any, project_id: str, deps: tuple[str, ...], ctx: Mapping[str, Any]) -> str:
+    """Choose the scheduling state when creating or returning a task to the queue."""
+    return "ready" if start_dependencies_satisfied(conn, project_id, deps, ctx) else "pending"
 
 
 def evaluate_completion_dependencies(

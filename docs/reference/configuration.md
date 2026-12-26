@@ -11,7 +11,7 @@ Register a TOML or JSON manifest. Start from the [generic multi-lane template](.
 | `[[task_display_prefixes]]` | Map a category `label` to an ID `prefix`. Agents discover configured labels through the live guide. |
 | `[tasks]`, `protected_paths` | Path planning, claim reservations and automatic expansion. Declare protected repository paths as a top-level list. |
 | `[verify]` | Pick `executor`, canonical `repo_path`, optional cache key, image and runtime profile. Use `strategy = "commands"` or `"python_monorepo"`. |
-| `[[verify.commands]]` | Give each command a unique name and argv array in `cmd`. Optional controls include `cwd`, `paths`, stage, timeout, per-lane image and services. [Docker and PostgreSQL](../../examples/docker-postgres/project.toml) |
+| `[[verify.commands]]` | Give each command a unique name and argv array in `cmd`. Optional controls include `cwd`, `paths`, stage, timeout, per-lane image and services. For `local_sandbox`, set `env.TMPDIR` to an existing absolute directory to choose a scratch volume. Each command receives a fresh private child that is removed on exit. By default scratch stays inside the disposable job workspace. [Docker and PostgreSQL](../../examples/docker-postgres/project.toml) |
 | `[merge]` | Target branch, merge strategy, auto-merge and local-only delivery. Migration prefixes select Alembic validation and locks. Other serialized prefixes can protect shared infrastructure. |
 | `[review]` | Select merge review mode. Nested `[review.pre_land]`, `[review.post_land]` and `[review.signoff]` own candidate routing, independent settlement and human signoff. [Acceptance](../concepts/acceptance.md) |
 | `[goal_catalog]` | Set `repo_relpath` for the protected, Git-versioned catalog. Awards require separate evidence. |

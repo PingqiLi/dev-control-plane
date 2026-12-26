@@ -1,6 +1,12 @@
 # Rework timing and quality
 
-Run `dcp task progress` in the project and inspect `rework_metrics.flow_7d`. The same projection is available from the project progress API. Existing `all_time` and `last_7d` counters keep their previous task-level definitions. The additional historical reads run only for an explicit progress request.
+Run `dcp task progress` in the project and inspect `rework_metrics.flow_7d`. The same projection is available from the project progress API. The `all_time` and `last_7d` counters are task-level summaries. The additional historical reads run only for an explicit progress request.
+
+## Distinguish review and delivery
+
+- `reviewed_tasks` requires an observed review verdict or rejection evidence. `reviewed_first_pass_rate` is a percentage and is null when nothing was reviewed. `completed_without_review` counts completed tasks lacking that evidence. The legacy `first_pass_rate` measures absence of recorded rejections among tasks with commits or rejections.
+- `flow_7d.delivery` tracks tasks first submitted during the last seven days. `first_attempt_success_rate` is a fraction over first attempts with a success or failure, including authorized exceptions. `incomplete_tasks` counts excluded histories. `verified`, `authorized_skips` and `unknown_ci_mode` classify successful submissions. `skips_without_local_checks` counts exceptions that have no local check entries.
+- The default retention policy keeps successes for 14 days and failures for 30. Compare like time windows. Workflow status and the most recent observed test outcome are separate in `dcp failures list --format markdown`.
 
 ## Record when the fix is ready
 

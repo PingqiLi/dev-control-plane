@@ -449,6 +449,7 @@ def _build_end_state_gap(
     optional_items: Sequence[dict[str, Any]],
     tasks_by_id: Mapping[str, TaskRecord],
     alignments: Mapping[str, Mapping[str, Any]],
+    catalog_unavailable: bool,
     diag: Mapping[str, Any],
 ) -> dict[str, Any]:
     closure = diag["closure"]
@@ -502,6 +503,7 @@ def _build_end_state_gap(
         (bool(open_hard), "open_hard_tasks"),
         (bool(awaiting_items), "awaiting_formal_acceptance"),
         (bool(pending_signoffs), "pending_human_signoff"),
+        (catalog_unavailable, "goal_catalog_unavailable"),
         (bool(unaccepted_goal_items), "unaccepted_goal_catalog_items"),
         (bool(unsat_acc), "unsatisfied_acceptance_dependencies"),
         (bool(unsat_cond), "unsatisfied_conditional_dependencies"),
@@ -607,6 +609,7 @@ def _build_goal_view(
     endpoints: Mapping[tuple[str, str], dict[str, Any]],
     contention: Mapping[str, list[dict[str, Any]]],
     alignments: Mapping[str, Mapping[str, Any]],
+    catalog_unavailable: bool,
     shadow_compare: bool,
     legacy_board_fallback: bool,
     now: float,
@@ -741,6 +744,7 @@ def _build_goal_view(
             optional_items=optional_items,
             tasks_by_id=tasks_by_id,
             alignments=alignments,
+            catalog_unavailable=catalog_unavailable,
             diag=diag,
         ),
         "diagnostics": format_goal_diagnostics(diag),
@@ -779,13 +783,16 @@ def compute_goal_orchestration(
     contention = _path_contention_for_ready(project, tasks_by_id, leases, ts)
 
     alignments: dict[str, dict[str, Any]] = {}
-    if tasks and isinstance(project.spec.config, dict) and project.spec.config.get("goal_catalog"):
+    catalog_unavailable = False
+    if tasks and "goal_catalog" in project.spec.config:
         try:
             catalog = load_project_goal_catalog(project.spec)
             if catalog is not None:
                 alignments = compute_goal_alignment(catalog, tasks)["task_alignment"]
+            else:
+                catalog_unavailable = True
         except ValidationError:
-            alignments = {}
+            catalog_unavailable = True
 
     configured = parse_milestone_views(project.spec.config)
     legacy_fallback = False
@@ -831,6 +838,7 @@ def compute_goal_orchestration(
             endpoints=endpoints,
             contention=contention,
             alignments=alignments,
+            catalog_unavailable=catalog_unavailable,
             shadow_compare=shadow_compare,
             legacy_board_fallback=legacy_fallback,
             now=ts,

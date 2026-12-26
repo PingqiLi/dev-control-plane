@@ -1280,7 +1280,7 @@ def classify_monorepo_changes(
         p.endswith(".md") or (bool(preset.docs_prefixes) and p.startswith(preset.docs_prefixes))
         for p in changed_files
     )
-    if docs_only:
+    if docs_only and not (mandatory_unit or mandatory_integ):
         return SelectionPlan(
             lanes=("governance",) if has_governance else (),
             targeted_tests=(),
@@ -1296,7 +1296,7 @@ def classify_monorepo_changes(
     frontend_only = bool(eff_frontend_prefixes) and all(
         p.startswith(eff_frontend_prefixes) for p in changed_files
     )
-    if frontend_only:
+    if frontend_only and not (mandatory_unit or mandatory_integ):
         return SelectionPlan(
             lanes=("frontend", "governance") if has_governance else ("frontend",),
             targeted_tests=(),

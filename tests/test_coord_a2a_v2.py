@@ -228,7 +228,9 @@ def test_consumer_model_subscription_idempotency_and_hop_cap(app, monkeypatch, c
     def enqueue(mid, target_model, kind="review_request", **kwargs):
         return store.send_message("demo", target_harness="peer", target_thread="u", from_thread="v", from_harness="peer",
                                   target_model=target_model, message_id=mid, body="question", kind=kind, **kwargs)
-    enqueue("match", "m1")
+    question = "a" * 8192 + "important ending"
+    store.send_message("demo", target_harness="peer", target_thread="u", from_thread="v", from_harness="peer",
+                       target_model="m1", message_id="match", body=question, subject="Complete review", kind="review_request")
     enqueue("wrong-model", "m2")
     enqueue("wrong-kind", "m1", kind="note")
     enqueue("wrong-host", "m1", target_host_id="away")
@@ -237,6 +239,9 @@ def test_consumer_model_subscription_idempotency_and_hop_cap(app, monkeypatch, c
     receipt = cli(*opts)
     assert receipt["message_id"] == "match"
     assert calls[0]["mode"] == "readonly" and calls[0]["timeout_sec"] == 60 and calls[0]["model"] == "m1"
+    assert json.loads(calls[0]["prompt"].splitlines()[1]) == {
+        "kind": "review_request", "subject": "Complete review", "body": question,
+    }
     assert store.read_message("demo", "match")["state"] == "acked"
     reply = store.read_message("demo", receipt["reply_id"])
     assert json.loads(reply["body"]) == {"answer": "reviewed"}

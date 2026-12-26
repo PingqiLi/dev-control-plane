@@ -42,6 +42,7 @@ from ..harnesses.runs import (
     create_run_record,
     finalize_run,
     gc_runs,
+    inspect_run,
     list_runs,
     new_run_id,
     prepare_isolation,
@@ -49,9 +50,11 @@ from ..harnesses.runs import (
     reconcile_run,
     run_dir_for,
     spawn_background_worker,
+    steer_run,
     update_meta,
     wait_for_runs,
 )
+from ..harnesses.stream_monitor import resolve_agent_timeouts
 from .errors import emit_error
 
 
@@ -89,7 +92,37 @@ def register(sub) -> None:
     call.add_argument("--resume", metavar="RUN_ID",
                       help="resume a prior dcp agent run by run_id (inherits harness, model, workdir and session)")
     call.add_argument("--session", help="existing raw subagent session or conversation ID to resume")
-    call.add_argument("--timeout", type=int, metavar="SEC", help="timeout in seconds")
+    call.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SEC",
+        help="wall-clock safety cap in seconds (positive; default scales with effort)",
+    )
+    call.add_argument(
+        "--no-wall-timeout",
+        action="store_true",
+        help="disable wall-clock safety cap and rely on --idle-timeout liveness + manual cancel",
+    )
+    call.add_argument(
+        "--idle-timeout",
+        type=float,
+        metavar="SEC",
+        help="liveness/inactivity timeout in seconds without new stream events (0 disables; default scales with effort)",
+    )
+    call.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="opt out of session persistence (disables --resume on the resulting run)",
+    )
+    call.add_argument(
+        "--transport",
+        choices=("auto", "protocol", "cli"),
+        help="transport mode: auto (native protocol when available, CLI fallback), protocol (require native), or cli",
+    )
+    call.add_argument("--max-tool-calls", type=int, metavar="N", help="semantic budget cap on tool calls before graceful interrupt")
+    call.add_argument("--max-tokens", type=int, metavar="N", help="semantic budget cap on total tokens before graceful interrupt")
+    call.add_argument("--max-turns", type=int, metavar="N", help="turn budget cap (forwarded to harnesses supporting --max-turns)")
+    call.add_argument("--max-budget-usd", type=float, metavar="USD", help="dollar budget cap (forwarded to harnesses supporting --max-budget-usd)")
     call.add_argument("--json-schema", type=Path, metavar="PATH", help="JSON schema file for structured output")
     call.add_argument("--dry-run", action="store_true", help="resolve caller, target, permission and argv without launching")
     call.add_argument(
@@ -118,6 +151,18 @@ def register(sub) -> None:
     runs_p = actions.add_parser("runs", help="list active and recent local agent runs with reconciled state")
     runs_p.add_argument("--state", choices=RUN_STATES, help="filter runs by state")
     runs_p.add_argument("--limit", type=int, default=20, help="maximum runs to return (default: 20)")
+
+    inspect_p = actions.add_parser("inspect", help="inspect bounded liveness, progress and recent events for one run")
+    inspect_p.add_argument("run_id", metavar="RUN_ID")
+    inspect_p.add_argument("--tail", type=int, default=10, help="recent event summaries to return (default: 10)")
+    inspect_p.add_argument("--include-partial", action="store_true", help="include bounded partial/final response preview")
+    inspect_p.add_argument("--max-response-chars", type=int, default=DEFAULT_MAX_RESPONSE_CHARS, metavar="N")
+
+    steer_p = actions.add_parser("steer", help="send a live mid-turn steering/wrap-up prompt to a running protocol-backed run")
+    steer_p.add_argument("run_id", metavar="RUN_ID")
+    steer_src = steer_p.add_mutually_exclusive_group(required=True)
+    steer_src.add_argument("--prompt")
+    steer_src.add_argument("--prompt-file", type=Path, metavar="PATH")
 
     cancel_p = actions.add_parser("cancel", help="terminate one or more running background runs by process group")
     cancel_p.add_argument("run_ids", nargs="*", metavar="RUN_ID")
@@ -222,6 +267,18 @@ def _prepare_call_plan(args, registry, caller):
         or args.timeout <= 0
     ):
         raise ValidationError("--timeout must be a positive finite number")
+    no_wall_timeout = bool(getattr(args, "no_wall_timeout", False))
+    idle_timeout_arg = getattr(args, "idle_timeout", None)
+    if idle_timeout_arg is not None and (
+        isinstance(idle_timeout_arg, bool)
+        or not isinstance(idle_timeout_arg, (int, float))
+        or not math.isfinite(idle_timeout_arg)
+        or idle_timeout_arg < 0
+    ):
+        raise ValidationError("--idle-timeout must be a non-negative finite number")
+    ephemeral = bool(getattr(args, "ephemeral", False))
+    if ephemeral and (args.resume or args.session):
+        raise ValidationError("--ephemeral cannot be combined with --resume or --session")
     schema = None
     if args.json_schema is not None:
         if isinstance(args.json_schema, dict):
@@ -296,7 +353,56 @@ def _prepare_call_plan(args, registry, caller):
         harness=target.harness,
         max_depth=max_depth,
     )
-    timeout_sec = args.timeout if args.timeout is not None else target.timeout_sec
+    try:
+        timeout_sec, idle_timeout_sec = resolve_agent_timeouts(
+            effort=target.effort,
+            explicit_timeout=args.timeout,
+            explicit_idle_timeout=idle_timeout_arg,
+            no_wall_timeout=no_wall_timeout,
+            configured_timeout=target.timeout_sec,
+            configured_idle_timeout=target.idle_timeout_sec,
+        )
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    transport = getattr(args, "transport", None) or target.transport or "auto"
+    if transport not in ("auto", "protocol", "cli"):
+        raise ValidationError(f"invalid --transport: {transport!r}")
+    max_tool_calls = getattr(args, "max_tool_calls", None)
+    if max_tool_calls is None:
+        max_tool_calls = target.max_tool_calls
+    max_tokens = getattr(args, "max_tokens", None)
+    if max_tokens is None:
+        max_tokens = target.max_tokens
+    max_turns = getattr(args, "max_turns", None)
+    if max_turns is None:
+        max_turns = target.max_turns
+    max_budget_usd = getattr(args, "max_budget_usd", None)
+    if max_budget_usd is None:
+        max_budget_usd = target.max_budget_usd
+    for label, val in (("--max-tool-calls", max_tool_calls), ("--max-tokens", max_tokens), ("--max-turns", max_turns)):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
+            raise ValidationError(f"{label} must be a positive integer")
+    if max_budget_usd is not None and (
+        isinstance(max_budget_usd, bool)
+        or not isinstance(max_budget_usd, (int, float))
+        or not math.isfinite(max_budget_usd)
+        or max_budget_usd <= 0
+    ):
+        raise ValidationError("--max-budget-usd must be a positive finite number")
+    if timeout_sec is None:
+        host = registry.resolve(target.harness)
+        supports_fn = getattr(host.headless_run, "supports_streaming", None)
+        supported = False
+        if callable(supports_fn):
+            try:
+                supported = bool(supports_fn(grant.effective_permission, stream_events=True, transport=transport))
+            except TypeError:
+                supported = bool(supports_fn(grant.effective_permission, stream_events=True))
+        if not supported:
+            raise ValidationError(
+                f"{target.harness} ({grant.effective_permission}, transport={transport}) does not support live streaming heartbeats yet; "
+                "pass an explicit --timeout <SEC> instead of --no-wall-timeout"
+            )
     return {
         "prompt": prompt,
         "schema": schema,
@@ -306,7 +412,14 @@ def _prepare_call_plan(args, registry, caller):
         "resumed": resumed,
         "resume_session_id": resume_session_id,
         "sandbox": sandbox,
+        "ephemeral": ephemeral,
+        "transport": transport,
         "timeout_sec": timeout_sec,
+        "idle_timeout_sec": idle_timeout_sec,
+        "max_tool_calls": max_tool_calls,
+        "max_tokens": max_tokens,
+        "max_turns": max_turns,
+        "max_budget_usd": float(max_budget_usd) if max_budget_usd is not None else None,
         "extra_env": _child_env(caller, grant),
     }
 
@@ -338,6 +451,10 @@ def _create_prepared_run(plan: dict[str, Any], args, caller) -> tuple[str, Path,
         "target_source": target.source,
         "profile": target.profile_name,
         "sandbox": plan["sandbox"],
+        "ephemeral": plan["ephemeral"],
+        "requested_transport": plan["transport"],
+        "timeout_sec": plan["timeout_sec"],
+        "idle_timeout_sec": plan["idle_timeout_sec"],
         "depth": caller.depth + 1,
         "permission": _permission_doc(grant),
         "parent_run_id": resumed["parent_run_id"] if resumed else None,
@@ -346,7 +463,14 @@ def _create_prepared_run(plan: dict[str, Any], args, caller) -> tuple[str, Path,
     request_spec = {
         "prompt": plan["prompt"],
         "json_schema": plan["schema"],
-        "timeout_sec": plan["timeout_sec"],
+        "timeout_sec": 0 if plan["timeout_sec"] is None else plan["timeout_sec"],
+        "idle_timeout_sec": plan["idle_timeout_sec"],
+        "ephemeral": plan["ephemeral"],
+        "transport": plan["transport"],
+        "max_tool_calls": plan["max_tool_calls"],
+        "max_tokens": plan["max_tokens"],
+        "max_turns": plan["max_turns"],
+        "max_budget_usd": plan["max_budget_usd"],
         "allow_fallback": bool(args.allow_fallback),
         "fallbacks": list(target.fallbacks),
         "clamp_permission": bool(args.clamp_permission),
@@ -426,11 +550,19 @@ def _run_call(args, registry, emit) -> int:
             effort=target.effort,
             session_id=plan["resume_session_id"],
             force_sandbox=plan["sandbox"],
-            timeout_sec=plan["timeout_sec"],
+            timeout_sec=0 if plan["timeout_sec"] is None else plan["timeout_sec"],
+            idle_timeout_sec=plan["idle_timeout_sec"],
             json_schema=plan["schema"],
             ceiling_override=grant.ceiling,
             disable_dcp_config=True,
             extra_env=plan["extra_env"],
+            persist_session=not plan["ephemeral"],
+            stream_events=True,
+            transport=plan["transport"],
+            max_tool_calls=plan["max_tool_calls"],
+            max_tokens=plan["max_tokens"],
+            max_turns=plan["max_turns"],
+            max_budget_usd=plan["max_budget_usd"],
             dry_run=True,
         )
         preview = {
@@ -444,6 +576,11 @@ def _run_call(args, registry, emit) -> int:
             "isolation": plan["resumed"]["isolation"] if plan["resumed"] else args.isolation,
             "workdir": str(plan["base_workdir"]),
             "sandbox": plan["sandbox"],
+            "ephemeral": plan["ephemeral"],
+            "transport": raw.get("transport") or plan["transport"],
+            "capabilities": raw.get("capabilities"),
+            "timeout_sec": plan["timeout_sec"],
+            "idle_timeout_sec": plan["idle_timeout_sec"],
             "depth": caller.depth + 1,
             "permission": _permission_doc(grant),
             "session_id": plan["resume_session_id"] or None,
@@ -480,6 +617,9 @@ def _run_call(args, registry, emit) -> int:
                 "isolation": meta["isolation"],
                 "workdir": meta["workdir"],
                 "sandbox": meta["sandbox"],
+                "ephemeral": meta.get("ephemeral", False),
+                "timeout_sec": meta.get("timeout_sec"),
+                "idle_timeout_sec": meta.get("idle_timeout_sec"),
                 "depth": meta["depth"],
                 "permission": meta["permission"],
                 "parent_run_id": meta.get("parent_run_id"),
@@ -579,6 +719,14 @@ def _batch_item_args(item: dict[str, Any], default_max_chars: int) -> SimpleName
         resume=item.get("resume"),
         session=item.get("session"),
         timeout=item.get("timeout"),
+        no_wall_timeout=bool(item.get("no_wall_timeout", False)),
+        idle_timeout=item.get("idle_timeout"),
+        ephemeral=bool(item.get("ephemeral", False)),
+        transport=item.get("transport"),
+        max_tool_calls=item.get("max_tool_calls"),
+        max_tokens=item.get("max_tokens"),
+        max_turns=item.get("max_turns"),
+        max_budget_usd=item.get("max_budget_usd"),
         json_schema=item.get("json_schema"),
         dry_run=False,
         max_response_chars=raw_max_chars,
@@ -753,6 +901,18 @@ def run(args, emit) -> int:
         return _run_wait(args, emit)
     if args.action == "runs":
         return emit({"runs": list_runs(state=args.state, limit=args.limit)})
+    if args.action == "inspect":
+        return emit(
+            inspect_run(
+                args.run_id,
+                tail=args.tail,
+                include_partial=args.include_partial,
+                max_response_chars=args.max_response_chars,
+            )
+        )
+    if args.action == "steer":
+        prompt = args.prompt if args.prompt_file is None else args.prompt_file.expanduser().read_text(encoding="utf-8")
+        return emit(steer_run(args.run_id, prompt))
     if args.action == "cancel":
         return _run_cancel(args, emit)
     if args.action == "gc":

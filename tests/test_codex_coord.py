@@ -506,22 +506,30 @@ def test_queue_owned_receipt_suppresses_pre_stop_and_recovers_after_removal(desk
 def test_human_turn_grace_defers_for_followup_while_idle_and_dcp_turns_wake_immediately(
     desktop, monkeypatch
 ):
-    import threading
+    from types import SimpleNamespace
 
     app, runner, home = desktop
     monkeypatch.setattr(codex_coord, "_HUMAN_TURN_GRACE_SECONDS", 0.30)
     monkeypatch.setattr(codex_coord, "_HUMAN_GRACE_POLL_SECONDS", 0.02)
     sleep_calls: list[float] = []
-    real_sleep = codex_coord.time.sleep
+    now = time.time()
+    elapsed = 0.0
+    follow_up = False
 
-    def spy_sleep(seconds: float) -> None:
+    def advance(seconds: float) -> None:
+        nonlocal elapsed, follow_up
         sleep_calls.append(seconds)
-        real_sleep(seconds)
+        elapsed += seconds
+        if follow_up and elapsed >= 0.05:
+            follow_up = False
+            _write_rich_turn(home, THREAD, 4, "inProgress", completed_at=None, user_text=None)
 
-    monkeypatch.setattr(codex_coord.time, "sleep", spy_sleep)
+    # Advance only the coordinator's clock. Filesystem and scheduler latency must not consume the grace.
+    clock = SimpleNamespace(time=lambda: now + elapsed, monotonic=lambda: elapsed, sleep=advance)
+    monkeypatch.setattr(codex_coord, "time", clock)
 
     # 1. Idle >= grace window: wakes immediately with zero grace sleep.
-    _write_rich_turn(home, THREAD, 1, "completed", completed_at=int(time.time()) - 60, user_text="old human turn")
+    _write_rich_turn(home, THREAD, 1, "completed", completed_at=int(clock.time()) - 60, user_text="old human turn")
     app.coordination.send_message("demo", target_task_id="T-1", body="idle wake", message_id="m-idle")
     assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
     assert sleep_calls == []
@@ -532,34 +540,29 @@ def test_human_turn_grace_defers_for_followup_while_idle_and_dcp_turns_wake_imme
         "DCP coordination notice for T-1. Read the message with:\n"
         "dcp msg read --project demo --id m-prev --ack"
     )
-    _write_rich_turn(home, THREAD, 2, "completed", completed_at=time.time(), user_text=dcp_prompt, item_id="item-dcp")
+    _write_rich_turn(home, THREAD, 2, "completed", completed_at=clock.time(), user_text=dcp_prompt, item_id="item-dcp")
     app.coordination.send_message("demo", target_task_id="T-1", body="agent ping", message_id="m-agent")
     assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
     assert sleep_calls == []
     assert len((home.parent / "calls").read_text().splitlines()) == 2
 
     # 3. Recently completed human turn + user sends follow-up during grace -> seamlessly routes to hook_only.
-    _write_rich_turn(home, THREAD, 3, "completed", completed_at=time.time(), user_text="continue?", item_id="item-h1")
+    _write_rich_turn(home, THREAD, 3, "completed", completed_at=clock.time(), user_text="continue?", item_id="item-h1")
 
-    def user_starts_turn():
-        real_sleep(0.05)
-        _write_rich_turn(home, THREAD, 4, "inProgress", completed_at=None, user_text=None)
-
-    starter = threading.Thread(target=user_starts_turn, daemon=True)
-    starter.start()
+    follow_up = True
     app.coordination.send_message("demo", target_task_id="T-1", body="during grace", message_id="m-grace-hit")
     assert runner.run_once()["results"][0]["outcome"] == "hook_only"
-    starter.join(timeout=2)
-    assert len(sleep_calls) >= 1
+    assert 0.05 <= elapsed < 0.30
     assert len((home.parent / "calls").read_text().splitlines()) == 2  # queue NOT called!
 
     # 4. Recently completed human turn + user does NOT reply -> wakes automatically once grace expires.
     sleep_calls.clear()
-    _write_rich_turn(home, THREAD, 5, "completed", completed_at=time.time(), user_text="walked away", item_id="item-h2")
-    t0 = time.monotonic()
+    _write_rich_turn(home, THREAD, 5, "completed", completed_at=clock.time(), user_text="walked away", item_id="item-h2")
+    t0 = clock.monotonic()
     app.coordination.send_message("demo", target_task_id="T-1", body="after grace", message_id="m-grace-miss")
     assert runner.run_once()["results"][0]["outcome"] == "start_unconfirmed"
-    assert sum(sleep_calls) >= 0.20 and time.monotonic() - t0 >= 0.20
+    assert sum(sleep_calls) == pytest.approx(0.30)
+    assert clock.monotonic() - t0 == pytest.approx(0.30)
     assert len((home.parent / "calls").read_text().splitlines()) == 3
 
     # 5. Rollout fallback (without thread_history DB) ignores bootstrap AGENTS.md and classifies real user prompt.

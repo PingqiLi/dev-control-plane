@@ -24,6 +24,9 @@ class HarnessRegistry:
         self.explicit_ceilings: dict[str, str] = {}
         self.harness_models: dict[str, tuple[str, ...]] = {}
         self.harness_priorities: dict[str, int] = {}
+        self.harness_timeouts: dict[str, float] = {}
+        self.harness_idle_timeouts: dict[str, float] = {}
+        self.harness_transports: dict[str, str] = {}
         if load_builtins:
             specs, self.local_reviewers, self.local_agents = declarations_with_agents(config)
             self.configured_names = set(specs)
@@ -34,6 +37,12 @@ class HarnessRegistry:
                     self.harness_models[name] = tuple(spec["models"])
                 if "priority" in spec:
                     self.harness_priorities[name] = spec["priority"]
+                if "timeout_sec" in spec:
+                    self.harness_timeouts[name] = float(spec["timeout_sec"])
+                if "idle_timeout_sec" in spec:
+                    self.harness_idle_timeouts[name] = float(spec["idle_timeout_sec"])
+                if "transport" in spec:
+                    self.harness_transports[name] = str(spec["transport"])
             for name in BUILTINS:
                 self.register(compose(name, specs.pop(name, {})))
             for entry in entry_points(group="dcp.harnesses"):

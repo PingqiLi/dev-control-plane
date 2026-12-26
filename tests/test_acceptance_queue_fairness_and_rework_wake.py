@@ -46,6 +46,9 @@ def test_batch_selects_old_rework_and_notifies_only_after_committed_rejection(
     tmp_path, monkeypatch, no_incremental, fail_wake,
 ):
     app = _setup_app(tmp_path)
+    project = app.projects.get("demo").spec
+    project.config["wake"] = {"inbox_path": str(tmp_path / "inbox.jsonl")}
+    app.projects.update_config(project)
     _add_task(app, "old", paths=("lib/a",))
     _add_task(app, "new")
     app.tasks.update_task_context("demo", "old", {
@@ -88,6 +91,9 @@ def test_batch_selects_old_rework_and_notifies_only_after_committed_rejection(
 
 def test_stale_dispatch_and_failed_delivery_leave_rework_claimable(tmp_path, monkeypatch):
     app = _setup_app(tmp_path)
+    project = app.projects.get("demo").spec
+    project.config["wake"] = {"inbox_path": str(tmp_path / "offline.jsonl")}
+    app.projects.update_config(project)
     client = _LocalAppClient(app)
     app.tasks.add_task("demo", TaskSpec("returned", "Returned work"))
     app.tasks.add_task("demo", TaskSpec("active", "Other work in the same thread"))
@@ -332,3 +338,22 @@ def test_legacy_wake_check_migrates_without_losing_rows_or_sequence(queued_wake)
         assert conn.execute("SELECT MAX(seq) FROM wake_outbox").fetchone()[0] == 100
         assert "idx_wake_pending" in {r["name"] for r in conn.execute("PRAGMA index_list(wake_outbox)")}
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_missing_inbox_defers_without_false_ack_and_can_be_configured_later(queued_wake, tmp_path):
+    app, spec, signal = queued_wake
+    plugin = app.plugins.get(spec.adapter)
+    spec.config["wake"] = {"enabled": False}
+    assert app.wakes.flush(spec, plugin)["disabled"] == 1
+    assert app.wakes.list_signals("demo")[0]["attempts"] == 0
+    spec.config.pop("wake")
+    assert app.wakes.flush(spec, plugin)["pending"] == 1
+    item, = app.wakes.list_signals("demo")
+    assert item["state"] == "pending" and item["last_error"] == "wake_destination_unconfigured"
+    assert not WakeOutbox._confirmed_receipt({"spool": "unconfigured"}, signal.delivery_id)
+    assert not WakeOutbox._confirmed_receipt({"delivered_to": "noop"}, signal.delivery_id)
+    dest = tmp_path / "later.jsonl"
+    spec.config["wake"] = {"inbox_path": str(dest)}
+    assert app.wakes.flush(spec, plugin)["delivered"] == 1
+    assert app.wakes.flush(spec, plugin)["delivered"] == 0
+    assert json.loads(dest.read_bytes())["delivery_id"] == signal.delivery_id

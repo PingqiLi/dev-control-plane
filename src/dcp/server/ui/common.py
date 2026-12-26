@@ -717,57 +717,43 @@ def _humanize_op_error(raw_error: str) -> str:
     return _humanize_task_hint(raw, limit=110)
 
 
-def _humanize_op_stage(
-    kind: str,
-    state: str,
-    *,
-    ci_mode: str = "",
-    waiting_on_lock: bool = False,
-) -> tuple[str, str]:
-    """Return `(status_badge, stage_note)` in plain human Chinese for a delivery/verify operation."""
+def _humanize_op_stage(kind: str, state: str, *, ci_mode="", waiting_on_lock=False,
+                       verification_kind="unknown") -> tuple[str, str]:
+    """Separate successful operations from checks that actually executed."""
     if kind == "deliver":
         if state == "queued":
             return "等待合并排队", ("排队等待同一资源锁释放" if waiting_on_lock else "已加入合入队列，等待执行")
-        if state == "running":
-            return "正在沙箱验证", "正在执行自动验证并准备合入主干"
         if state == "succeeded":
             if ci_mode == "skip_ci_authorized":
                 return "已合入", "已授权跳过 CI 并合入主干"
-            return "已合入", "自动验证通过并已合入主干"
-        if state == "failed":
-            return "合入失败", "验证或合入步骤未通过"
-        if state == "uncertain":
-            return "结果待核实", "外部合入状态未知，请核实后结算"
-        if state == "cancel_requested":
-            return "正在取消", "已发起取消，等待当前步骤退出"
-        if state == "cancelled":
-            return "已取消", "合入操作已取消"
-    elif kind == "verify":
-        if state == "queued":
-            return "等待验证排队", "已加入沙箱验证队列"
-        if state == "running":
-            return "正在沙箱验证", "正在沙箱中运行自动校验"
-        if state == "succeeded":
-            return "验证通过", "沙箱自动校验已全部通过"
-        if state == "failed":
-            return "验证失败", "沙箱自动校验未通过"
-        if state == "uncertain":
-            return "结果待核实", "验证状态未知，请核实后结算"
-        if state == "cancel_requested":
-            return "正在取消", "正在中止沙箱验证"
-        if state == "cancelled":
-            return "已取消", "沙箱验证已取消"
-    action = {"deliver": "合入", "verify": "验证"}.get(kind, kind)
-    fallback_badge = {
-        "queued": f"等待{action}",
-        "running": f"正在{action}",
-        "succeeded": "已完成",
-        "failed": f"{action}失败",
-        "uncertain": "结果待核实",
-        "cancel_requested": "正在取消",
+            if verification_kind in ("reused", "partial_reuse"):
+                return "已合入", "复用了全部或部分验证结果"
+            return "已合入", "自动验证通过并已合入主干" if verification_kind == "verified" else "未记录验证方式"
+    if kind == "verify" and state == "succeeded":
+        return {
+            "verified": ("验证通过", "所选校验已全部通过"),
+            "skipped": ("已跳过", "本次未运行验证"),
+            "precheck": ("预检通过", "仅供预检，不作为正式交付依据"),
+            "targeted_rerun": ("定向复测通过", "仅运行指定用例"),
+            "non_authoritative": ("检查完成", "不作为正式交付依据"),
+            "reused": ("复用通过", "沿用已有验证结果"),
+            "partial_reuse": ("验证通过", "部分步骤复用了已有结果"),
+        }.get(verification_kind, ("验证已结束", "未记录验证结果"))
+    if kind in ("deliver", "verify"):
+        land = kind == "deliver"
+        return {
+            "queued": ("等待验证排队", "已加入沙箱验证队列"),
+            "running": ("正在沙箱验证", "正在执行自动验证并准备合入主干" if land else "正在沙箱中运行自动校验"),
+            "failed": ("合入失败", "验证或合入步骤未通过") if land else ("验证失败", "沙箱验证未通过"),
+            "uncertain": ("结果待核实", "外部合入状态未知，请核实后结算" if land else "验证状态未知，请核实后结算"),
+            "cancel_requested": ("正在取消", "已发起取消，等待当前步骤退出"),
+            "cancelled": ("已取消", "合入操作已取消" if land else "沙箱验证已取消"),
+        }.get(state, (state, ""))
+    return {
+        "queued": f"等待{kind}", "running": f"正在{kind}", "succeeded": "已完成",
+        "failed": f"{kind}失败", "uncertain": "结果待核实", "cancel_requested": "正在取消",
         "cancelled": "已取消",
-    }.get(state, state)
-    return fallback_badge, ""
+    }.get(state, state), ""
 
 
 _INLINE_MD_TOKEN_RE = re.compile(r"(`[^`\n]+`|\*\*[^*\n]+\*\*)")

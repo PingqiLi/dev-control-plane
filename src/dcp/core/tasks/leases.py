@@ -53,6 +53,12 @@ from .path_reservations import _PathReservations, bind_delivery_attempt, load_pr
 from .path_observations import discard_observations, invalidate_observations
 from .dag_priority import load_open_dag_state
 from .selection import goal_critical, rank_candidates
+from .typed_dependencies import (
+    dependency_start_state,
+    load_start_dependency_states,
+    start_dependencies_satisfied,
+    start_dependencies_satisfied_in_snapshot,
+)
 from . import scheduling
 from .path_scope import find_paths_outside_owned, resolve_path_scope_policy
 
@@ -255,13 +261,13 @@ def _requeue_has_rework_evidence(ctx: dict[str, Any], source: dict[str, Any] | N
 def is_task_ready_for_claim(
     task: TaskRecord,
     *,
-    done_ids: set[str] | frozenset[str],
+    states: Mapping[str, str],
     now_ts: float,
 ) -> bool:
-    """Shared pre-lease eligibility predicate: ready, all deps done, no active fence or pending settlement."""
+    """Shared pre-lease eligibility predicate: ready, start gates satisfied, no active fence or pending settlement."""
     return (
         task.state == "ready"
-        and all(dep in done_ids for dep in task.depends_on)
+        and start_dependencies_satisfied_in_snapshot(states, task.depends_on, task.context)
         and active_delivery_fence(task.context, now_ts) is None
         and not task.context.get("pending_split_settlement")
         and not TaskLeasesMixin._has_pending_settlement(task.context)
@@ -475,14 +481,10 @@ class TaskLeasesMixin:
             ready_rows = conn.execute(
                 "SELECT * FROM tasks WHERE project_id = ? AND state = 'ready'",
                 (project_id,),
-            ).fetchall()
-            done_ids = {
-                str(r["task_id"])
-                for r in conn.execute(
-                    "SELECT task_id FROM tasks WHERE project_id = ? AND state = 'done'",
-                    (project_id,),
-                ).fetchall()
-            }
+            )
+            candidates = [TaskRecord.from_row(row) for row in ready_rows
+                          if allowed_task_ids is None or row["task_id"] in allowed_task_ids]
+            states = load_start_dependency_states(conn, project_id, ((t.depends_on, t.context) for t in candidates))
             reservations = _PathReservations(conn, project_id)
             dependents, goal_ids, dag_priorities = load_open_dag_state(conn, project_id, reservations.config)
             backpressure = False
@@ -495,13 +497,10 @@ class TaskLeasesMixin:
             now_ts = time.time()
             impact = None
             if scheduling.enabled(reservations.config):
-                since = {r["task_id"]: r["updated_at"] for r in ready_rows
-                         if allowed_task_ids is None or r["task_id"] in allowed_task_ids}
+                since = {t.task_id: t.updated_at for t in candidates}
                 impact = scheduling.impacts(conn, project_id, since, now_ts, dag_priorities=dag_priorities)
-        candidates = (TaskRecord.from_row(row) for row in ready_rows
-                      if allowed_task_ids is None or row["task_id"] in allowed_task_ids)
         ranked = rank_candidates(
-            (t for t in candidates if is_task_ready_for_claim(t, done_ids=done_ids, now_ts=now_ts)),
+            (t for t in candidates if is_task_ready_for_claim(t, states=states, now_ts=now_ts)),
             dependents, goal_ids, is_rework=self._is_effective_rework_priority, impacts=impact,
             dag_priorities=dag_priorities,
             backpressure=backpressure, urgent_priority_cutoff=urgent_priority_cutoff,
@@ -551,7 +550,7 @@ class TaskLeasesMixin:
                 raise ConflictError(f"task {task_id} has a pending split settlement")
             if task.state != "ready":
                 raise ConflictError(f"task {task_id} is '{task.state}', not 'ready'")
-            if not self._deps_satisfied(conn, project_id, task.depends_on):  # type: ignore[attr-defined]
+            if not start_dependencies_satisfied(conn, project_id, task.depends_on, task.context):
                 raise ConflictError(f"task {task_id} has unsatisfied upstream dependencies")
 
             if _dispatch_limit is not None:
@@ -1788,8 +1787,6 @@ class TaskLeasesMixin:
         if task.state == "escalated":
             _release_claim(conn, task.project_id, task.task_id, ts)
             clear_claim_metadata(ctx)
-            next_state = "ready" if self._deps_satisfied(conn, task.project_id, task.depends_on) else "pending"
-            self.transition_internal(task.project_id, task.task_id, task.state, next_state, conn=conn, now=ts)
             failure_count = 0
             _clear_escalation_metadata(ctx)
             ctx.pop("decision_id", None)
@@ -1804,6 +1801,9 @@ class TaskLeasesMixin:
                                    action="task.pre_land_waiver", actor=actor, reason=reason, diff=waiver, now=ts, conn=conn)
         ctx["pre_land_waiver"] = {**waiver, "audit_seq": seq}
         _apply_decision_context_updates(ctx, extra_context_updates)
+        if task.state == "escalated":
+            next_state = dependency_start_state(conn, task.project_id, task.depends_on, ctx)
+            self.transition_internal(task.project_id, task.task_id, task.state, next_state, conn=conn, now=ts)
         conn.execute("UPDATE tasks SET failure_count=?, escalation_reason=NULL, context_json=?, updated_at=? "
                      "WHERE project_id=? AND task_id=?",
                      (failure_count, canonical_text(ctx), ts, task.project_id, task.task_id))
@@ -2003,6 +2003,7 @@ class TaskLeasesMixin:
             ctx.pop("blocked_since", None)
             if clean_action != "allow_land_and_split_followup":
                 ctx.pop("pre_land_split_override", None)
+            next_state: str | None = None
             next_blocked_reason: str | None = None
             next_defer_until: float | None = None
             if clean_action == "rerun_acceptance":
@@ -2063,7 +2064,6 @@ class TaskLeasesMixin:
                     ctx["rework_priority"] = (
                         bool(pre_snap.get("rework_priority")) if isinstance(pre_snap, dict) else False
                     )
-                    next_state = "ready" if self._deps_satisfied(conn, project_id, task.depends_on) else "pending"  # type: ignore[attr-defined]
             elif clean_action == "approve_and_unblock":
                 ctx.pop("requeued_for_immediate_rereview", None)
                 ctx["rework_priority"] = False
@@ -2076,7 +2076,6 @@ class TaskLeasesMixin:
                     now=ts,
                     state=task.state,
                 )
-                next_state = "ready" if self._deps_satisfied(conn, project_id, task.depends_on) else "pending"  # type: ignore[attr-defined]
             else:
                 ctx.pop("requeued_for_immediate_rereview", None)
                 if task.state == "done" or ctx.get("github_state") == "closed":
@@ -2091,8 +2090,9 @@ class TaskLeasesMixin:
                     now=ts,
                     state=task.state,
                 )
-                next_state = "ready" if self._deps_satisfied(conn, project_id, task.depends_on) else "pending"  # type: ignore[attr-defined]
             _apply_decision_context_updates(ctx, extra_context_updates)
+            if next_state is None:
+                next_state = dependency_start_state(conn, project_id, task.depends_on, ctx)
             conn.execute(
                 "UPDATE tasks SET state = ?, blocked_reason = ?, defer_until = ?, "
                 "claim_lease_until = ?, failure_count = 0, escalation_reason = NULL, context_json = ?, updated_at = ? "
@@ -2106,7 +2106,7 @@ class TaskLeasesMixin:
                     child.context.pop("consolidated_into", None)
                     child.context.pop("block_kind", None)
                     child.context.pop("blocked_since", None)
-                    c_state = "ready" if self._deps_satisfied(conn, project_id, child.depends_on) else "pending"  # type: ignore[attr-defined]
+                    c_state = dependency_start_state(conn, project_id, child.depends_on, child.context)
                     conn.execute(
                         "UPDATE tasks SET state = ?, blocked_reason = NULL, defer_until = NULL, "
                         "context_json = ?, updated_at = ? WHERE project_id = ? AND task_id = ?",
@@ -2233,6 +2233,7 @@ class TaskLeasesMixin:
             if inherited_locked:
                 ctx["locked_rework_findings"] = inherited_locked
                 ctx["lock_rework_rounds"] = int(ctx.get("lock_rework_rounds") or 0) + 1
+            ctx["owner_gen"] = int(ctx.get("owner_gen") or 0) + 1
             if is_infra_awaiting:
                 ctx.pop("acceptance_infra_backoff", None)
                 if isinstance(last_rev, dict) and not bool(last_rev.get("infra_retryable")):
@@ -2266,8 +2267,7 @@ class TaskLeasesMixin:
                     notes = list(ctx.get("human_notes", []))
                     notes.append({"at": ts, "note": note.strip()[:500]})
                     ctx["human_notes"] = notes[-10:]
-                next_state = "ready" if self._deps_satisfied(conn, project_id, task.depends_on) else "pending"  # type: ignore[attr-defined]
-            ctx["owner_gen"] = int(ctx.get("owner_gen") or 0) + 1
+                next_state = dependency_start_state(conn, project_id, task.depends_on, ctx)
             fails = 0 if reset_failures else task.failure_count
             conn.execute(
                 "UPDATE tasks SET state = ?, owner_thread = NULL, claim_token = NULL, "
@@ -2466,7 +2466,7 @@ class TaskLeasesMixin:
                 child.context.pop("consolidated_into")
                 child.context.pop("block_kind", None)
                 child.context.pop("blocked_since", None)
-                state = "ready" if self._deps_satisfied(conn, project_id, child.depends_on) else "pending"
+                state = dependency_start_state(conn, project_id, child.depends_on, child.context)
                 conn.execute(
                     "UPDATE tasks SET state = ?, blocked_reason = NULL, defer_until = NULL, "
                     "context_json = ?, updated_at = ? WHERE project_id = ? AND task_id = ?",
@@ -2545,7 +2545,7 @@ class TaskLeasesMixin:
                 notes = list(ctx.get("human_notes", []))
                 notes.append({"at": ts, "note": note.strip()[:500]})
                 ctx["human_notes"] = notes[-10:]
-            next_state = "ready" if self._deps_satisfied(conn, project_id, task.depends_on) else "pending"  # type: ignore[attr-defined]
+            next_state = dependency_start_state(conn, project_id, task.depends_on, ctx)
             conn.execute(
                 "UPDATE tasks SET state = ?, blocked_reason = NULL, defer_until = NULL, "
                 "context_json = ?, updated_at = ? WHERE project_id = ? AND task_id = ? AND state = 'blocked'",
@@ -2591,7 +2591,7 @@ class TaskLeasesMixin:
                 dctx = loads_strict_json(drow["context_json"])
                 dctx.pop("block_kind", None)
                 dctx.pop("blocked_since", None)
-                nxt = "ready" if self._deps_satisfied(conn, pid_i, deps) else "pending"  # type: ignore[attr-defined]
+                nxt = dependency_start_state(conn, pid_i, deps, dctx)
                 res = conn.execute(
                     "UPDATE tasks SET state = ?, blocked_reason = NULL, defer_until = NULL, "
                     "context_json = ?, updated_at = ? "
@@ -2639,7 +2639,7 @@ class TaskLeasesMixin:
                     outcome = "自动释放，等待人工决策"
                 else:
                     deps = tuple(loads_strict_json(r["depends_on_json"]))
-                    nxt = "ready" if self._deps_satisfied(conn, pid_i, deps) else "pending"  # type: ignore[attr-defined]
+                    nxt = dependency_start_state(conn, pid_i, deps, ctx)
                     outcome = "自动释放并放回队列"
                 notes = list(ctx.get("human_notes", []))
                 notes.append({"at": ts, "note": f"领取租约已过期（原执行者：{old_owner}），{outcome}"})

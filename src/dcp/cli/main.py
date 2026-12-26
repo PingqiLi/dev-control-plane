@@ -78,6 +78,7 @@ from . import agent_cli, doctor, harness_cli, local_delivery, onboarding, output
 from .errors import ArgumentParser, BOUNDARY_ERRORS, UsageError, emit_error, report_exception, report_receipt
 from .hints import CLI_HELP_EPILOG, ack_command, task_command
 from .land_receipt import describe_operation, finish_land
+from ..core.verification_evidence import local_checks
 from .watch_options import add_watch_options, watch_argv
 from .client import (
     CliClient, InvalidResponse,
@@ -392,16 +393,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project_arg(p_del)
     p_del.add_argument("--aggregate", required=True)
     p_del.add_argument("--commit", required=True)
-    p_del.add_argument("--expected-base")
-    p_del.add_argument("--pr", type=int, dest="pr_number")
-    p_del.add_argument("--owner-target")
-    p_del.add_argument(
-        "-m",
-        "--commit-message",
-        dest="commit_message",
-        default=None,
-        help="optional explicit commit message for squash/merge landing (auto-synthesized from source commits when omitted)",
-    )
 
     p_land = sub.add_parser("land", help="submit a task or governance candidate for verified delivery (recommended)",
         description="Confirm the candidate commit is pushed to the authoritative repository/staging ref. "
@@ -416,22 +407,20 @@ def build_parser() -> argparse.ArgumentParser:
                         help="wait for the delivery receipt (default 300 seconds); delivery continues after this wait times out")
     p_land.add_argument("--commit", default="HEAD", help="candidate commit (defaults to HEAD)")
     p_land.add_argument("--no-preflight", action="store_true", help="skip local worktree and push checks")
-    p_land.add_argument("--expected-base")
     p_land.add_argument("--aggregate")
     p_land.add_argument("--task", dest="task_id", help="link a non-empty change to this task under its live project policy")
     p_land.add_argument("--operation-id", help="reuse this delivery operation ID when retrying the same land")
     p_land.add_argument("--claim-token", dest="claim_token", help="optional fencing token from `dcp task claim`")
     p_land.add_argument("--ack-spec-rev", dest="ack_spec_rev", type=int, default=None, help="explicitly acknowledge task spec_rev atomically before landing")
     p_land.add_argument("--author-model", help="optional developing model id (defaults to DCP_AUTHOR_MODEL)")
-    p_land.add_argument("--pr", type=int, dest="pr_number")
-    p_land.add_argument("--owner-target")
-    p_land.add_argument(
-        "-m",
-        "--commit-message",
-        dest="commit_message",
-        default=None,
-        help="optional explicit commit message for squash/merge landing (auto-synthesized from source commits when omitted)",
-    )
+    for command in (p_del, p_land):
+        command.add_argument("--expected-base")
+        command.add_argument("--pr", type=int, dest="pr_number")
+        command.add_argument("--owner-target")
+        command.add_argument("-m", "--commit-message",
+                             help="optional explicit commit message for squash/merge landing (auto-synthesized from source commits when omitted)")
+    p_land.add_argument("--local-checks-json", metavar="JSON|@FILE",
+                        help="local check evidence for an authorized CI exception (command, result, optional log_ref)")
     p_land.add_argument("--skip-ci-reason")
     p_land.add_argument(
         "--catalog-governance-reason",
@@ -1854,6 +1843,10 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
     pid = _resolve_project_id(args, client, cwd=binding_dir if isinstance(binding_dir, Path) else None)
     args.project = pid
     if cmd == "land":
+        checks = getattr(args, "local_checks_json", None)
+        if checks is not None and not args.skip_ci_reason:
+            raise UsageError("--local-checks-json requires --skip-ci-reason")
+        raw_checks = _load_json_flag_value(checks, "--local-checks-json") if checks is not None else []
         bound = local_delivery.bind_land(args, pid)
         if bound and args.wait is None and sys.stdin.isatty() and sys.stdout.isatty() and not args.no_wait:
             args.wait = 300
@@ -2000,6 +1993,7 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
                     else {}
                 ),
                 "skip_ci_reason": args.skip_ci_reason,
+                **({"local_checks": local_checks(raw_checks, land_commit)} if checks is not None else {}),
                 "catalog_governance_reason": getattr(args, "catalog_governance_reason", None),
                 "comment_affected_issues": bool(getattr(args, "comment_affected_issues", False)),
                 **({"sync_github": False} if args.no_sync_github else {}),

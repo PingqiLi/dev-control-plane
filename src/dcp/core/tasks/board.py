@@ -63,10 +63,12 @@ from .models import (
 )
 from .sync_state import TaskSyncStateMixin
 from .typed_dependencies import (
+    dependency_start_state,
     has_hard_dependency_cycle,
     normalize_dependency_links,
     normalize_standalone_reason,
     resolve_dependency_link_aliases,
+    resolve_dependency_targets,
     start_dependencies_satisfied,
 )
 
@@ -363,25 +365,8 @@ class TaskBoard(
 
     @staticmethod
     def _resolve_dependencies(conn: Any, project_id: str, task_id: str, deps: tuple[str, ...]) -> tuple[str, ...]:
-        if not deps:
-            return deps
-        rows = conn.execute(
-            "SELECT t.task_id, a.value AS alias, 'gh-' || json_extract(t.context_json, '$.issue_number') AS issue_ref "
-            "FROM tasks t "
-            "LEFT JOIN json_each(t.context_json, '$.legacy_task_ids') a WHERE t.project_id = ?1 "
-            "AND (t.task_id IN (SELECT value FROM json_each(?2)) OR a.value IN (SELECT value FROM json_each(?2)) "
-            "OR issue_ref IN (SELECT value FROM json_each(?2)))",
-            (project_id, canonical_text(list(deps))),
-        )
-        existing = set()
-        aliases = {}
-        for row in rows:
-            existing.add(row["task_id"])
-            if row["issue_ref"]:
-                aliases[row["issue_ref"]] = row["task_id"]
-            aliases[row["alias"]] = row["task_id"]
-        resolved = [d if d in existing else aliases.get(d, d) for d in deps]
-        return normalize_depends_on(resolved, self_task_id=task_id)
+        targets = resolve_dependency_targets(conn, project_id, deps)
+        return normalize_depends_on([targets[dep] for dep in deps], self_task_id=task_id)
 
     def prepare_task(self, spec: TaskSpec) -> TaskSpec:
         raw_tid = str(spec.task_id or "").strip()
@@ -558,9 +543,7 @@ class TaskBoard(
         if self._split_reserves(conn, project_id, effective_tid, assigned_local_num):
             raise ConflictError(f"task ID or local number reserved for split: {effective_tid}")
         deps = self._resolve_dependencies(conn, project_id, effective_tid, spec.depends_on)
-        links = resolve_dependency_link_aliases(
-            conn, project_id, effective_tid, spec.dependency_links, self._resolve_dependencies
-        )
+        links = resolve_dependency_link_aliases(conn, project_id, effective_tid, spec.dependency_links)
         if links:
             ctx["dependency_links"] = list(links)
         if (deps or links) and has_hard_dependency_cycle(conn, project_id, effective_tid, deps, links):
@@ -572,7 +555,7 @@ class TaskBoard(
             ctx["block_kind"] = normalize_block_kind(block_kind, default=DEFAULT_BLOCK_KIND)
             ctx["blocked_since"] = ts
         else:
-            state = "ready" if start_dependencies_satisfied(conn, project_id, deps, ctx) else "pending"
+            state = dependency_start_state(conn, project_id, deps, ctx)
         conn.execute(
             "INSERT INTO tasks("
             "project_id, task_id, title, priority, state, depends_on_json, owned_paths_json, "
@@ -751,7 +734,7 @@ class TaskBoard(
                 new_deps = self._resolve_dependencies(conn, project_id, task_id, new_deps)
             eff_deps = cur.depends_on if new_deps is None else new_deps
             if new_links:
-                new_links = resolve_dependency_link_aliases(conn, project_id, task_id, new_links, self._resolve_dependencies)
+                new_links = resolve_dependency_link_aliases(conn, project_id, task_id, new_links)
             eff_links = cur.dependency_links if new_links is None else new_links
             eff_standalone = cur.standalone_reason if new_standalone is _UNSET else new_standalone
             eff_paths = cur.owned_paths if new_paths is None else new_paths
@@ -1177,10 +1160,6 @@ class TaskBoard(
             demoted = self._demote_unsatisfied_ready_tasks(conn, project_id, ts)
             promoted = self._unblock_dependents(conn, project_id, ts)
         return {"demoted_to_pending": demoted, "promoted_to_ready": promoted}
-
-    @staticmethod
-    def _deps_satisfied(conn: Any, project_id: str, deps: tuple[str, ...]) -> bool:
-        return start_dependencies_satisfied(conn, project_id, deps)
 
     @staticmethod
     def _row_to_task(row: Any) -> TaskRecord:

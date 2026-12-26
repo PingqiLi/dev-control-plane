@@ -18,8 +18,8 @@ def _render_cases_markdown(project_id: str, cases: list[dict[str, Any]]) -> str:
     lines = [
         f"# CI Test Failures (`{project_id}`)",
         "",
-        "| Case ID | Status | Node ID | Phase | Occurrences | Last Commit | Raw Evidence | Note |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Case ID | Status | Last outcome | Node ID | Phase | Occurrences | Last Commit | Raw Evidence | Note |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for c in cases:
         note = str(c.get("note") or "").replace("|", "\\|").replace("\n", " ")[:120]
@@ -27,11 +27,11 @@ def _render_cases_markdown(project_id: str, cases: list[dict[str, Any]]) -> str:
         raw_st = str(c.get("raw_evidence_status") or "unavailable")
         node = str(c.get("nodeid") or "").replace("|", "\\|")
         lines.append(
-            f"| `{c['case_id']}` | `{c['status']}` | `{node}` | `{c['phase']}` | "
+            f"| `{c['case_id']}` | `{c['status']}` | `{c.get('last_outcome') or 'unknown'}` | `{node}` | `{c['phase']}` | "
             f"{c['occurrence_count']} (recur:{c['recurrence_count']}) | `{commit}` | `{raw_st}` | {note} |"
         )
     if not cases:
-        lines.append("| — | — | (no matching failure cases) | — | — | — | — | — |")
+        lines.append("| — | — | — | (no matching failure cases) | — | — | — | — | — |")
     return "\n".join(lines) + "\n"
 
 

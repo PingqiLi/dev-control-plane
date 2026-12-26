@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .errors import ValidationError
@@ -509,6 +509,8 @@ class StepResult:
     timeout_seconds: float | None = None
     test_events_cas_sha256: str | None = None
     test_summary: dict[str, Any] | None = None
+    reused_from_run_id: str | None = None
+    reuse_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.oom_target is not None:
@@ -566,6 +568,8 @@ class StepResult:
             out["test_events_cas_sha256"] = self.test_events_cas_sha256
         if self.test_summary is not None:
             out["test_summary"] = self.test_summary
+        if self.reused_from_run_id:
+            out.update(reused_from_run_id=self.reused_from_run_id, reuse_reason=self.reuse_reason)
         return out
 
     @classmethod
@@ -601,6 +605,8 @@ class StepResult:
                 str(data["test_events_cas_sha256"]) if data.get("test_events_cas_sha256") is not None else None
             ),
             test_summary=dict(data["test_summary"]) if isinstance(data.get("test_summary"), dict) else None,
+            reused_from_run_id=data.get("reused_from_run_id"),
+            reuse_reason=data.get("reuse_reason"),
         )
 
 
@@ -618,6 +624,12 @@ class VerificationResult:
     workspace_bytes_written: int = 0
     evidence_cas_sha256: str | None = None
     error: str | None = None
+    reused_from_run_id: str | None = None
+    reuse_reason: str | None = None
+
+    def reused_for(self, aggregate_key: str, reason: str) -> VerificationResult:
+        """Attach request-local provenance without rewriting the original execution."""
+        return replace(self, aggregate_key=aggregate_key, reused_from_run_id=self.run_id, reuse_reason=reason)
 
     def all_cas_digests(self) -> list[str]:
         out: list[str] = []
@@ -635,6 +647,8 @@ class VerificationResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
+            **({"reused_from_run_id": self.reused_from_run_id, "reuse_reason": self.reuse_reason}
+               if self.reused_from_run_id else {}),
             "project_id": self.project_id,
             "aggregate_key": self.aggregate_key,
             "commit_sha": self.commit_sha,

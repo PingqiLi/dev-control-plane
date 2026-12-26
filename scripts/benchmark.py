@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from dcp.core import EventInbox, OperationEngine, ProjectRegistry, ProjectSpec, ReleaseManager, StateDB
@@ -43,6 +44,27 @@ def _realistic_pytest_log(seed: int, lines: int = 240) -> str:
             f"tests/unit/test_{m}_{i % 17}.py::test_case_{uid} PASSED ({dur:.3f}s)"
         )
     return "\n".join(out) + "\n"
+
+
+class _BenchmarkWorkspaces(WorkspaceManager):
+    """Observe real checkout reuse without changing the executor's result contract."""
+
+    @contextmanager
+    def ephemeral_checkout(self, **kwargs):
+        with super().ephemeral_checkout(**kwargs) as ws:
+            self.reused = ws.used_warm_pool
+            yield ws
+
+
+def _smoke(executor, spec, *, warm):
+    kind = "warm" if warm else "cold"
+    result = executor.execute(f"vr-{kind}", spec)
+    if (result.status != "passed" or len(result.steps) != 1 or result.steps[0].name != "smoke"
+            or not result.steps[0].passed or result.steps[0].cached):
+        raise RuntimeError(f"{kind} smoke did not pass: {result.error or result.status}")
+    if executor.workspaces.reused != warm:
+        raise RuntimeError(f"{kind} checkout did not exercise the expected pool path")
+    return result.workspace_prep_seconds
 
 
 def run_benchmark() -> dict[str, object]:
@@ -82,6 +104,8 @@ def run_benchmark() -> dict[str, object]:
         coalesce_sec = time.monotonic() - t0
 
         # 2. 200 diverse high-entropy pytest logs (~4.5 MB raw) + 10 binary PNGs
+        print(f"events {coalesce_sec:.3f}s, submitting operations", file=sys.stderr, flush=True)
+        t_submit = time.monotonic()
         raw_bytes_total = 0
         for i in range(200):
             log_text = _realistic_pytest_log(seed=i, lines=220)
@@ -99,6 +123,8 @@ def run_benchmark() -> dict[str, object]:
             raw_bytes_total += len(png)
             db.cas.put_bytes(png, media_type="image/png")
 
+        submit_sec = time.monotonic() - t_submit
+        print(f"submission {submit_sec:.3f}s, draining queue", file=sys.stderr, flush=True)
         sqlite_bytes = db.db_size_bytes()
         cas_stats = db.cas.stats()
 
@@ -122,6 +148,7 @@ def run_benchmark() -> dict[str, object]:
         for t in threads:
             t.join()
         conc_sec = time.monotonic() - t_conc
+        print(f"drain {conc_sec:.3f}s, preparing workspaces", file=sys.stderr, flush=True)
 
         # 4. Realistic 500-file repository: compare cold worktree vs warm worktree pool
         repo = root / "repo500"
@@ -141,7 +168,7 @@ def run_benchmark() -> dict[str, object]:
             ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
         ).stdout.strip()
 
-        ws = WorkspaceManager(root / "workspaces", warm_pool_size=2)
+        ws = _BenchmarkWorkspaces(root / "workspaces", warm_pool_size=2)
         ex = LocalSandboxExecutor(ws, db.cas)
         spec = RunSpec(
             project_id="alpha",
@@ -152,9 +179,12 @@ def run_benchmark() -> dict[str, object]:
             source_repo_path=str(repo),
             shared_cache_key="py312",
         )
-        r_cold = ex.execute("vr-cold", spec)
-        r_warm = ex.execute("vr-warm", spec)
-        ws.drain_warm_pool()
+        try:
+            cold = _smoke(ex, spec, warm=False)
+            warm = _smoke(ex, spec, warm=True)
+        finally:
+            ws.drain_warm_pool()
+        print(f"checkout cold {cold:.3f}s, warm {warm:.3f}s, installing releases", file=sys.stderr, flush=True)
 
         # 5. 25 rolling releases
         rel_src = root / "pkg"
@@ -167,14 +197,15 @@ def run_benchmark() -> dict[str, object]:
         return {
             "event_burst_500_coalesced_to": ev.coalesced_count,
             "event_burst_elapsed_sec": round(coalesce_sec, 4),
+            "submit_200ops_and_payloads_sec": round(submit_sec, 4),
             "high_entropy_raw_mb": round(raw_bytes_total / (1024 * 1024), 2),
             "hot_sqlite_mb": round(sqlite_bytes / (1024 * 1024), 3),
             "cas_logical_mb": round(cas_stats.total_stored_bytes / (1024 * 1024), 3),
             "cas_physical_allocated_mb": round(cas_stats.total_allocated_bytes / (1024 * 1024), 3),
             "concurrent_8w_200ops_sec": round(conc_sec, 4),
             "concurrent_8w_errors": len(busy_errors),
-            "repo_500files_cold_prep_sec": round(r_cold.workspace_prep_seconds, 4),
-            "repo_500files_warm_prep_sec": round(r_warm.workspace_prep_seconds, 4),
+            "repo_500files_cold_prep_sec": round(cold, 4),
+            "repo_500files_warm_prep_sec": round(warm, 4),
             "ephemeral_leftover_bytes": ws.disk_usage_bytes()["ephemeral_runs"],
             "releases_after_25_deploys_slots": len(rm.list_slots()),
             "releases_physical_kb": round(rm.total_bytes() / 1024, 2),

@@ -82,7 +82,40 @@ def _observations(members, durations, reasons):
     return len(decisions) > 1, verified, expanded, missing
 
 
+def _delivery_metrics(facts, cutoff):
+    """Use the first settled submission per task, independently of review verdicts."""
+    first = passed = incomplete = verified = skipped = missing = unknown = 0
+    for fact in facts:
+        attempts = fact.submissions
+        if not attempts or attempts[0].submitted < cutoff:
+            continue
+        if fact.incomplete:
+            incomplete += 1
+            continue
+        initial = attempts[0]
+        if initial.state in ("succeeded", "failed"):
+            first += 1
+            passed += initial.state == "succeeded"
+        for attempt in attempts:
+            if attempt.state != "succeeded":
+                continue
+            if attempt.ci_mode == "verified":
+                verified += 1
+            elif attempt.ci_mode == "skip_ci_authorized":
+                skipped += 1
+                missing += not attempt.has_local_checks
+            else:
+                unknown += 1
+    return {
+        "first_attempt_tasks": first, "first_attempt_succeeded": passed,
+        "first_attempt_success_rate": round(passed / first, 4) if first else None,
+        "incomplete_tasks": incomplete, "verified": verified, "authorized_skips": skipped,
+        "skips_without_local_checks": missing, "unknown_ci_mode": unknown,
+    }
+
+
 def summarize_flow(facts: Iterable[ReworkFact], *, now: float) -> dict:
+    facts = list(facts)
     groups = defaultdict(list)
     cutoff = now - 7 * DAY
     for fact in facts:
@@ -119,6 +152,7 @@ def summarize_flow(facts: Iterable[ReworkFact], *, now: float) -> dict:
     rates = {name + "_rate": round(counts[name]/total, 4) if total else None for name in (
         "first_rejected", "multiple_rejects", "expanded_after_reject", "verified_regression", "repeat_arbitration")}
     return {**counts, **rates, "window_start": cutoff, "window_end": now, "unit": "root_task",
+            "delivery": _delivery_metrics(facts, cutoff),
             "causes": dict(causes), "decision_reasons": dict(reasons),
             "sample_note": "样本不足 15 个已完成任务族，分位数仅作描述。" if len(durations["first_submit_to_complete"]) < 15 else None,
             "durations": {name: _distribution(values) for name, values in durations.items()}}

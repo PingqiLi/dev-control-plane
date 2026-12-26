@@ -180,16 +180,26 @@ class WakeOutbox:
         except Exception as exc:
             error = str(exc)[:500]
         else:
+            if self._unconfigured(receipt) and receipt.get("delivery_id", signal.delivery_id) == signal.delivery_id:
+                return "pending", "wake_destination_unconfigured"
             if self._confirmed_receipt(receipt, signal.delivery_id):
                 return "delivered", None
             error = "delivery_result_uncertain"
         return self._verify_outcome(spec, plugin, signal.delivery_id, error, attempts)
 
     @staticmethod
-    def _confirmed_receipt(receipt: Any, delivery_id: str) -> bool:
+    def _unconfigured(receipt: Any) -> bool:
+        # Older file adapters returned a placeholder in place of a destination.
+        return isinstance(receipt, dict) and (
+            receipt.get("status") == "unconfigured" or receipt.get("delivered_to") == "noop"
+            or receipt.get("spool") == "unconfigured"
+        )
+
+    @classmethod
+    def _confirmed_receipt(cls, receipt: Any, delivery_id: str) -> bool:
         if not isinstance(receipt, dict) or receipt.get("delivery_id", delivery_id) != delivery_id:
             return False
-        if receipt.get("uncertain") or receipt.get("error") or receipt.get("retryable_before_send"):
+        if cls._unconfigured(receipt) or receipt.get("uncertain") or receipt.get("error") or receipt.get("retryable_before_send"):
             return False
         if receipt.get("ok") is False or receipt.get("delivered") is False:
             return False
@@ -218,6 +228,8 @@ class WakeOutbox:
             ).fetchall()
 
         counts = {"delivered": 0, "pending": 0, "failed": 0, "uncertain": 0}
+        if spec.config.get("wake", {}).get("enabled") is False:
+            return {**counts, "disabled": len(candidates)}
         for row in candidates:
             recovering = row["state"] == "delivering"
             token = uuid.uuid4().hex

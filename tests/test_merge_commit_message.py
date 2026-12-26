@@ -405,12 +405,17 @@ def test_cli_land_and_deliver_commit_message_flag(
             "--no-preflight",
             "--skip-ci-reason",
             "cli test",
+            "--local-checks-json",
+            '[{"command":"pytest -q","result":"passed","log_ref":"logs/unit.txt"}]',
             "-m",
             "feat(cli): explicit commit message override\n\nChosen explicitly via -m.",
         ]
     )
     assert rc == 0
     out: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert out["operation"]["payload"]["skip_ci_attestation"]["local_checks"] == [
+        {"command": "pytest -q", "result": "passed", "log_ref": "logs/unit.txt", "commit_sha": src_sha},
+    ]
     assert out["operation"]["payload"]["commit_message"] == (
         "feat(cli): explicit commit message override\n\nChosen explicitly via -m."
     )

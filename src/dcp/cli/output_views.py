@@ -13,6 +13,7 @@ import json
 import sys
 from typing import Any
 
+from ..core.verification_evidence import verification_summary
 from .errors import UsageError
 from .hints import command
 
@@ -266,11 +267,7 @@ def compact_operation_summary(op: dict[str, Any]) -> dict[str, Any]:
         out["task_completion_state"] = tc["state"]
     if result.get("error_code"):
         out["error_code"] = result["error_code"]
-    decision = result.get("decision") if isinstance(result.get("decision"), dict) else {}
-    ver = decision.get("verification") if isinstance(decision.get("verification"), dict) else {}
-    run_id = ver.get("run_id") or result.get("run_id")
-    if run_id:
-        out["verification_run_id"] = run_id
+    out.update(verification_summary(op))
     return out
 
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from ..core.verification_evidence import verification_summary
+
 PROTOCOL = 1
 ASSET_NAMES = frozenset(("app.js", "app.css", "settings.js", "settings.css", "dag.js",
                          "dag.css", "theme.js", "favicon.png", "apple-touch-icon.png"))
@@ -96,7 +98,8 @@ def _operation(operation):
         row["path_progress"] = _pick(operation["path_progress"], "status started_at retries path holder files")
     row["payload"] = _pick(operation.get("payload"), "task_id commit_sha commit_message changed_files")
     result = operation.get("result") or {}
-    row["result"] = _pick(result, "ci_mode")
+    row["result"] = _pick(result, "status mode skipped is_authoritative_ci")
+    row["result"].update(verification_summary(operation))
     row["result"]["merge"] = _pick(result.get("merge"), "commit_subject")
     row["result"]["catalog_governance"] = _pick(result.get("catalog_governance"), "authorized reason")
     attestation = result.get("skip_ci_attestation") or {}

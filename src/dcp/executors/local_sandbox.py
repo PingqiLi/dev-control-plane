@@ -20,6 +20,8 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 from ..core.cas import ContentStore
@@ -63,16 +65,17 @@ class LocalSandboxExecutor:
         gate = self.capacity_gate
         if gate is None:
             return self._run_one(cmd, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event)
-        lease, _ = gate.acquire_blocking(
+        lease, waited = gate.acquire_blocking(
             f"local:{uuid.uuid4().hex}", owner=f"{self.workspaces.owner_id}:{run_id}:{cmd.name}",
             cpu_cores=parse_cpus(cmd.cpus or "1"), memory_mb=parse_memory_mb(cmd.memory or "512m"),
             lease_seconds=cmd.timeout_seconds + 60, cancel_event=cancel_event,
         )
         if lease is None:
             return StepResult(name=cmd.name, argv=cmd.argv, exit_code=-9, duration_seconds=0.0,
-                              cancelled=True, stop_reason="cancelled"), 0
+                              cancelled=True, stop_reason="cancelled", queue_wait_seconds=waited), 0
         try:
-            return self._run_one(cmd, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event)
+            result, size = self._run_one(cmd, source_dir=source_dir, base_env=base_env, cancel_event=cancel_event)
+            return replace(result, queue_wait_seconds=waited), size
         finally:
             gate.release(lease.lease_id, cleanup_verified=True)
 
@@ -88,7 +91,7 @@ class LocalSandboxExecutor:
         if source_dir.resolve() not in (cwd, *cwd.parents):
             raise ValueError(f"command cwd escapes workspace: {cmd.cwd_rel}")
         env = {**base_env, **cmd.env}
-        for key in ("HOME", "TMPDIR", "UV_CACHE_DIR", "XDG_CACHE_HOME"):
+        for key in ("HOME", "UV_CACHE_DIR", "XDG_CACHE_HOME"):
             if key in base_env:
                 env[key] = base_env[key]
         t0 = time.monotonic()
@@ -96,7 +99,16 @@ class LocalSandboxExecutor:
         cancelled = False
         stop_reason: str | None = None
 
-        with PytestEventCapture(cmd) as ev_cap:
+        with ExitStack() as stack:
+            # A configured parent chooses the volume, never a shared command workspace.
+            if parent := cmd.env.get("TMPDIR"):
+                if not Path(parent).is_absolute():
+                    raise ValueError("local verification TMPDIR must be an absolute directory")
+                private_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="dcp-check-", dir=parent))
+                env.update(TMPDIR=private_tmp, PYTEST_BASETEMP=str(Path(private_tmp) / "pytest"))
+            elif "TMPDIR" in base_env:
+                env["TMPDIR"] = base_env["TMPDIR"]
+            ev_cap = stack.enter_context(PytestEventCapture(cmd))
             ev_cap.apply_local_env(env)
             proc = subprocess.Popen(
                 list(cmd.argv),
