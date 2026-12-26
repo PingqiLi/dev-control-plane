@@ -71,9 +71,15 @@ def test_package_reexports_and_unparseable_dependencies(tmp_path):
         **imported, path: "from .. import VALUE\n",
     }, "nested package")
     assert set(imported) <= set(collect_test_cache_inputs(bare, sha, [path], require_complete=True))
-    for source in ("def syntax(:", "from .unknown import thing", "m = __import__('dynamic')"):
+    for source in ("def syntax(:", "from .unknown import thing", "m = __import__('dynamic')", "m = __import__(mod_name)"):
         broken = _push_branch_commit(work, sha, "branch", {"tests/__init__.py": source}, "unknown dependency")
         assert collect_test_cache_inputs(bare, broken, [path], require_complete=True) is None
+    for literal in ("m = __import__('hashlib')", "m = __import__('tests.helper')", "import importlib\nm = importlib.import_module('tests.helper')"):
+        ok = _push_branch_commit(work, sha, "branch-lit", {"tests/__init__.py": literal}, "static literal import")
+        deps = collect_test_cache_inputs(bare, ok, [path], require_complete=True)
+        assert deps is not None
+        if "tests.helper" in literal:
+            assert "tests/helper.py" in deps
 
 
 @pytest.mark.parametrize("path", ["docs/intro.md", "web/app.ts"])

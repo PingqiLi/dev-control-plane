@@ -12,6 +12,7 @@ Cohesive helper module extracted from `dcp.plugins.python_monorepo`:
 from __future__ import annotations
 
 import ast
+from importlib.util import resolve_name
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -273,6 +274,7 @@ class TestCacheInputsAnalysis:
 
     test_files: tuple[str, ...]
     imported_modules: frozenset[str]
+    has_dynamic_imports: bool = False
 
 
 def _extract_string_literals(expr: ast.AST) -> list[str] | None:
@@ -288,6 +290,79 @@ def _extract_string_literals(expr: ast.AST) -> list[str] | None:
     return None
 
 
+def _is_valid_dotted_name(name: str) -> bool:
+    return all(part.isidentifier() for part in name.split("."))
+
+
+def _bind_call_args(node: ast.Call, params: tuple[str, ...]) -> dict[str, ast.AST] | None:
+    if (
+        len(node.args) > len(params)
+        or any(isinstance(a, ast.Starred) for a in node.args)
+        or any(kw.arg is None for kw in node.keywords)
+    ):
+        return None
+    bound = {params[i]: arg for i, arg in enumerate(node.args)}
+    for kw in node.keywords:
+        if kw.arg not in params or kw.arg in bound:
+            return None
+        bound[kw.arg] = kw.value
+    return bound
+
+
+def _parse_static_import_call(node: ast.Call) -> tuple[str, tuple[str, ...]] | None:
+    """Return `(dotted_module, fromlist)` for static literal `__import__`/`import_module`, else `None`."""
+    func = node.func
+    call_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+    if call_name == "import_module":
+        bound = _bind_call_args(node, ("name", "package"))
+        if bound is None:
+            return None
+        name_expr = bound.get("name")
+        if not (isinstance(name_expr, ast.Constant) and isinstance(name_expr.value, str) and name_expr.value):
+            return None
+        mod_name = name_expr.value
+        if mod_name.startswith("."):
+            pkg_expr = bound.get("package")
+            if not (isinstance(pkg_expr, ast.Constant) and isinstance(pkg_expr.value, str) and pkg_expr.value):
+                return None
+            try:
+                mod_name = resolve_name(mod_name, pkg_expr.value)
+            except (ImportError, ValueError):
+                return None
+        return (mod_name, ()) if _is_valid_dotted_name(mod_name) else None
+
+    if call_name == "__import__":
+        bound = _bind_call_args(node, ("name", "globals", "locals", "fromlist", "level"))
+        if bound is None:
+            return None
+        if "level" in bound:
+            lvl = bound["level"]
+            if not (
+                isinstance(lvl, ast.Constant)
+                and isinstance(lvl.value, int)
+                and not isinstance(lvl.value, bool)
+                and lvl.value == 0
+            ):
+                return None
+        name_expr = bound.get("name")
+        if not (isinstance(name_expr, ast.Constant) and isinstance(name_expr.value, str)):
+            return None
+        mod_name = name_expr.value
+        if not _is_valid_dotted_name(mod_name):
+            return None
+        fl_expr = bound.get("fromlist")
+        if fl_expr is None or (isinstance(fl_expr, ast.Constant) and fl_expr.value is None):
+            return mod_name, ()
+        if isinstance(fl_expr, (ast.List, ast.Tuple, ast.Set)) and all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in fl_expr.elts
+        ):
+            fl_vals = tuple(e.value for e in fl_expr.elts)
+            if all(_is_valid_dotted_name(v) for v in fl_vals):
+                return mod_name, fl_vals
+        return None
+    return None
+
+
 def _resolve_imports_from_ast(
     current_path: str,
     tree: ast.AST,
@@ -295,8 +370,9 @@ def _resolve_imports_from_ast(
     test_roots: tuple[str, ...],
     *,
     require_complete: bool = False,
-) -> tuple[list[str], set[str]] | None:
-    """Extract in-repo test `.py` modules and absolute module imports from `tree`."""
+    allow_dynamic_fallback: bool = False,
+) -> tuple[list[str], set[str], bool] | None:
+    """Extract in-repo test `.py` modules, absolute module imports, and dynamic-import flag from `tree`."""
     current_dir = PurePosixPath(current_path).parent
     current_parts = () if str(current_dir) in ("", ".") else current_dir.parts
     local_bases = _candidate_absolute_bases(current_path, test_roots)
@@ -306,6 +382,7 @@ def _resolve_imports_from_ast(
     resolved: list[str] = []
     seen: set[str] = set()
     imported_modules: set[str] = set()
+    has_dynamic = False
 
     def _record(paths: Sequence[str]) -> None:
         for p in paths:
@@ -313,74 +390,76 @@ def _resolve_imports_from_ast(
                 seen.add(p)
                 resolved.append(p)
 
-    def _resolve_absolute(dotted: str, extra_names: Sequence[str] = ()) -> None:
+    def _resolve_absolute(dotted: str, extra_names: Sequence[str] = ()) -> bool:
         parts = tuple(p for p in dotted.split(".") if p)
         if not parts:
-            return
+            return False
+        extra_tuples = [
+            (*parts, *ep)
+            for name in extra_names
+            if name and name != "*" and (ep := tuple(p for p in name.split(".") if p))
+        ]
         imported_modules.add(".".join(parts))
-        for name in extra_names:
-            if name and name != "*":
-                imported_modules.add(".".join((*parts, name)))
-        # 1. Always resolve against repo root (e.g. `tests.unit.helpers_a`).
-        _record(_match_module_under_base(repo_root, parts, known_py_files))
-        for name in extra_names:
-            if name and name != "*":
-                _record(_match_module_under_base(repo_root, (*parts, name), known_py_files))
-        # 2. Resolve against local test dir & containing test roots (pytest sys.path behavior),
-        #    skipping stdlib top-level names to avoid shadowing standard modules.
-        if parts[0] not in stdlib:
-            for base in local_bases:
-                _record(_match_module_under_base(base, parts, known_py_files))
-                for name in extra_names:
-                    if name and name != "*":
-                        _record(_match_module_under_base(base, (*parts, name), known_py_files))
+        for full_parts in extra_tuples:
+            imported_modules.add(".".join(full_parts))
+        bases = (repo_root,) if parts[0] in stdlib else (repo_root, *local_bases)
+        for base in bases:
+            _record(_match_module_under_base(base, parts, known_py_files))
+        if parts[0] in stdlib:
+            for full_parts in extra_tuples:
+                _record(_match_module_under_base(repo_root, full_parts, known_py_files))
+            return True
+        all_matched = True
+        for target_parts in (extra_tuples or [parts]):
+            matched_exact = False
+            for base in bases:
+                _record(_match_module_under_base(base, target_parts, known_py_files))
+                rel = PurePosixPath(*target_parts) if str(base) in ("", ".") else base.joinpath(*target_parts)
+                prefix = rel.as_posix()
+                if f"{prefix}.py" in known_py_files or f"{prefix}/__init__.py" in known_py_files:
+                    matched_exact = True
+            if not matched_exact:
+                all_matched = False
+        return all_matched
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
-            if require_complete and (
-                (isinstance(func, ast.Name) and func.id in ("__import__", "import_module"))
-                or (isinstance(func, ast.Attribute) and func.attr == "import_module")
-            ):
-                return None  # A runtime import need not be present in the static graph.
-            is_importorskip = (
-                (isinstance(func, ast.Name) and func.id == "importorskip")
-                or (isinstance(func, ast.Attribute) and func.attr == "importorskip")
-            )
-            if is_importorskip:
+            call_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+            if call_name in ("__import__", "import_module"):
+                parsed_call = _parse_static_import_call(node)
+                if parsed_call is None:
+                    has_dynamic = True
+                    if require_complete and not allow_dynamic_fallback:
+                        return None
+                else:
+                    matched_known = _resolve_absolute(*parsed_call)
+                    if require_complete and not allow_dynamic_fallback and not matched_known:
+                        return None
+            elif call_name == "importorskip":
                 arg_expr: ast.AST | None = node.args[0] if node.args else None
                 if arg_expr is None:
                     for kw in node.keywords:
                         if kw.arg == "modname":
                             arg_expr = kw.value
                             break
-                if isinstance(arg_expr, ast.Constant) and isinstance(arg_expr.value, str):
+                if isinstance(arg_expr, ast.Constant) and isinstance(arg_expr.value, str) and _is_valid_dotted_name(arg_expr.value):
                     _resolve_absolute(arg_expr.value)
-                elif require_complete:
-                    return None
-        elif isinstance(node, ast.Assign):
-            if any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
-                plugins = _extract_string_literals(node.value)
-                if plugins is None:
-                    if require_complete:
-                        return None
                 else:
-                    for plugin in plugins:
-                        _resolve_absolute(plugin)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and node.target.id == "pytest_plugins" and node.value is not None:
-                plugins = _extract_string_literals(node.value)
-                if plugins is None:
-                    if require_complete:
+                    has_dynamic = True
+                    if require_complete and not allow_dynamic_fallback:
                         return None
-                else:
-                    for plugin in plugins:
-                        _resolve_absolute(plugin)
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name) and node.target.id == "pytest_plugins":
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            is_plugins = (
+                any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets)
+                if isinstance(node, ast.Assign)
+                else isinstance(node.target, ast.Name) and node.target.id == "pytest_plugins"
+            )
+            if is_plugins and node.value is not None:
                 plugins = _extract_string_literals(node.value)
                 if plugins is None:
-                    if require_complete:
+                    has_dynamic = True
+                    if require_complete and not allow_dynamic_fallback:
                         return None
                 else:
                     for plugin in plugins:
@@ -415,7 +494,7 @@ def _resolve_imports_from_ast(
             elif node.module:
                 _resolve_absolute(node.module, alias_names)
 
-    return resolved, imported_modules
+    return resolved, imported_modules, has_dynamic
 
 
 def analyze_test_cache_inputs(
@@ -427,13 +506,17 @@ def analyze_test_cache_inputs(
     max_depth: int = 8,
     max_files: int = 256,
     require_complete: bool = False,
+    allow_dynamic_fallback: bool = False,
 ) -> TestCacheInputsAnalysis | None:
     """Collect in-repo test helper modules, ancestor fixtures/initializers, and static imports.
 
     Reads files directly from `repo_path` at `commit_sha` (works with bare repos), performs
     bounded BFS AST import resolution with cycle protection, and degrades safely on syntax
     errors or Git failures. For lane caching, `require_complete=True` returns None if any
-    selected or discovered file could not be examined within the bounds.
+    selected or discovered file could not be examined within the bounds. When
+    `allow_dynamic_fallback=True`, non-literal dynamic imports/plugins set
+    `has_dynamic_imports=True` instead of returning None so callers can widen cache inputs
+    soundly while still failing closed on syntax/read/relative-import errors.
     """
     if (
         not selected_tests
@@ -468,6 +551,7 @@ def analyze_test_cache_inputs(
     existing = [p for p in ancestor_inputs if p in known_py_files]
     discovered: set[str] = set(existing)
     imported_modules: set[str] = set()
+    has_dynamic_imports = False
 
     frontier: list[str] = [p for p in (*norm_selected, *existing) if p in known_py_files]
     visited: set[str] = set()
@@ -497,11 +581,17 @@ def analyze_test_cache_inputs(
                     return None
                 continue
             parsed = _resolve_imports_from_ast(
-                path, tree, known_py_files, eff_test_roots, require_complete=require_complete,
+                path,
+                tree,
+                known_py_files,
+                eff_test_roots,
+                require_complete=require_complete,
+                allow_dynamic_fallback=allow_dynamic_fallback,
             )
             if parsed is None:
                 return None
-            deps, mods = parsed
+            deps, mods, file_has_dynamic = parsed
+            has_dynamic_imports |= file_has_dynamic
             imported_modules.update(mods)
             for dep in deps:
                 discovered.add(dep)
@@ -518,6 +608,7 @@ def analyze_test_cache_inputs(
     return TestCacheInputsAnalysis(
         test_files=tuple(sorted(discovered)),
         imported_modules=frozenset(imported_modules),
+        has_dynamic_imports=has_dynamic_imports,
     )
 
 

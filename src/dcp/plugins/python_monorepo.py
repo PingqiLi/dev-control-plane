@@ -42,6 +42,7 @@ from .python_monorepo_cache import (
     compute_targeted_lane_inputs,
     inspect_workspace_source_graph,
     partition_targeted_fast_tests,
+    read_git_blob_sizes,
 )
 from .python_monorepo_git import confirm_imports, import_patterns, target_blob_bytes
 from .python_monorepo_lanes import (
@@ -1749,13 +1750,17 @@ class PythonMonorepoVerifyProvider:
         fast_shards: tuple[tuple[str, tuple[str, ...]], ...] = ()
         shard_threshold = int(vcfg.get("targeted_fast_shard_threshold", 0))
         max_fast_shards = int(vcfg.get("max_targeted_fast_shards", 3))
-        if not plan.full_suite and "fast" in plan.lanes and plan.targeted_tests and shard_threshold > 0:
+        if (
+            not plan.full_suite and "fast" in plan.lanes
+            and shard_threshold > 0 and max_fast_shards >= 2 and len(plan.targeted_tests) >= shard_threshold
+        ):
             fast_shards = partition_targeted_fast_tests(
                 plan.targeted_tests,
                 threshold=shard_threshold,
                 max_shards=max_fast_shards,
                 layout_members=layout.members,
                 legacy_fast_roots=eff.legacy_fast_roots,
+                file_weights=read_git_blob_sizes(repo, commit_sha, plan.targeted_tests),
             )
 
         # Input paths for Git tree-SHA `lane_cache` reuse!

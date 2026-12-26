@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
-from .python_test_inputs import _batch_read_git_blobs, analyze_test_cache_inputs
+from .python_test_inputs import _batch_read_git_blobs, _parse_static_import_call, analyze_test_cache_inputs
 
 _PROJECT_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 _GREP_CHUNK_SIZE = 48
@@ -153,6 +153,8 @@ class WorkspaceSourceGraph:
     unmapped_python_members: frozenset[str]
     git_ok: bool
     unknown_by_name: Mapping[str, frozenset[str]]
+    docs_prefixes: tuple[str, ...] = ()
+    test_root_tops: frozenset[str] = frozenset({"tests"})
 
 
 def _unknown_candidates(
@@ -403,8 +405,8 @@ def inspect_workspace_source_graph(
             stem = name[:-3]
             if stem.isidentifier() and stem not in ("conftest", "setup", "__init__") and stem not in sys.stdlib_module_names:
                 top_level_map.setdefault(stem, set()).add(rel_path)
-        elif otype == "tree" and name == "scripts":
-            top_level_map.setdefault("scripts", set()).add("scripts")
+        elif otype == "tree" and name.isidentifier() and name not in sys.stdlib_module_names:
+            top_level_map.setdefault(name, set()).add(rel_path)
 
     # Cached graphs are shared across callers. Freeze the nested mappings too.
     return WorkspaceSourceGraph(
@@ -422,6 +424,10 @@ def inspect_workspace_source_graph(
         unmapped_python_members=frozenset(unmapped_python_members),
         git_ok=True,
         unknown_by_name=MappingProxyType(_unknown_candidates(unknown_dist_members, top_level_map)),
+        docs_prefixes=docs_prefixes,
+        test_root_tops=frozenset(
+            {"tests", *(r.strip("/").split("/", 1)[0] for r in legacy_test_roots if r and r.strip("/"))}
+        ),
     )
 
 
@@ -430,22 +436,25 @@ def _ast_extract_source_imports(
     path: str,
     top_level_owners: Mapping[str, frozenset[str]],
     *,
-    check_dynamic: bool,
-) -> tuple[set[str], bool]:
-    """Parse one candidate `.py` file and confirm imported owners and optional dynamic imports."""
+    test_root_tops: frozenset[str] = frozenset({"tests"}),
+) -> tuple[set[str], bool] | None:
+    """Parse one candidate `.py` file and confirm imported owners and dynamic imports (None on syntax error)."""
     try:
         tree = ast.parse(source_bytes.decode("utf-8"), filename=path)
     except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
-        return set(), True  # Fail conservatively when a matched source file cannot be parsed.
+        return None
 
     found_owners: set[str] = set()
     has_dynamic = False
 
     def _record_dotted(dotted: str) -> None:
+        nonlocal has_dynamic
         top = dotted.split(".", 1)[0]
         owners = top_level_owners.get(top)
         if owners:
             found_owners.update(owners)
+        elif top in test_root_tops:
+            has_dynamic = True
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -456,15 +465,15 @@ def _ast_extract_source_imports(
                 _record_dotted(node.module)
         elif isinstance(node, ast.Call):
             func = node.func
-            is_dyn = (
-                (isinstance(func, ast.Name) and func.id in ("__import__", "import_module"))
-                or (isinstance(func, ast.Attribute) and func.attr == "import_module")
-            )
-            if is_dyn:
-                arg0 = node.args[0] if node.args else None
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    _record_dotted(arg0.value)
-                elif check_dynamic:
+            call_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+            if call_name in ("__import__", "import_module"):
+                parsed = _parse_static_import_call(node)
+                if parsed is not None:
+                    mod_name, fromlist = parsed
+                    _record_dotted(mod_name)
+                    for extra_name in fromlist:
+                        _record_dotted(f"{mod_name}.{extra_name}")
+                else:
                     has_dynamic = True
     return found_owners, has_dynamic
 
@@ -476,12 +485,15 @@ def _scan_dir_imported_owners(
     graph: WorkspaceSourceGraph,
     *,
     owner_to_ignore: str,
-    check_dynamic: bool = False,
 ) -> tuple[frozenset[str], bool] | None:
-    """Scan `source_dir` for static imports of other owners (with AST verification on grep hits)."""
+    """Scan `source_dir` for static/dynamic imports of other owners (with AST verification on grep hits)."""
     return _scan_snapshot_dir(
-        repo_path, commit_sha, source_dir, tuple(graph.top_level_owners.items()),
-        owner_to_ignore, check_dynamic,
+        repo_path,
+        commit_sha,
+        source_dir,
+        tuple(graph.top_level_owners.items()),
+        graph.test_root_tops,
+        owner_to_ignore,
     )
 
 
@@ -491,29 +503,30 @@ def _scan_snapshot_dir(
     commit_sha: str,
     source_dir: str,
     packages: tuple[tuple[str, frozenset[str]], ...],
+    test_root_tops: frozenset[str],
     owner_to_ignore: str,
-    check_dynamic: bool,
 ) -> tuple[frozenset[str], bool] | None:
     top_level_owners = dict(packages)
     candidate_pkgs = sorted(
-        pkg
-        for pkg, owners in top_level_owners.items()
-        if any(o != owner_to_ignore for o in owners)
+        {
+            pkg
+            for pkg, owners in top_level_owners.items()
+            if any(o != owner_to_ignore for o in owners)
+        }
+        | set(test_root_tops)
     )
-    if not candidate_pkgs and not check_dynamic:
-        return frozenset(), False
-
     patterns: list[str] = []
     for i in range(0, len(candidate_pkgs), _GREP_CHUNK_SIZE):
         chunk = candidate_pkgs[i : i + _GREP_CHUNK_SIZE]
         alt = "|".join(re.escape(p) for p in chunk)
         patterns.append(
             rf"(^|[:;])[[:space:]]*(from[[:space:]]+({alt})([[:space:].]|$)"
-            rf"|import[[:space:]]+([^#]*,[[:space:]]*)?({alt})([^A-Za-z0-9_]|$))"
-            rf"|(__import__|import_module)[[:space:]]*\([[:space:]]*['\"]({alt})(['\".])"
+            rf"|import[[:space:]]+([^#]*[^A-Za-z0-9_])?({alt})([^A-Za-z0-9_]|$))"
         )
-    if check_dynamic:
-        patterns.append(r"([^A-Za-z0-9_]|^)(__import__|import_module)([^A-Za-z0-9_]|$)")
+    patterns.append(
+        r"([^A-Za-z0-9_]|^)(__import__|import_module)([^A-Za-z0-9_]|$)"
+        r"|(^|[:;])[[:space:]]*(from|import)([^A-Za-z0-9_#][^#]*)?\\[[:space:]]*$"
+    )
 
     matched_files: set[str] = set()
     for pat in patterns:
@@ -544,9 +557,12 @@ def _scan_snapshot_dir(
         raw = blobs.get(rel)
         if raw is None:
             return None
-        owners, dyn = _ast_extract_source_imports(
-            raw, rel, top_level_owners, check_dynamic=check_dynamic,
+        extracted = _ast_extract_source_imports(
+            raw, rel, top_level_owners, test_root_tops=test_root_tops,
         )
+        if extracted is None:
+            return None
+        owners, dyn = extracted
         found_owners.update(o for o in owners if o != owner_to_ignore)
         if dyn:
             has_dynamic = True
@@ -581,6 +597,54 @@ def _ownership_matched_changed_files(
     return matched
 
 
+def _manifests_healthy(graph: WorkspaceSourceGraph) -> bool:
+    if graph.ambiguous_dist_names or graph.broken_manifest_members:
+        return False
+    for owner in graph.python_members:
+        if owner in graph.member_deps:
+            _, workspace_names = graph.member_deps[owner]
+            if any(
+                dep_name not in graph.members_by_dist
+                and dep_name not in graph.unknown_by_name
+                and not graph.unknown_dist_members
+                for dep_name in workspace_names
+            ):
+                return False
+    return True
+
+
+def _collect_all_python_repo_inputs(
+    repo_path: Path,
+    commit_sha: str,
+    *,
+    all_owners: set[str],
+    test_roots: Sequence[str],
+    python_members: tuple[str, ...],
+    frontend_prefixes: tuple[str, ...],
+    docs_prefixes: tuple[str, ...],
+) -> set[str] | None:
+    """Enumerate all importable `.py` files and non-excluded Python roots at `commit_sha`."""
+    res = _run_git_raw(repo_path, ["ls-tree", "-r", "--name-only", "-z", commit_sha])
+    if res is None or res[0] != 0:
+        return None
+    excluded_prefixes = (*frontend_prefixes, *docs_prefixes)
+    excluded_tops = {p.strip("/").split("/", 1)[0] for p in excluded_prefixes if p and p.strip("/")}
+    inputs: set[str] = {
+        clean
+        for r in (*test_roots, *(f"{m}/tests" for m in python_members))
+        if (clean := r.strip("/")) and not _is_frontend_dir(clean, excluded_prefixes)
+    }
+    covered_prefixes = tuple(f"{p}/" for p in (*all_owners, *inputs) if p)
+    for rel in res[1].decode("utf-8", errors="surrogateescape").split("\0")[:-1]:
+        if not rel.endswith(".py"):
+            continue
+        if rel in all_owners or rel in inputs or rel.startswith(covered_prefixes):
+            continue
+        top = rel.split("/", 1)[0]
+        inputs.add(top if "/" in rel and top not in excluded_tops else rel)
+    return inputs
+
+
 def compute_targeted_lane_inputs(
     repo_path: Path | None,
     commit_sha: str,
@@ -603,7 +667,12 @@ def compute_targeted_lane_inputs(
     or a reached workspace member has an unreadable/ambiguous manifest.
     """
     analysis = analyze_test_cache_inputs(
-        repo_path, commit_sha, tests, test_roots=test_roots, require_complete=True,
+        repo_path,
+        commit_sha,
+        tests,
+        test_roots=test_roots,
+        require_complete=True,
+        allow_dynamic_fallback=True,
     )
     if analysis is None or repo_path is None:
         return ()
@@ -612,33 +681,9 @@ def compute_targeted_lane_inputs(
     if graph is None or not graph.git_ok:
         return ()
 
-    # Non-workspace repository: keep full legacy `src` inputs unchanged.
-    if not graph.python_members:
-        src_inputs = tuple(dict.fromkeys((*(r.rstrip("/") for r in legacy_src_roots if r), "src")))
-        return tuple(
-            sorted(
-                {
-                    *changed_files,
-                    *tests,
-                    *analysis.test_files,
-                    *src_inputs,
-                    *base_shared,
-                    *extra,
-                    *layout_shared_inputs,
-                }
-            )
-        )
-
     all_owners = set(graph.python_members) | set(graph.legacy_non_member_src_roots)
     seed_owners: set[str] = set()
     extra_repo_inputs: set[str] = set()
-    ownership_hits = _ownership_matched_changed_files(changed_files, tests, ownership_map)
-
-    for path in (*tests, *analysis.test_files):
-        owner = _owner_for_path(path, graph)
-        if owner is not None:
-            seed_owners.add(owner)
-
     unresolved_non_stdlib = False
     for mod in analysis.imported_modules:
         top = mod.split(".", 1)[0]
@@ -652,63 +697,72 @@ def compute_targeted_lane_inputs(
         elif top not in sys.stdlib_module_names:
             unresolved_non_stdlib = True
 
-    if unresolved_non_stdlib and graph.unmapped_python_members:
-        seed_owners.update(graph.unmapped_python_members)
+    ownership_hits = _ownership_matched_changed_files(changed_files, tests, ownership_map)
+    closure: set[str] = set()
+    dynamic_fallback = analysis.has_dynamic_imports
 
-    if not scope_changed_files_to_tests:
-        for path in changed_files:
-            if _is_frontend_dir(path, frontend_prefixes) and path not in ownership_hits:
-                continue
-            owner = _owner_for_path(path, graph)
-            if owner is not None:
-                seed_owners.add(owner)
+    if not graph.python_members:
+        seed_owners.update(graph.legacy_non_member_src_roots)
     else:
-        for path in ownership_hits:
+        for path in (*tests, *analysis.test_files):
             owner = _owner_for_path(path, graph)
             if owner is not None:
                 seed_owners.add(owner)
-        if not seed_owners:
-            # Fallback when tests have no imports or member containment (e.g. stem-mirror stubs).
+
+        if unresolved_non_stdlib and graph.unmapped_python_members:
+            seed_owners.update(graph.unmapped_python_members)
+
+        if not scope_changed_files_to_tests:
             for path in changed_files:
-                if _is_frontend_dir(path, frontend_prefixes):
+                if _is_frontend_dir(path, frontend_prefixes) and path not in ownership_hits:
                     continue
                 owner = _owner_for_path(path, graph)
                 if owner is not None:
                     seed_owners.add(owner)
+        else:
+            for path in ownership_hits:
+                owner = _owner_for_path(path, graph)
+                if owner is not None:
+                    seed_owners.add(owner)
+            if not seed_owners:
+                # Fallback when tests have no imports or member containment (e.g. stem-mirror stubs).
+                for path in changed_files:
+                    if _is_frontend_dir(path, frontend_prefixes):
+                        continue
+                    owner = _owner_for_path(path, graph)
+                    if owner is not None:
+                        seed_owners.add(owner)
 
     for scan_dir in extra_scan_dirs:
         clean_dir = scan_dir.strip("/")
         if not clean_dir:
             continue
-        scan = _scan_dir_imported_owners(
-            repo_path, commit_sha, clean_dir, graph, owner_to_ignore="", check_dynamic=False,
-        )
+        scan = _scan_dir_imported_owners(repo_path, commit_sha, clean_dir, graph, owner_to_ignore="")
         if scan is None:
             return ()
         found_owners, has_dyn = scan
         if has_dyn:
-            seed_owners.update(all_owners)
+            dynamic_fallback = True
         for owner in found_owners:
             if owner in all_owners:
                 seed_owners.add(owner)
             else:
                 extra_repo_inputs.add(owner)
 
-    closure: set[str] = set()
-    pending = list(seed_owners)
-    fallback_all_workspace = False
-
+    pending = list(seed_owners | extra_repo_inputs)
+    scanned: set[str] = set()
     while pending:
-        owner = pending.pop()
-        if owner in closure:
+        item = pending.pop()
+        if item in scanned:
             continue
-        closure.add(owner)
+        scanned.add(item)
 
-        if owner in graph.python_members:
-            if graph.ambiguous_dist_names or owner in graph.broken_manifest_members:
+        if item in graph.python_members:
+            closure.add(item)
+            if graph.ambiguous_dist_names or item in graph.broken_manifest_members:
                 return ()
-            if owner in graph.member_deps:
-                names, workspace_names = graph.member_deps[owner]
+            if item in graph.member_deps:
+                names, workspace_names = graph.member_deps[item]
                 for dep_name in names | workspace_names:
                     if dep_name in graph.members_by_dist:
                         pending.append(graph.members_by_dist[dep_name])
@@ -719,43 +773,59 @@ def compute_targeted_lane_inputs(
                         if not graph.unknown_dist_members:
                             return ()
                         pending.extend(graph.unknown_dist_members)
+            scan_dir = graph.member_src_roots.get(item, item)
+        elif item in graph.legacy_non_member_src_roots:
+            closure.add(item)
+            scan_dir = item
+        else:
+            extra_repo_inputs.add(item)
+            scan_dir = item
 
-            src_dir = graph.member_src_roots.get(owner, owner)
-            scan = _scan_dir_imported_owners(
-                repo_path,
-                commit_sha,
-                src_dir,
-                graph,
-                owner_to_ignore=owner,
-                check_dynamic=(owner not in graph.members_with_manifest),
-            )
-            if scan is None:
-                return ()
-            found_owners, has_dyn = scan
-            if has_dyn:
-                fallback_all_workspace = True
-            for other in found_owners:
-                if other in all_owners:
-                    pending.append(other)
-                else:
-                    extra_repo_inputs.add(other)
-        elif owner in graph.legacy_non_member_src_roots:
-            scan = _scan_dir_imported_owners(
-                repo_path, commit_sha, owner, graph, owner_to_ignore=owner, check_dynamic=False,
-            )
-            if scan is None:
-                return ()
-            found_owners, has_dyn = scan
-            if has_dyn:
-                fallback_all_workspace = True
-            for other in found_owners:
-                if other in all_owners:
-                    pending.append(other)
-                else:
-                    extra_repo_inputs.add(other)
+        scan = _scan_dir_imported_owners(repo_path, commit_sha, scan_dir, graph, owner_to_ignore=item)
+        if scan is None:
+            return ()
+        found_owners, has_dyn = scan
+        if has_dyn:
+            dynamic_fallback = True
+        for other in found_owners:
+            if other not in all_owners:
+                extra_repo_inputs.add(other)
+            if other not in scanned:
+                pending.append(other)
 
-    if fallback_all_workspace:
+    if dynamic_fallback:
+        if not _manifests_healthy(graph):
+            return ()
+        dyn_inputs = _collect_all_python_repo_inputs(
+            repo_path,
+            commit_sha,
+            all_owners=all_owners,
+            test_roots=test_roots,
+            python_members=graph.python_members,
+            frontend_prefixes=frontend_prefixes,
+            docs_prefixes=graph.docs_prefixes,
+        )
+        if dyn_inputs is None:
+            return ()
         closure.update(all_owners)
+        extra_repo_inputs.update(dyn_inputs)
+
+    if not graph.python_members:
+        src_inputs = tuple(dict.fromkeys((*(r.rstrip("/") for r in legacy_src_roots if r), "src")))
+        return tuple(
+            sorted(
+                {
+                    *changed_files,
+                    *tests,
+                    *analysis.test_files,
+                    *src_inputs,
+                    *base_shared,
+                    *extra,
+                    *layout_shared_inputs,
+                    *extra_repo_inputs,
+                }
+            )
+        )
 
     result: set[str] = {*tests, *analysis.test_files, *base_shared, *extra, *extra_repo_inputs}
     test_set = set(tests) | set(analysis.test_files)
@@ -803,6 +873,49 @@ def _test_bucket_key(
     return ("other", path.split("/", 1)[0] if "/" in path else "")
 
 
+def read_git_blob_sizes(
+    repo_path: Path | None,
+    commit_sha: str,
+    paths: Sequence[str],
+    *,
+    timeout: float = 15.0,
+) -> dict[str, int]:
+    """Read blob byte sizes for `paths` at `commit_sha` via one `git ls-tree -r -l -z` call."""
+    clean_paths = [p.strip("/") for p in dict.fromkeys(paths) if p and p.strip("/")]
+    if (
+        not clean_paths
+        or repo_path is None
+        or not repo_path.exists()
+        or not commit_sha
+        or commit_sha.startswith("-")
+    ):
+        return {}
+    res = _run_git_raw(
+        repo_path,
+        ["--literal-pathspecs", "ls-tree", "-r", "-l", "-z", commit_sha, "--", *clean_paths],
+        timeout=timeout,
+    )
+    if res is None or res[0] != 0:
+        return {}
+    sizes: dict[str, int] = {}
+    for raw_record in res[1].split(b"\0"):
+        if not raw_record:
+            continue
+        meta, sep, raw_path = raw_record.partition(b"\t")
+        if not sep:
+            continue
+        meta_parts = meta.decode("utf-8", errors="replace").split()
+        if len(meta_parts) < 4 or meta_parts[1] != "blob":
+            continue
+        try:
+            size = int(meta_parts[3])
+        except ValueError:
+            continue
+        if size >= 0:
+            sizes[raw_path.decode("utf-8", errors="surrogateescape")] = size
+    return sizes
+
+
 def partition_targeted_fast_tests(
     tests: Sequence[str],
     *,
@@ -810,6 +923,7 @@ def partition_targeted_fast_tests(
     max_shards: int = 3,
     layout_members: tuple[str, ...] = (),
     legacy_fast_roots: tuple[str, ...] = (),
+    file_weights: Mapping[str, int] | None = None,
 ) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """Deterministically partition heavy targeted `fast` tests into balanced, cache-friendly shards.
 
@@ -820,6 +934,10 @@ def partition_targeted_fast_tests(
     if threshold <= 0 or max_shards < 2 or len(ordered) < threshold or len(ordered) < 2:
         return ()
 
+    weights = {
+        p: max(1, int(file_weights[p])) if file_weights is not None and p in file_weights else 1
+        for p in ordered
+    }
     members_sorted = tuple(sorted((m.rstrip("/") for m in layout_members if m), key=len, reverse=True))
     legacy_sorted = tuple(sorted((r.rstrip("/") for r in legacy_fast_roots if r), key=len, reverse=True))
 
@@ -828,13 +946,15 @@ def partition_targeted_fast_tests(
         bkey = _test_bucket_key(path, members_sorted, legacy_sorted)
         buckets.setdefault(bkey, []).append(path)
 
-    # Pure multi-domain fast path: emit stable `fast-domain-<member>` lanes when every
-    # test belongs to `domains/<name>` and domain buckets fit within `max_shards` & balance.
-    max_bucket = max(len(v) for v in buckets.values())
-    min_bucket = min(len(v) for v in buckets.values())
+    # 1. Pure multi-domain fast path when domain buckets are balanced in count & weight.
+    bucket_counts = [len(v) for v in buckets.values()]
+    bucket_weights = [sum(weights[p] for p in v) for v in buckets.values()]
+    max_bucket, min_bucket = max(bucket_counts), min(bucket_counts)
+    max_bweight, min_bweight = max(bucket_weights), min(bucket_weights)
     if (
         2 <= len(buckets) <= max_shards
         and all(kind == "member" and key.startswith("domains/") for kind, key in buckets)
+        and max_bweight <= 2 * min_bweight
         and (max_bucket <= threshold or (len(buckets) == max_shards and max_bucket <= 2 * min_bucket))
     ):
         return tuple(
@@ -842,55 +962,38 @@ def partition_targeted_fast_tests(
             for (_, key), paths in sorted(buckets.items(), key=lambda kv: kv[0][1])
         )
 
-    target_shards = min(
-        len(ordered),
-        max_shards,
-        max(2, (len(ordered) + threshold - 1) // threshold),
-    )
-    if target_shards < 2:
+    num_bins = min(len(ordered), max_shards, max(2, (len(ordered) + threshold - 1) // threshold))
+    if num_bins < 2:
         return ()
 
-    pieces: list[tuple[tuple[str, str], list[str]]] = [
-        (bkey, list(paths)) for bkey, paths in sorted(buckets.items())
-    ]
+    # 2a. Keep whole-bucket locality if whole-bucket LPT already yields balanced shards.
+    if len(buckets) >= num_bins:
+        whole_bins: list[list[str]] = [[] for _ in range(num_bins)]
+        whole_weights = [0] * num_bins
+        for bw, bpaths in sorted(
+            ((sum(weights[p] for p in v), v) for v in buckets.values()),
+            key=lambda item: (-item[0], -len(item[1]), item[1][0]),
+        ):
+            idx = min(range(num_bins), key=lambda i: (whole_weights[i], len(whole_bins[i]), i))
+            whole_bins[idx].extend(bpaths)
+            whole_weights[idx] += bw
+        counts = [len(b) for b in whole_bins]
+        if min(counts) > 0 and max(whole_weights) * 2 <= min(whole_weights) * 3 and max(counts) * 2 <= min(counts) * 3:
+            shards = sorted(tuple(sorted(b)) for b in whole_bins)
+            return tuple((f"fast-shard-{i + 1}", s) for i, s in enumerate(shards))
 
-    # Split largest pieces contiguously so we have enough balanced chunks without
-    # scattering tests from the same directory across unrelated shards.
-    while len(pieces) < target_shards or (
-        len(pieces) < max_shards and max(len(p[1]) for p in pieces) > threshold
-    ):
-        splittable = [idx for idx, (_, paths) in enumerate(pieces) if len(paths) >= 2]
-        if not splittable:
-            break
-        largest_idx = max(splittable, key=lambda idx: (len(pieces[idx][1]), -idx))
-        bkey, paths = pieces.pop(largest_idx)
-        mid = (len(paths) + 1) // 2
-        pieces.append((bkey, paths[:mid]))
-        pieces.append((bkey, paths[mid:]))
-
-    num_bins = min(max_shards, max(target_shards, len(pieces)))
-    if (
-        len(pieces) == num_bins
-        and max(len(p[1]) for p in pieces) > threshold
-        and max(len(p[1]) for p in pieces) > 2 * min(len(p[1]) for p in pieces)
-    ):
-        largest_idx = max(range(len(pieces)), key=lambda idx: (len(pieces[idx][1]), -idx))
-        if len(pieces[largest_idx][1]) >= 2:
-            bkey, paths = pieces.pop(largest_idx)
-            mid = (len(paths) + 1) // 2
-            pieces.append((bkey, paths[:mid]))
-            pieces.append((bkey, paths[mid:]))
-
+    # 2b. Otherwise, run a single deterministic file-level LPT pass by (-weight, path).
     bins: list[list[str]] = [[] for _ in range(num_bins)]
-    for _, paths in sorted(pieces, key=lambda item: (-len(item[1]), item[0], item[1][0])):
-        target_bin = min(range(num_bins), key=lambda idx: (len(bins[idx]), idx))
-        bins[target_bin].extend(paths)
+    bin_weights = [0] * num_bins
+    for path in sorted(ordered, key=lambda p: (-weights[p], p)):
+        idx = min(range(num_bins), key=lambda i: (bin_weights[i], len(bins[i]), i))
+        bins[idx].append(path)
+        bin_weights[idx] += weights[path]
 
-    non_empty = [tuple(sorted(b)) for b in bins if b]
-    if len(non_empty) < 2:
+    shards = sorted(tuple(sorted(b)) for b in bins if b)
+    if len(shards) < 2:
         return ()
-    non_empty.sort(key=lambda shard: shard[0])
-    return tuple((f"fast-shard-{idx + 1}", shard) for idx, shard in enumerate(non_empty))
+    return tuple((f"fast-shard-{i + 1}", s) for i, s in enumerate(shards))
 
 
 __all__ = [
@@ -901,4 +1004,5 @@ __all__ = [
     "compute_targeted_lane_inputs",
     "inspect_workspace_source_graph",
     "partition_targeted_fast_tests",
+    "read_git_blob_sizes",
 ]
