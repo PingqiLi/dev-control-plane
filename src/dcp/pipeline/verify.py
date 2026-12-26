@@ -19,19 +19,19 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
-from .verify_dispatch import dispatch_run_spec
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..core.cache import ImmutableCache
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
 from ..core.db import LANE_CACHE_TTL_SECONDS, StateDB
 from ..core.errors import ConflictError, ValidationError
 from ..core.projects import ProjectSpec
-from .verification_summary import pack_summary, unpack_summary
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
 from ..core.test_failures import ingest_verification_result, load_step_event_payloads
+from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
+from ..plugins.protocol import ProjectPlugin
 from .checkpoint_resume import (
     cleanup_live_events_runs,
     finalize_resumed_result,
@@ -39,15 +39,11 @@ from .checkpoint_resume import (
     plan_checkpoint_resume,
 )
 from .targeted_rerun import apply_targeted_nodeids_to_run_spec
-from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
-from ..plugins.protocol import ProjectPlugin
+from .verification_reuse import build_lane_callback, ci_rows, clean_interruption, record_lane
+from .verification_summary import pack_summary, unpack_summary
+from .verify_dispatch import dispatch_run_spec
 
 _LOG = logging.getLogger(__name__)
-
-
-# Existing rows predate modes and remain eligible. Filter before ORDER BY/LIMIT
-# so repeated prechecks cannot displace the last authoritative CI observation.
-_CI_ROWS = "coalesce(json_extract(summary_json, '$.mode'), '') NOT IN ('precheck', 'targeted_rerun')"
 
 
 def _precheck_commands(commands: tuple[CheckCommand, ...], *, fallback=True) -> tuple[CheckCommand, ...]:
@@ -307,17 +303,19 @@ class VerificationService:
             tree_shas[cmd.name] = tsha
         return tree_shas
 
+    def _lane_key(self, spec, plan, cmd, tree):
+        return spec.project_id, cmd.name, tree, self._lane_env_key(spec, plan, cmd), cmd.cmd_digest
+
     def _lookup_lane_cache(self, conn, spec, run_spec, tree_shas, run_id, now):
         hits = {}
         for cmd in run_spec.commands:
             tsha = tree_shas.get(cmd.name)
             if not tsha:
                 continue
-            env_key = self._lane_env_key(spec, run_spec, cmd)
             row = conn.execute(
                 "SELECT run_id, result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
                 "AND tree_sha = ? AND env_key = ? AND cmd_digest = ? AND created_at >= ?",
-                (spec.project_id, cmd.name, tsha, env_key, cmd.cmd_digest, now - LANE_CACHE_TTL_SECONDS),
+                (*self._lane_key(spec, run_spec, cmd, tsha), now - LANE_CACHE_TTL_SECONDS),
             ).fetchone()
             if row is not None:
                 raw = loads_strict_json(row["result_json"])
@@ -344,25 +342,17 @@ class VerificationService:
 
     def _record_lane_cache(self, conn, spec, plan, result, tree_shas, now):
         """Publish or retire lane evidence in the same transaction as the authoritative result."""
-        steps = {step.name: step for step in result.steps}
+        steps = {step.name: step for step in result.steps} if result.status != "uncertain" else {}
         for cmd in plan.commands:
-            tree = tree_shas.get(cmd.name)
-            if not tree:
-                continue
-            step = steps.get(cmd.name)
-            key = (spec.project_id, cmd.name, tree, self._lane_env_key(spec, plan, cmd), cmd.cmd_digest)
-            if not step or not step.passed or result.status == "uncertain":
-                conn.execute(
-                    "DELETE FROM lane_cache WHERE project_id=? AND lane_name=? AND tree_sha=? "
-                    "AND env_key=? AND cmd_digest=?", key,
-                )
-            elif not step.cached:
-                conn.execute(
-                    "INSERT OR REPLACE INTO lane_cache("
-                    "project_id, lane_name, tree_sha, env_key, cmd_digest, run_id, "
-                    "commit_sha, result_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (*key, result.run_id, result.commit_sha, canonical_text(step.to_dict()), now),
-                )
+            if tree := tree_shas.get(cmd.name):
+                key = self._lane_key(spec, plan, cmd, tree)
+                record_lane(conn, key, result.run_id, result.commit_sha, steps.get(cmd.name), now)
+
+    def _lane_callback(self, spec, plan, digest, run_id, tree_shas, now, resume_plan=None):
+        return build_lane_callback(
+            self.db, spec=spec, plan=plan, digest=digest, run_id=run_id,
+            tree_shas=tree_shas, lane_key_fn=self._lane_key, now=now, resume_plan=resume_plan,
+        )
 
     def _pin_attempt(self, pid: str, rid: str, digests: list[str]) -> None:
         with self.db.write() as conn:
@@ -388,12 +378,14 @@ class VerificationService:
         shared_venv_dir: Path | None,
         cancel_event: threading.Event | None,
         cached_steps: dict[str, StepResult],
+        on_step_complete: Callable[[StepResult], None] | None = None,
         capacity_priority: int = 0,
     ) -> VerificationResult:
         return dispatch_run_spec(
             run_id, run_spec, repo_slug=spec.repository_slug,
             executors={"local_sandbox": self.local_executor, "docker_host": self.docker_executor,
                        "github_actions": self.github_executor},
+            on_step_complete=on_step_complete,
             cached_steps=cached_steps, shared_venv_dir=shared_venv_dir, cancel_event=cancel_event,
             capacity_priority=capacity_priority,
             capacity_gate=self.capacity_gate, pin_digests=lambda refs: self._pin_attempt(spec.project_id, run_id, refs),
@@ -414,6 +406,14 @@ class VerificationService:
             return self._read_result(row).reused_for(plan.aggregate_key, "exact_plan"), False
         if row["status"] == "running":
             return self.find_running(plan.project_id, now=now, **fields), False
+        if clean_interruption(row, self.db.cas):
+            # Only lane evidence can survive a restart. Never revive an older
+            # exact pass or skip a real failure, uncertain result or active run.
+            with self.db.read() as conn:
+                for attempt in ci_rows(conn, plan.project_id, **fields, limit=-1):
+                    if not clean_interruption(attempt, self.db.cas):
+                        return None, attempt["status"] == "passed"
+            return None, True
         # A negative or unresolved exact attempt supersedes all older lane hits too.
         return None, False
 
@@ -575,6 +575,9 @@ class VerificationService:
                     shared_venv_dir=shared_venv_dir,
                     cancel_event=cancel_event,
                     cached_steps=cached_steps,
+                    on_step_complete=self._lane_callback(
+                        spec, resolved_spec, plan_digest, run_id, tree_shas or {}, now, resume_plan=resume_plan,
+                    ) if mode not in ("precheck", "targeted_rerun") else None,
                     capacity_priority=capacity_priority,
                 )
                 result, resumed_checkpoints, extra_pins = finalize_resumed_result(
@@ -924,16 +927,9 @@ class VerificationService:
         return prepared.result
 
     def _latest_ci_row(self, project_id, *, commit_sha, plan_digest=None, aggregate_key=None):
-        # Order attempts by admission. A late finish from an older worker cannot
-        # hide a newer attempt. rowid breaks ties when the clock has not advanced.
         with self.db.read() as conn:
-            return conn.execute(
-                "SELECT * FROM verification_runs WHERE project_id=? AND commit_sha=? "
-                "AND (? IS NULL OR aggregate_key=?) "
-                "AND (? IS NULL OR json_extract(summary_json, '$.plan_digest')=?) "
-                f"AND {_CI_ROWS} ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                (project_id, commit_sha, aggregate_key, aggregate_key, plan_digest, plan_digest),
-            ).fetchone()
+            return ci_rows(conn, project_id, commit_sha=commit_sha, plan_digest=plan_digest,
+                           aggregate_key=aggregate_key).fetchone()
 
     def find_passing(
         self,
@@ -1129,6 +1125,8 @@ class VerificationService:
                 reconciled = []
                 for pid, rid, summary, error_code in dead_runs:
                     updated = {**summary, "status": "failed", "error": error_code, "finished_at": ts, "reconciled_at": ts}
+                    if summary.get("error"):
+                        updated["lane_reuse_blocked"] = True
                     owner = uuid.uuid4().hex
                     writer = publications.enter_context(self.db.publication_scope(owner))
                     checkpoints, cp_digests, live_dir = harvest_run_live_events(
@@ -1142,10 +1140,16 @@ class VerificationService:
                     for pid, rid, summary_json, owner, pub_digests, cp_digests, live_dir in reconciled:
                         if pub_digests:
                             self.db.transfer_publication(conn, owner, pub_digests)
+                        # A step can fail or a user can request cancellation between
+                        # classification and settlement. Keep the veto in the hot row.
                         res = conn.execute(
-                            "UPDATE verification_runs SET status = 'failed', summary_json = ?, updated_at = ? "
+                            "UPDATE verification_runs SET status='failed', summary_json=CASE "
+                            "WHEN json_extract(summary_json,'$.lane_reuse_blocked') OR EXISTS ("
+                            "SELECT 1 FROM operations o WHERE o.project_id=verification_runs.project_id "
+                            "AND o.aggregate_key=verification_runs.aggregate_key AND o.state='cancel_requested') "
+                            "THEN json_set(?,'$.lane_reuse_blocked',1) ELSE ? END, updated_at=? "
                             "WHERE project_id = ? AND run_id = ? AND status = 'running'",
-                            (summary_json, ts, pid, rid),
+                            (summary_json, summary_json, ts, pid, rid),
                         )
                         if res.rowcount > 0:
                             interrupted.append(rid)

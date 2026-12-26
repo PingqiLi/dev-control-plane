@@ -30,7 +30,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from ..core.cas import ContentStore
 from ..core.contracts import (
@@ -45,6 +45,7 @@ from ..core.errors import ValidationError
 from ..core.schema import check_docker_image, check_safe_relpath, check_slug
 from .capacity import CapacityRejected, CapacityUnavailable, HostCapacityGate, acquire_capacity, parse_cpus, parse_memory_mb
 from ._output import ProcessOutput
+from ._step_completion import run_step
 from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
 
@@ -1111,6 +1112,7 @@ class DockerHostExecutor:
         *,
         cancel_event: threading.Event | None = None,
         precomputed_steps: dict[str, StepResult] | None = None,
+        on_step_complete: Callable[[StepResult], None] | None = None,
         capacity_priority: int = 0,
     ) -> VerificationResult:
         if not spec.source_repo_path:
@@ -1153,7 +1155,7 @@ class DockerHostExecutor:
                         with ThreadPoolExecutor(max_workers=workers) as pool:
                             futs = {
                                 pool.submit(
-                                    self._run_one,
+                                    run_step, self._run_one, on_step_complete,
                                     run_id,
                                     idx,
                                     cmd,

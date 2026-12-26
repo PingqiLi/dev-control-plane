@@ -23,10 +23,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from typing import Callable
 
 from ..core.cas import ContentStore
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
 from ._output import ProcessOutput
+from ._step_completion import run_step
 from .capacity import CapacityRejected, CapacityUnavailable, acquire_capacity, parse_cpus, parse_memory_mb
 from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
@@ -201,6 +203,7 @@ class LocalSandboxExecutor:
         shared_venv_dir: Path | None = None,
         cancel_event: threading.Event | None = None,
         precomputed_steps: dict[str, StepResult] | None = None,
+        on_step_complete: Callable[[StepResult], None] | None = None,
         capacity_priority: int = 0,
     ) -> VerificationResult:
         if not spec.source_repo_path:
@@ -264,7 +267,7 @@ class LocalSandboxExecutor:
                         with ThreadPoolExecutor(max_workers=workers) as pool:
                             futs = {
                                 pool.submit(
-                                    self._run_admitted,
+                                    run_step, self._run_admitted, on_step_complete,
                                     cmd, run_id=run_id,
                                     source_dir=ws.source_dir,
                                     base_env=base_env,

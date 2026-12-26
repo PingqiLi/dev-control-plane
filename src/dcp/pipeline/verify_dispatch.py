@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 
@@ -22,7 +23,8 @@ def operation_outcome(result, cancel_event=None):
 
 def dispatch_run_spec(run_id: str, run_spec: RunSpec, *, executors, repo_slug=None, capacity_gate=None,
                       capacity_priority: int = 0, cancel_event=None, cached_steps=None,
-                      shared_venv_dir=None, pin_digests=None):
+                      shared_venv_dir=None, pin_digests=None,
+                      on_step_complete: Callable[[StepResult], None] | None = None):
     """Pin run-local artifacts through a caller-supplied hook, when running on the central host."""
     def stopped(status, reason):
         return VerificationResult(run_id=run_id, project_id=run_spec.project_id,
@@ -48,6 +50,8 @@ def dispatch_run_spec(run_id: str, run_spec: RunSpec, *, executors, repo_slug=No
 
         def invoke(plan, pre):
             kwargs = {"cancel_event": cancel_event}
+            if on_step_complete is not None and is_builtin:
+                kwargs["on_step_complete"] = on_step_complete
             if capacity_priority and is_builtin:
                 kwargs["capacity_priority"] = capacity_priority
             if plan.executor == "local_sandbox" and (cached_steps is not None or shared_venv_dir is not None):

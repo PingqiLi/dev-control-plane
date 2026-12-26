@@ -28,6 +28,7 @@ from ..core.cas import ContentStore
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
 from ..core.db import StateDB
 from ..core.errors import ValidationError
+from ..core.schema import DEFAULT_JSON_MAX_BYTES, loads_strict_json
 from ..core.test_events import parse_pytest_events_dir
 from ..executors.pytest_events_runtime import is_pytest_command
 from .targeted_rerun import rewrite_command_for_targeted_nodeids, validate_targeted_nodeids
@@ -255,6 +256,8 @@ def _is_clean_restart_interruption(row_status: str, summary: dict[str, Any], pla
         return False
     if summary.get("reconciled_at") is None:
         return False
+    if summary.get("lane_reuse_blocked") or summary.get("cancelled"):
+        return False
     if summary.get("mode") in ("precheck", "targeted_rerun"):
         return False
     if summary.get("plan_digest") != plan_digest:
@@ -325,6 +328,21 @@ def _validate_lane_checkpoint(
     return ev_sha, completed, remaining, collected_count, completed_nodeids_count
 
 
+def _unpack_unblocked_summary(raw_summary: str, cas: ContentStore) -> dict[str, Any] | None:
+    try:
+        hot = loads_strict_json(
+            raw_summary, max_bytes=max(len(raw_summary.encode("utf-8")), DEFAULT_JSON_MAX_BYTES)
+        )
+        if not isinstance(hot, dict) or hot.get("lane_reuse_blocked"):
+            return None
+        summary = unpack_summary(raw_summary, cas) if "summary_parts" in hot else hot
+    except Exception:
+        return None
+    if not isinstance(summary, dict) or summary.get("lane_reuse_blocked"):
+        return None
+    return summary
+
+
 def plan_checkpoint_resume(
     db: StateDB,
     project_id: str,
@@ -355,11 +373,8 @@ def plan_checkpoint_resume(
         return None
 
     prev = rows[0]
-    try:
-        prev_summary = unpack_summary(prev["summary_json"], db.cas)
-    except Exception:
-        return None
-    if not isinstance(prev_summary, dict):
+    prev_summary = _unpack_unblocked_summary(prev["summary_json"], db.cas)
+    if prev_summary is None:
         return None
     if not _is_clean_restart_interruption(str(prev["status"]), prev_summary, plan_digest):
         return None
@@ -374,11 +389,8 @@ def plan_checkpoint_resume(
             break
         if older_status != "failed":
             return None
-        try:
-            older_summary = unpack_summary(older["summary_json"], db.cas)
-        except Exception:
-            return None
-        if not isinstance(older_summary, dict):
+        older_summary = _unpack_unblocked_summary(older["summary_json"], db.cas)
+        if older_summary is None:
             return None
         if not _is_clean_restart_interruption(older_status, older_summary, plan_digest):
             return None
@@ -423,6 +435,17 @@ def plan_checkpoint_resume(
     )
 
 
+def resumed_step_events_ok(step: StepResult) -> bool:
+    if not isinstance(step.test_summary, dict):
+        return True
+    return (
+        step.test_summary.get("capture_status") != "unknown"
+        and int(step.test_summary.get("failed") or 0) == 0
+        and int(step.test_summary.get("collect_errors") or 0) == 0
+        and int(step.test_summary.get("worker_crashes") or 0) == 0
+    )
+
+
 def finalize_resumed_result(
     result: VerificationResult,
     resolved_spec: RunSpec,
@@ -445,14 +468,7 @@ def finalize_resumed_result(
         if lp is None:
             final_steps.append(step)
             continue
-        ev_ok = True
-        if isinstance(step.test_summary, dict):
-            ev_ok = (
-                step.test_summary.get("capture_status") != "unknown"
-                and int(step.test_summary.get("failed") or 0) == 0
-                and int(step.test_summary.get("collect_errors") or 0) == 0
-                and int(step.test_summary.get("worker_crashes") or 0) == 0
-            )
+        ev_ok = resumed_step_events_ok(step)
         if step.passed and ev_ok:
             final_steps.append(replace(step, argv=lp.original_cmd.argv))
             resumed_checkpoints[step.name] = {
