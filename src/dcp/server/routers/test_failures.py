@@ -54,6 +54,7 @@ class TestFailuresRouterMixin:
         cases = self.test_failures.list_cases(
             pid,
             status=str(query["status"]).strip() if query.get("status") else None,
+            last_outcome=str(query["last_outcome"]).strip() if query.get("last_outcome") else None,
             task_id=str(query["task_id"]).strip() if query.get("task_id") else None,
             run_id=str(query["run_id"]).strip() if query.get("run_id") else None,
             lane=str(query["lane"]).strip() if query.get("lane") else None,

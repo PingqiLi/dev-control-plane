@@ -2412,11 +2412,11 @@ def _handle_worktree(args: argparse.Namespace) -> int:
             res = gc_worktrees(
                 project_id=getattr(args, "project", None),
                 stale_commits=int(getattr(args, "stale_commits", DEFAULT_BEHIND_WARN_COMMITS)),
-                apply=bool(getattr(args, "apply", False)),
-                hooks=not args.no_hooks,
-                force=args.force,
+                apply=bool(getattr(args, "apply", False)), hooks=not args.no_hooks, force=args.force,
                 registry_path=getattr(args, "mirrors_file", None),
                 landed_grace_seconds=getattr(args, "landed_grace_seconds", None),
+                config_path=getattr(args, "config", None), core_url=getattr(args, "core_url", None),
+                token_env=getattr(args, "token_env", None), db_path=getattr(args, "db", None),
             )
         except (ValueError, RuntimeError) as exc:
             raise ValidationError(str(exc)) from exc

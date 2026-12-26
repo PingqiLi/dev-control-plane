@@ -84,7 +84,7 @@ class DeliveryService:
                 "claim_token": op.payload.get("claim_token"), "fence_token": fence.get("fence_token"),
                 "commit_sha": intent["source_commit"], "target_branch": intent["target_branch"],
                 "merged_commit_sha": merged, "target_state": "awaiting_acceptance",
-                "summary": {**(fence.get("verification_summary") or {}), "commit_sha": merged,
+                "summary": {**(fence.get("verification_summary") or {}), "commit_sha": merged, "source_commit_sha": intent["source_commit"],
                             "post_land_review_required": True}, "sync_github": op.payload.get("sync_github"),
             }
         self.tasks.validate_settlement_owner(task, pending, strict=True)

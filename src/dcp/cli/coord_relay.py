@@ -260,6 +260,8 @@ class CoordRelayRunner:
         payload.update(
             outcome=result.outcome, detail=result.detail[:512], external_ref=result.external_ref
         )
+        if not result.retryable:
+            payload["retryable"] = False
         outcome = result.outcome
         detail = result.detail[:512]
         try:

@@ -456,23 +456,75 @@ def scan_transcript_for_compaction(
     return found, size
 
 
-def _prune_old_session_files(sessions_dir: Path, now: float) -> None:
+def prune_stale_session_files(
+    sessions_dir: Path | None = None,
+    *,
+    max_age_seconds: float = _SESSION_STATE_TTL_SECONDS,
+    max_entries: int | None = None,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Remove expired `.json` session files under non-blocking flock while preserving `.lock` anchors."""
+    import stat
+
+    target_dir = sessions_dir if sessions_dir is not None else _sessions_dir()
+    if not target_dir.is_dir():
+        return {"removed_files": 0, "skipped_locked": 0, "skipped_fresh": 0}
+    cur_now = time.time() if now is None else float(now)
+    cutoff = cur_now - max(0.0, float(max_age_seconds))
+    removed = skipped_locked = skipped_fresh = checked = 0
     try:
-        cutoff = now - _SESSION_STATE_TTL_SECONDS
-        checked = 0
-        for child in sessions_dir.iterdir():
-            if checked >= 64:
-                break
-            checked += 1
-            if child.suffix not in (".json", ".lock"):
+        entries = target_dir.iterdir() if max_entries is not None else sorted(target_dir.iterdir())
+    except OSError:
+        return {"removed_files": 0, "skipped_locked": 0, "skipped_fresh": 0}
+    for child in entries:
+        if max_entries is not None and checked >= max_entries:
+            break
+        checked += 1
+        if child.suffix != ".json" or child.is_symlink() or not child.is_file():
+            continue
+        try:
+            if child.stat().st_mtime >= cutoff:
+                skipped_fresh += 1
+                continue
+        except OSError:
+            continue
+        lock_path = child.with_suffix(".lock")
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            skipped_locked += 1
+            continue
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                skipped_locked += 1
                 continue
             try:
-                if child.stat().st_mtime < cutoff:
-                    child.unlink(missing_ok=True)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
+                skipped_locked += 1
                 continue
-    except OSError:
-        pass
+            try:
+                if child.stat().st_mtime >= cutoff:
+                    skipped_fresh += 1
+                    continue
+                child.unlink(missing_ok=True)
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                skipped_locked += 1
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+    return {"removed_files": removed, "skipped_locked": skipped_locked, "skipped_fresh": skipped_fresh}
+
+
+def _prune_old_session_files(sessions_dir: Path, now: float) -> None:
+    prune_stale_session_files(sessions_dir, max_entries=64, now=now)
 
 
 def _session_path(session_key: str) -> Path:

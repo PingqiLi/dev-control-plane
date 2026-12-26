@@ -219,7 +219,8 @@ def setup(receipt: dict, record: dict, settings: Settings, enabled: bool) -> dic
 
 
 def collect(mirror: Path, path: Path, project_id: str, branch: str, record: dict | None, *,
-            remove: bool, enabled: bool, force: bool, git, configured_root: Path | None = None) -> dict:
+            remove: bool, enabled: bool, force: bool, git, configured_root: Path | None = None,
+            verify_before_remove=None) -> dict:
     """Only a successful Git removal releases the reservation, even with --force."""
     receipt = _metadata(path, branch, record)
     receipt["removed"] = False
@@ -228,14 +229,20 @@ def collect(mirror: Path, path: Path, project_id: str, branch: str, record: dict
         return receipt
     try:
         with checkout_lock(path):
-            return _remove(mirror, path, project_id, branch, receipt, enabled, force, git, configured_root)
+            return _remove(
+                mirror, path, project_id, branch, receipt, enabled, force, git, configured_root,
+                verify_before_remove=verify_before_remove,
+            )
     except (BlockingIOError, FileNotFoundError) as exc:
         reason = "lifecycle operation in progress" if isinstance(exc, BlockingIOError) else "worktree disappeared"
         receipt["hooks"]["teardown"] = {"stage": "teardown", "status": "skipped", "reason": reason}
         return {**receipt, "remove_error": reason}
 
 
-def _remove(mirror, path, project_id, branch, receipt, enabled, force, git, configured_root=None):
+def _remove(
+    mirror, path, project_id, branch, receipt, enabled, force, git, configured_root=None, *,
+    verify_before_remove=None,
+):
     from .worktree_gc import (
         cleanup_empty_worktree_parent,
         purge_staged_dirs,
@@ -243,6 +250,10 @@ def _remove(mirror, path, project_id, branch, receipt, enabled, force, git, conf
         stage_ignored_heavy_dirs,
     )
 
+    if verify_before_remove is not None:
+        if abort_reason := verify_before_remove():
+            receipt["hooks"]["teardown"] = {"stage": "teardown", "status": "skipped", "reason": abort_reason}
+            return {**receipt, "remove_error": abort_reason}
     try:
         settings = configure(project_id) if enabled else Settings()
         if settings.teardown and receipt["port_slot"] is None:
@@ -257,6 +268,9 @@ def _remove(mirror, path, project_id, branch, receipt, enabled, force, git, conf
         if not force:
             return {**receipt, "remove_error": error}
         receipt["hooks"]["teardown"]["forced"] = True
+    if verify_before_remove is not None:
+        if abort_reason := verify_before_remove():
+            return {**receipt, "remove_error": abort_reason}
     staged = stage_ignored_heavy_dirs(path, git)
     result = git(mirror, "worktree", "remove", str(path), timeout=60)
     if result.returncode:

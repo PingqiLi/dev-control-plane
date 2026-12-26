@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable
 
 from .builtins import _env_for_executable, resolve_codex_binary
+from .codex_coord import ARCHIVED_SESSION_ERROR_MARKERS
 from .headless import (
     RUNTIME_ENV,
     _build_sanitized_env,
@@ -42,7 +43,7 @@ _INTERRUPT_GRACE_SEC = 5.0
 _MAX_LINE_BYTES = 16 * 1024 * 1024
 _RUN_ID_RE = re.compile(r"r-[0-9a-f]{6,16}")
 _MAX_THREAD_TITLE_LEN = 72
-_ARCHIVED_ERR_MARKERS = ("is archived", "unarchive it first", "archived session", "archived thread")
+_ARCHIVED_ERR_MARKERS = ARCHIVED_SESSION_ERROR_MARKERS
 
 
 class ProtocolStartupError(RuntimeError):

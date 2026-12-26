@@ -45,6 +45,9 @@ def register_failures_commands(sub: Any, add_project_arg: Any) -> None:
     p_list = fsub.add_parser("list", help="list recorded CI test failure cases")
     add_project_arg(p_list)
     p_list.add_argument("--status", choices=("open", "resolved", "unknown"), default=None)
+    p_list.add_argument(
+        "--last-outcome", dest="last_outcome", choices=("passed", "failed", "unknown", "interrupted"), default=None
+    )
     p_list.add_argument("--task-id", default=None)
     p_list.add_argument("--run-id", default=None)
     p_list.add_argument("--lane", default=None)
@@ -102,7 +105,7 @@ def run_failures_command(args: Any, *, client: Any, emit: Any, resolve_project_i
     if action == "list":
         params = {
             k: v
-            for k in ("status", "task_id", "run_id", "lane", "nodeid", "commit_sha", "limit")
+            for k in ("status", "last_outcome", "task_id", "run_id", "lane", "nodeid", "commit_sha", "limit")
             if (v := getattr(args, k, None)) is not None
         }
         qs = ("?" + urlencode(params)) if params else ""

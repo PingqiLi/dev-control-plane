@@ -52,6 +52,7 @@ class WakeAttemptResult:
     detail: str
     external_ref: str | None = None
     capability: str = CAP_HOOK_ONLY
+    retryable: bool = True
 
 
 def valid_session_address(value: Any) -> bool:

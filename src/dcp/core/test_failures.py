@@ -47,6 +47,7 @@ _LOG = logging.getLogger(__name__)
 
 VALID_CASE_STATUSES = frozenset({"open", "resolved", "unknown"})
 VALID_MUTABLE_STATUSES = frozenset({"open", "resolved"})
+VALID_LAST_OUTCOMES = frozenset({"passed", "failed", "unknown", "interrupted"})
 UNKNOWN_NODEID_PREFIX = "<unknown:"
 UNKNOWN_FINGERPRINT = "ef-unknown"
 
@@ -750,6 +751,7 @@ class TestFailureStore:
         project_id: str,
         *,
         status: str | None = None,
+        last_outcome: str | None = None,
         task_id: str | None = None,
         run_id: str | None = None,
         lane: str | None = None,
@@ -759,6 +761,10 @@ class TestFailureStore:
     ) -> list[dict[str, Any]]:
         if status is not None and status not in VALID_CASE_STATUSES:
             raise ValidationError(f"invalid failure status {status!r}; expected one of {sorted(VALID_CASE_STATUSES)}")
+        if last_outcome is not None and last_outcome not in VALID_LAST_OUTCOMES:
+            raise ValidationError(
+                f"invalid last_outcome {last_outcome!r}; expected one of {sorted(VALID_LAST_OUTCOMES)}"
+            )
         eff_limit = max(1, min(int(limit), 500))
         with self.db.read() as conn:
             if not _table_exists(conn):
@@ -768,6 +774,9 @@ class TestFailureStore:
             if status is not None:
                 where.append("c.status = ?")
                 params.append(status)
+            if last_outcome is not None:
+                where.append("c.last_outcome = ?")
+                params.append(last_outcome)
             if nodeid is not None:
                 where.append("c.nodeid = ?")
                 params.append(nodeid)

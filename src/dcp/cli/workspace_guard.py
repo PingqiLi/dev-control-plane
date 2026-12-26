@@ -780,7 +780,9 @@ def sync_mirrors(
     if bool(sync_all) and auto_gc is not False:
         from .worktree_gc import maybe_auto_gc_worktrees
 
-        payload["auto_worktree_gc"] = maybe_auto_gc_worktrees(registry_path=registry_path)
+        payload["auto_worktree_gc"] = maybe_auto_gc_worktrees(
+            registry_path=registry_path, config_path=config_path, core_url=core_url, token_env=token_env
+        )
     return payload
 
 
@@ -2203,12 +2205,21 @@ def gc_worktrees(
     landed_grace_seconds: float | None = None,
     fresh_grace_seconds: float = 0.0,
     prune_orphans: bool = True,
+    config_path: Path | None = None,
+    core_url: str | None = None,
+    token_env: str | None = None,
+    db_path: Path | None = None,
+    task_state_fetcher: Any = None,
 ) -> dict[str, Any]:
     import time
     from . import worktree_gc, worktree_hooks
 
     eff_landed_grace = worktree_gc.parse_landed_grace_seconds(landed_grace_seconds)
     eff_fresh_grace = max(0.0, float(fresh_grace_seconds))
+    lookup_task = worktree_gc.make_task_lookup(
+        task_state_fetcher=task_state_fetcher,
+        config_path=config_path, core_url=core_url, token_env=token_env, db_path=db_path,
+    )
 
     projects = load_mirrors_registry(registry_path)
     if project_id:
@@ -2256,6 +2267,7 @@ def gc_worktrees(
                 stale_commits=stale_commits, eff_landed_grace=eff_landed_grace, eff_fresh_grace=eff_fresh_grace,
                 apply=apply, hooks=hooks, force=force, slots=slots,
                 git=_git_text, read_claim_fn=read_local_claim_state,
+                lookup_task=lookup_task,
             )
             if row is not None:
                 wt_reports.append(row)

@@ -1002,9 +1002,11 @@ class CoordinationStore:
 
     def settle_delivery(
         self, project_id: str, message_id: str, *, claim_token: str, outcome: str,
-        detail: str | None = None, external_ref: str | None = None, now: float | None = None,
+        detail: str | None = None, external_ref: str | None = None, retryable: bool = True,
+        now: float | None = None,
     ) -> dict[str, Any]:
         require(outcome in _OUTCOMES, "invalid delivery outcome")
+        require(type(retryable) is bool, "retryable must be a boolean")
         if external_ref is not None:
             check_text(external_ref, "external_ref", max_len=512)
         require(detail is None or isinstance(detail, str), "detail must be text")
@@ -1026,7 +1028,7 @@ class CoordinationStore:
                 state = "delivered"
             elif outcome == "suppressed":
                 state = "suppressed"
-            elif outcome == "failed" and row["delivery_attempts"] < MAX_DELIVERY_ATTEMPTS:
+            elif outcome == "failed" and retryable and row["delivery_attempts"] < MAX_DELIVERY_ATTEMPTS:
                 retry_at = ts + 5 * 2 ** (row["delivery_attempts"] - 1)
             if row["state"] == "acked":
                 state = "acked"

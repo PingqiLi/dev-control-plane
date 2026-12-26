@@ -1610,7 +1610,7 @@ def _execute_operation(
                             **owner_receipt, "task_id": task_id, "claim_token": expected_ct,
                             "commit_sha": head, "merged_commit_sha": merged_sha, "target_branch": merge_target_branch,
                             "target_state": "awaiting_acceptance", "sync_github": payload.get("sync_github"),
-                            "summary": {**verification_summary, "commit_sha": merged_sha, "pr_number": pr_number,
+                            "summary": {**verification_summary, "commit_sha": merged_sha, "source_commit_sha": head, "pr_number": pr_number,
                                         "base_sha": proof["base_sha"], "path_operation_id": op.operation_id,
                                         "changed_files": list(paths[:64]), "changed_files_complete": len(paths) <= 64,
                                         "post_land_review_required": True},
@@ -1725,7 +1725,7 @@ def _execute_operation(
         if task_id:
             summary_paths = changed if landed_paths is None else landed_paths
             summary_payload = {
-                "commit_sha": merged_sha, "base_sha": merge_info.get("old_base_sha"), "path_operation_id": op.operation_id,
+                "commit_sha": merged_sha, "source_commit_sha": head, "base_sha": merge_info.get("old_base_sha"), "path_operation_id": op.operation_id,
                 "changed_files": list(summary_paths[:64]),
                 "changed_files_complete": bool(summary_paths) and len(summary_paths) <= 64 and (
                     landed_paths is not None or payload.get("changed_files_verified") is True

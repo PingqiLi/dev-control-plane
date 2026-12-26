@@ -32,14 +32,14 @@ Settled verification runs ingest factual failure records into two SQLite tables 
 ### Query and inspect failures
 
 ```sh
-dcp failures list --project <PROJECT_ID> --status open
+dcp failures list --project <PROJECT_ID> --status open --last-outcome failed
 dcp failures list --project <PROJECT_ID> --task-id <TASK_ID> --format markdown
 dcp failures show <CASE_ID> --project <PROJECT_ID>
 ```
 
 Corresponding HTTP routes (`operations:read` scope):
 
-- `GET /v1/projects/{pid}/test-failures` (optional filters: `status`, `task_id`, `run_id`, `lane`, `nodeid`, `commit_sha`, `limit`)
+- `GET /v1/projects/{pid}/test-failures` (optional filters: `status`, `last_outcome` (`passed` | `failed` | `unknown` | `interrupted`), `task_id`, `run_id`, `lane`, `nodeid`, `commit_sha`, `limit`)
 - `GET /v1/projects/{pid}/test-failures/{case_id}`
 
 ### Attach optional human notes or mark resolved/reopened

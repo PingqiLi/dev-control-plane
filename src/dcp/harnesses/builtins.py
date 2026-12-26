@@ -553,8 +553,25 @@ class CodexAdapter:
         timeout_seconds: float = 15.0,
         allow_headless_resume: bool = False,
     ) -> WakeAttemptResult:
-        from .codex_coord import hooks_ready, route_delivery, thread_delivery_lock
+        from .codex_coord import (
+            format_archived_session_error,
+            hooks_ready,
+            is_archived_session_error,
+            route_delivery,
+            thread_delivery_lock,
+        )
         from .coord_state import record_relay_delivery
+
+        def _classify_failure(res: WakeAttemptResult) -> WakeAttemptResult:
+            if res.outcome == "failed" and is_archived_session_error(res.detail):
+                return WakeAttemptResult(
+                    "failed",
+                    format_archived_session_error(res.detail),
+                    external_ref=res.external_ref,
+                    capability=res.capability,
+                    retryable=False,
+                )
+            return res
 
         thread = _uuid(target_thread)
         if not thread or thread != ref.target_owner_thread:
@@ -584,7 +601,7 @@ class CodexAdapter:
                     timeout_seconds,
                 )
                 if result.outcome != "wake_enqueued":
-                    return result
+                    return _classify_failure(result)
                 for line in stdout.splitlines():
                     try:
                         event = json.loads(line)
@@ -602,7 +619,7 @@ class CodexAdapter:
                 [binary, "queue", "--thread", thread, "--message", prompt], timeout_seconds
             )
             if result.outcome != "wake_enqueued":
-                return result
+                return _classify_failure(result)
             receipt = re.search(
                 rf"Queued message ([\w-]{{1,512}}) for thread {thread}\.(?:\s|$)", stdout, re.I
             )

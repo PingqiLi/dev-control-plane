@@ -85,7 +85,7 @@ def test_local_maintenance_ignores_empty_env_and_profile_without_target(tmp_path
 
 
 @pytest.mark.parametrize("argv", [
-    ["worktree", "gc", "--dry-run"], ["mirror", "list"], ["project", "lint", "project.toml"],
+    ["mirror", "list"], ["project", "lint", "project.toml"],
     ["coord", "doctor"],
 ])
 def test_local_tools_ignore_implicit_remote_target(tmp_path, monkeypatch, capsys, argv):
@@ -101,6 +101,18 @@ def test_local_tools_ignore_implicit_remote_target(tmp_path, monkeypatch, capsys
     assert not capsys.readouterr().err
     assert not (tmp_path / ".local/state/dcp/state.sqlite3").exists()
     assert failure(capsys, ["--config", str(config), *argv], 2)["code"] == "usage_error"
+
+
+def test_worktree_gc_accepts_remote_target_without_creating_local_db(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / ".config/dcp/client.toml"
+    monkeypatch.setenv("DCP_MIRRORS_FILE", str(tmp_path / "mirrors.json"))
+    config.parent.mkdir(parents=True)
+    config.write_text('core_url = "http://profile.test"')
+    assert main(["--config", str(config), "worktree", "gc", "--dry-run"]) == 0
+    assert not capsys.readouterr().err
+    assert not (tmp_path / ".local/state/dcp/state.sqlite3").exists()
 
 
 @pytest.mark.parametrize("argv", [

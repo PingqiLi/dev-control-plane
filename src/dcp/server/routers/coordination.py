@@ -332,6 +332,7 @@ class CoordinationRouterMixin:
         receipt = self.coordination.settle_delivery(
             pid, check_text(body.get("message_id"), "message_id"), claim_token=body["claim_token"],
             outcome=body["outcome"], detail=body.get("detail"), external_ref=body.get("external_ref"),
+            retryable=body.get("retryable", True),
         )
         return HttpResponse(200, {"delivery": receipt})
 

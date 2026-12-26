@@ -193,6 +193,7 @@ _ACTION_MODES = {
     **{("coord", action): "local_tool" for action in ("install-hooks", "uninstall-hooks", "doctor", "setup-sidecar", "install-service")},
     ("mirror", "sync"): "remote_only",
     ("worktree", "create"): "remote_capable",
+    ("worktree", "gc"): "remote_capable",
     ("hook", "coord-watch"): "remote_capable",
     **{("hook", action): "remote_only" for action in ("status", "inspect", "task-watch")},
 }

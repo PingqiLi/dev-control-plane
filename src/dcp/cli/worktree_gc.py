@@ -27,6 +27,7 @@ DEFAULT_AUTO_GC_LANDED_GRACE_SECONDS = 600.0
 DEFAULT_AUTO_GC_FRESH_GRACE_SECONDS = 1800.0
 DEFAULT_ORPHAN_MIN_AGE_SECONDS = 24 * 3600.0
 DEFAULT_TRASH_MIN_AGE_SECONDS = 3600.0
+DEFAULT_STALE_SESSION_MAX_AGE_SECONDS = 7 * 86400.0
 TRASH_PREFIX = ".dcp-gc-trash-"
 HEAVY_IGNORED_DIR_NAMES: tuple[str, ...] = (
     ".venv",
@@ -427,6 +428,195 @@ def _detached_head_retain_reason(mirror: Path, head: str, git: Any) -> str:
     return ""
 
 
+def _normalize_task_record(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        st = raw.strip().lower()
+        return {"state": st, "updated_at": None, "source_commit_sha": None, "commit_sha": None} if st else None
+    if not isinstance(raw, dict):
+        return None
+    st = str(raw.get("state") or "").strip().lower()
+    if not st:
+        return None
+    ctx = raw.get("context") if isinstance(raw.get("context"), dict) else {}
+    summary = ctx.get("completion_summary") if isinstance(ctx.get("completion_summary"), dict) else {}
+    raw_updated = raw.get("updated_at")
+    if raw_updated is None:
+        raw_updated = summary.get("landed_at")
+    updated_at = (
+        float(raw_updated)
+        if isinstance(raw_updated, (int, float)) and not isinstance(raw_updated, bool)
+        else None
+    )
+    src_sha = str(raw.get("source_commit_sha") or summary.get("source_commit_sha") or "").strip() or None
+    commit_sha = str(raw.get("commit_sha") or summary.get("commit_sha") or "").strip() or None
+    return {
+        "state": st,
+        "updated_at": updated_at,
+        "source_commit_sha": src_sha,
+        "commit_sha": commit_sha,
+    }
+
+
+def fetch_project_task_states(
+    project_id: str,
+    *,
+    config_path: Path | None = None,
+    core_url: str | None = None,
+    token_env: str | None = None,
+    db_path: Path | None = None,
+    timeout_seconds: float = 5.0,
+) -> dict[str, dict[str, Any]]:
+    """Read-only batch lookup of task terminal metadata for one project, degrading to `{}` on error."""
+    pid = str(project_id or "").strip()
+    if not pid:
+        return {}
+    if db_path is not None:
+        import sqlite3
+
+        path = Path(db_path).expanduser()
+        if not path.is_file():
+            return {}
+        try:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+            try:
+                rows = conn.execute(
+                    "SELECT task_id, state, updated_at, context_json FROM tasks WHERE project_id = ?",
+                    (pid,),
+                ).fetchall()
+            finally:
+                conn.close()
+            out: dict[str, dict[str, Any]] = {}
+            for tid, st, updated_at, ctx_json in rows:
+                if not tid or not st:
+                    continue
+                try:
+                    ctx = json.loads(ctx_json) if isinstance(ctx_json, str) and ctx_json else {}
+                except ValueError:
+                    ctx = {}
+                out[str(tid)] = {"state": st, "updated_at": updated_at, "context": ctx}
+            return out
+        except (OSError, sqlite3.Error):
+            return {}
+
+    import urllib.error
+    import urllib.request
+    from urllib.parse import quote
+    from .workspace_guard import read_client_origin_and_token
+
+    origin, token = read_client_origin_and_token(
+        config_path=config_path, core_url=core_url, token_env=token_env
+    )
+    if not origin:
+        return {}
+    url = f"{origin.rstrip('/')}/v1/projects/{quote(pid, safe='')}/tasks"
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.5, float(timeout_seconds))) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return {}
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        return {}
+    return {
+        str(item["task_id"]): item
+        for item in tasks
+        if isinstance(item, dict) and item.get("task_id")
+    }
+
+
+def make_task_lookup(
+    *,
+    task_state_fetcher: Any = None,
+    config_path: Path | None = None,
+    core_url: str | None = None,
+    token_env: str | None = None,
+    db_path: Path | None = None,
+):
+    """Return a per-project cached `lookup(project_id, task_id) -> task_info | None` callback."""
+    cache: dict[str, dict[str, dict[str, Any]]] = {}
+    fetcher = task_state_fetcher or (
+        lambda project: fetch_project_task_states(
+            project, config_path=config_path, core_url=core_url, token_env=token_env, db_path=db_path
+        )
+    )
+
+    def _lookup(project_id: str, task_id: str) -> dict[str, Any] | None:
+        if project_id not in cache:
+            try:
+                raw = fetcher(project_id)
+            except Exception:
+                raw = {}
+            normalized: dict[str, dict[str, Any]] = {}
+            if isinstance(raw, dict):
+                for tid, val in raw.items():
+                    if tid and (rec := _normalize_task_record(val)) is not None:
+                        normalized[str(tid)] = rec
+            cache[project_id] = normalized
+        return cache[project_id].get(task_id)
+
+    return _lookup
+
+
+def sweep_stale_session_files(
+    sessions_dir: Path | None = None,
+    *,
+    max_age_seconds: float = DEFAULT_STALE_SESSION_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Delegate stale `.json` session cleanup to `guard_session.prune_stale_session_files`."""
+    from .guard_session import prune_stale_session_files
+
+    return prune_stale_session_files(sessions_dir, max_age_seconds=max_age_seconds, now=now)
+
+
+def _is_full_hex_sha(value: str) -> bool:
+    return len(value) == 40 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _server_done_matches_head(
+    mirror_resolved: Path, wt_head: str, task_info: dict[str, Any], git: Any
+) -> bool:
+    """Confirm that `wt_head` is the unique, explicit source commit delivered by a `done` task."""
+    head = wt_head.strip().lower()
+    if not _is_full_hex_sha(head):
+        return False
+    source_sha = task_info.get("source_commit_sha")
+    if source_sha:
+        clean_src = source_sha.strip().lower()
+        return _is_full_hex_sha(clean_src) and clean_src == head
+    commit_sha = task_info.get("commit_sha")
+    if not commit_sha:
+        return False
+    try:
+        res = git(
+            mirror_resolved,
+            "log",
+            "-1",
+            "--format=%(trailers:key=DCP-Source-Commit,valueonly)",
+            commit_sha,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if res.returncode != 0:
+        return False
+    trailers = [line.strip().lower() for line in res.stdout.splitlines() if line.strip()]
+    if not trailers or not all(_is_full_hex_sha(val) for val in trailers):
+        return False
+    unique = set(trailers)
+    return len(unique) == 1 and next(iter(unique)) == head
+
+
+def _claim_identity(claim: dict[str, Any] | None) -> tuple[str, str, str] | None:
+    if not claim:
+        return None
+    return (str(claim.get("project_id") or ""), str(claim.get("task_id") or ""), str(claim.get("claim_token") or ""))
+
+
 def evaluate_worktree_retention(
     *,
     mirror_resolved: Path,
@@ -445,50 +635,105 @@ def evaluate_worktree_retention(
     broken_git: bool,
     now_ts: float,
     git: Any,
-    read_claim_fn: Any,
-) -> tuple[int | None, str, bool]:
-    """Evaluate unmerged commits, active claims, and grace windows before GC removal."""
+    active_claim: dict[str, Any] | None,
+    lookup_task: Any = None,
+) -> tuple[int | None, str, bool, str | None]:
+    """Evaluate unmerged commits, active claims, server terminal states, and grace windows before GC."""
     ahead_count: int | None = None
     if wt_head and canon_sha:
         if wt_head == canon_sha or merged:
             ahead_count = 0
         else:
-            ahead_res = git(mirror_resolved, "rev-list", "--count", f"{canon_sha}..{wt_head}", timeout=10)
-            if ahead_res.returncode == 0:
+            try:
+                ahead_res = git(mirror_resolved, "rev-list", "--count", f"{canon_sha}..{wt_head}", timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                ahead_res = None
+            if ahead_res is not None and ahead_res.returncode == 0:
                 try:
                     ahead_count = int(ahead_res.stdout.strip())
                 except ValueError:
                     ahead_count = None
 
-    active_claim = read_claim_fn(wt_resolved) if (exists and not broken_git) else None
+    server_task_state: str | None = None
     if active_claim and not landed_exact_head:
-        reason = f"Active DCP claim ({active_claim['project_id']}/{active_claim['task_id']}) is not landed."
-        return ahead_count, reason, False
+        claim_pid = str(active_claim["project_id"])
+        claim_tid = str(active_claim["task_id"])
+        claim_ref = f"{claim_pid}/{claim_tid}"
+        task_info = lookup_task(claim_pid, claim_tid) if lookup_task is not None else None
+        server_task_state = task_info["state"] if isinstance(task_info, dict) else None
+        if server_task_state == "done":
+            if eff_landed_grace > 0:
+                completed_at = task_info.get("updated_at")
+                if completed_at is None:
+                    reason = f"Completed DCP task ({claim_ref}) completion timestamp is unavailable."
+                    return ahead_count, reason, False, server_task_state
+                if (now_ts - completed_at) < eff_landed_grace:
+                    reason = f"Completed DCP task ({claim_ref}) is within {int(eff_landed_grace)}s grace window."
+                    return ahead_count, reason, False, server_task_state
+            if _server_done_matches_head(mirror_resolved, wt_head, task_info, git):
+                return ahead_count, "", True, server_task_state
+            if item.get("branch") and not merged:
+                if ahead_count is None:
+                    return ahead_count, f"Completed DCP task ({claim_ref}) could not verify unmerged commits.", False, server_task_state
+                if ahead_count > 0:
+                    return (
+                        ahead_count,
+                        f"Completed DCP task ({claim_ref}) still has {ahead_count} unmerged commit(s) not matching landed commit.",
+                        False,
+                        server_task_state,
+                    )
+            if not item.get("branch") and not merged:
+                detached_reason = _detached_head_retain_reason(mirror_resolved, wt_head, git)
+                if detached_reason:
+                    return ahead_count, detached_reason, False, server_task_state
+            if ahead_count == 0:
+                return ahead_count, "", True, server_task_state
+            return ahead_count, f"Completed DCP task ({claim_ref}) HEAD does not match delivered commit.", False, server_task_state
+        if server_task_state == "cancelled":
+            if ahead_count is None:
+                return ahead_count, f"Cancelled DCP task ({claim_ref}) could not verify unmerged commits.", False, server_task_state
+            if ahead_count > 0:
+                return ahead_count, f"Cancelled DCP task ({claim_ref}) still has {ahead_count} unmerged commit(s).", False, server_task_state
+            if not item.get("branch") and not merged:
+                detached_reason = _detached_head_retain_reason(mirror_resolved, wt_head, git)
+                if detached_reason:
+                    return ahead_count, detached_reason, False, server_task_state
+            if eff_fresh_grace > 0:
+                age = _worktree_age_seconds(wt_resolved, now_ts)
+                if age is None or age < eff_fresh_grace:
+                    reason = (
+                        f"Cancelled DCP task ({claim_ref}) worktree was created recently "
+                        f"(within {int(eff_fresh_grace)}s grace window)."
+                    )
+                    return ahead_count, reason, False, server_task_state
+            return ahead_count, "", True, server_task_state
+        reason = f"Active DCP claim ({claim_ref}) is not landed."
+        return ahead_count, reason, False, server_task_state
 
     if landed_exact_head and not landed_ready:
         reason = f"Landed worktree is within {int(eff_landed_grace)}s grace window."
-        return ahead_count, reason, False
+        return ahead_count, reason, False, server_task_state
 
     if eff_fresh_grace > 0 and exists and not broken_git and merged and not landed_exact_head:
         age = _worktree_age_seconds(wt_resolved, now_ts)
         if age is None or age < eff_fresh_grace:
             reason = f"Worktree was created recently (within {int(eff_fresh_grace)}s grace window)."
-            return ahead_count, reason, False
+            return ahead_count, reason, False, server_task_state
 
     if item.get("branch") and not merged and not landed_exact_head:
         if ahead_count is None:
-            return ahead_count, "Could not verify whether branch has unmerged commits ahead of canonical main.", False
+            return ahead_count, "Could not verify whether branch has unmerged commits ahead of canonical main.", False, server_task_state
         if ahead_count > 0:
-            return ahead_count, f"Branch has {ahead_count} unmerged commit(s) ahead of canonical main.", False
+            return ahead_count, f"Branch has {ahead_count} unmerged commit(s) ahead of canonical main.", False, server_task_state
 
     if not item.get("branch") and not merged and not landed_exact_head:
         detached_reason = _detached_head_retain_reason(mirror_resolved, wt_head, git)
         if detached_reason:
-            return ahead_count, detached_reason, False
+            return ahead_count, detached_reason, False, server_task_state
 
     stale = behind_count is not None and behind_count >= stale_commits
     eligible = merged or landed_ready or stale
-    return ahead_count, "", eligible
+    return ahead_count, "", eligible, server_task_state
 
 
 def inspect_and_collect_worktree(
@@ -509,6 +754,7 @@ def inspect_and_collect_worktree(
     slots: dict[str, Any],
     git: Any,
     read_claim_fn: Any,
+    lookup_task: Any = None,
 ) -> dict[str, Any] | None:
     """Inspect one linked worktree entry, enforce retention rules, and optionally collect it."""
     from . import worktree_hooks
@@ -524,12 +770,19 @@ def inspect_and_collect_worktree(
     exists = wt_resolved.exists()
     dirty_count = 0
     broken_git = False
+    status_timed_out = False
     if exists:
-        st = git(wt_resolved, "--no-optional-locks", "status", "--porcelain", timeout=10)
-        if st.returncode != 0:
+        try:
+            st = git(wt_resolved, "--no-optional-locks", "status", "--porcelain", timeout=10)
+        except subprocess.TimeoutExpired:
+            status_timed_out = True
+        except OSError:
             broken_git = True
         else:
-            dirty_count = len([ln for ln in st.stdout.splitlines() if ln.strip()])
+            if st.returncode != 0:
+                broken_git = True
+            else:
+                dirty_count = len([ln for ln in st.stdout.splitlines() if ln.strip()])
 
     wt_head = str(item.get("head") or "").strip()
     behind_count: int | None = None
@@ -539,14 +792,18 @@ def inspect_and_collect_worktree(
             behind_count = 0
             merged = True
         else:
-            anc = git(mirror_resolved, "merge-base", "--is-ancestor", wt_head, canon_sha, timeout=10)
-            merged = anc.returncode == 0
-            cnt = git(mirror_resolved, "rev-list", "--count", f"{wt_head}..{canon_sha}", timeout=10)
-            if cnt.returncode == 0:
-                try:
-                    behind_count = int(cnt.stdout.strip())
-                except ValueError:
-                    behind_count = None
+            try:
+                anc = git(mirror_resolved, "merge-base", "--is-ancestor", wt_head, canon_sha, timeout=10)
+                merged = anc.returncode == 0
+                cnt = git(mirror_resolved, "rev-list", "--count", f"{wt_head}..{canon_sha}", timeout=10)
+                if cnt.returncode == 0:
+                    try:
+                        behind_count = int(cnt.stdout.strip())
+                    except ValueError:
+                        behind_count = None
+            except (OSError, subprocess.TimeoutExpired):
+                merged = False
+                behind_count = None
 
     landed_sha, landed_ts = (
         read_landed_info(wt_resolved, pid) if (exists and not broken_git and wt_head) else (None, None)
@@ -558,23 +815,55 @@ def inspect_and_collect_worktree(
 
     is_current_cwd = cur_cwd == wt_resolved or wt_resolved in cur_cwd.parents
     locked = bool(item.get("locked", False))
-    ahead_count, retain_reason, eligible = evaluate_worktree_retention(
-        mirror_resolved=mirror_resolved, wt_resolved=wt_resolved, item=item,
-        wt_head=wt_head, canon_sha=canon_sha, merged=merged, behind_count=behind_count,
-        stale_commits=stale_commits, landed_exact_head=landed_exact_head, landed_ready=landed_ready,
-        eff_landed_grace=eff_landed_grace, eff_fresh_grace=eff_fresh_grace,
-        exists=exists, broken_git=broken_git, now_ts=now_ts,
-        git=git, read_claim_fn=read_claim_fn,
-    )
+    active_claim = read_claim_fn(wt_resolved) if (exists and not broken_git and not status_timed_out) else None
+    scanned_claim_id = _claim_identity(active_claim)
+
+    if status_timed_out:
+        ahead_count = None
+        retain_reason = "Timed out checking working tree status (git status --porcelain)."
+        eligible = False
+        server_task_state = None
+    else:
+        ahead_count, retain_reason, eligible, server_task_state = evaluate_worktree_retention(
+            mirror_resolved=mirror_resolved, wt_resolved=wt_resolved, item=item,
+            wt_head=wt_head, canon_sha=canon_sha, merged=merged, behind_count=behind_count,
+            stale_commits=stale_commits, landed_exact_head=landed_exact_head, landed_ready=landed_ready,
+            eff_landed_grace=eff_landed_grace, eff_fresh_grace=eff_fresh_grace,
+            exists=exists, broken_git=broken_git, now_ts=now_ts,
+            git=git, active_claim=active_claim, lookup_task=lookup_task,
+        )
 
     removable = (
-        exists and not broken_git and not locked and not is_current_cwd and dirty_count == 0 and eligible
+        exists
+        and not broken_git
+        and not status_timed_out
+        and not locked
+        and not is_current_cwd
+        and dirty_count == 0
+        and eligible
     )
+
+    def _verify_unchanged_before_remove() -> str:
+        try:
+            head_res = git(wt_resolved, "rev-parse", "--verify", "HEAD", timeout=5)
+            cur_head = head_res.stdout.strip() if head_res.returncode == 0 else ""
+            if wt_head and cur_head != wt_head:
+                return "Worktree HEAD changed during GC; skipping removal."
+            st_res = git(wt_resolved, "--no-optional-locks", "status", "--porcelain", timeout=10)
+            if st_res.returncode != 0 or st_res.stdout.strip():
+                return "Worktree became dirty during GC; skipping removal."
+        except (OSError, subprocess.TimeoutExpired):
+            return "Could not re-verify worktree state before removal."
+        if _claim_identity(read_claim_fn(wt_resolved)) != scanned_claim_id:
+            return "Worktree claim changed during GC; skipping removal."
+        return ""
+
     branch = item.get("branch") or ("detached" if item.get("detached") else "")
     lifecycle = worktree_hooks.collect(
         mirror_resolved, wt_resolved, pid, branch, slots.get(str(wt_resolved)),
         remove=apply and removable, enabled=hooks, force=force, git=git,
         configured_root=configured_root,
+        verify_before_remove=_verify_unchanged_before_remove if (apply and removable) else None,
     )
     return {
         "path": str(wt_resolved),
@@ -590,6 +879,7 @@ def inspect_and_collect_worktree(
         "is_current_cwd": is_current_cwd,
         "removable_candidate": removable,
         **lifecycle,
+        **({"server_task_state": server_task_state} if server_task_state else {}),
         **({"retain_reason": retain_reason} if retain_reason else {}),
     }
 
@@ -638,6 +928,12 @@ def maybe_auto_gc_worktrees(
     registry_path: Path | None = None,
     interval_seconds: float | None = None,
     now: float | None = None,
+    config_path: Path | None = None,
+    core_url: str | None = None,
+    token_env: str | None = None,
+    db_path: Path | None = None,
+    task_state_fetcher: Any = None,
+    session_max_age_seconds: float = DEFAULT_STALE_SESSION_MAX_AGE_SECONDS,
 ) -> dict[str, Any]:
     """Run throttled, non-blocking, safe worktree GC across registered mirrors."""
     from .workspace_guard import _append_guard_log, atomic_write_json, gc_worktrees, guard_state_dir
@@ -675,9 +971,18 @@ def maybe_auto_gc_worktrees(
                 registry_path=registry_path,
                 landed_grace_seconds=None,
                 fresh_grace_seconds=parse_fresh_grace_seconds(None),
+                config_path=config_path,
+                core_url=core_url,
+                token_env=token_env,
+                db_path=db_path,
+                task_state_fetcher=task_state_fetcher,
+            )
+            sessions_report = sweep_stale_session_files(
+                state_dir / "sessions", max_age_seconds=session_max_age_seconds, now=cur_now
             )
             removed_wt = sum(int(p.get("removed_count") or 0) for p in report.get("projects") or [])
             removed_orphans = sum(int(p.get("orphans_removed") or 0) for p in report.get("projects") or [])
+            removed_sessions = int(sessions_report.get("removed_files") or 0)
             summary = {
                 "status": "completed",
                 "last_run_at": cur_now,
@@ -685,11 +990,13 @@ def maybe_auto_gc_worktrees(
                 "projects_scanned": len(report.get("projects") or []),
                 "removed_worktrees": removed_wt,
                 "removed_orphans": removed_orphans,
+                "removed_session_files": removed_sessions,
             }
             atomic_write_json(stamp_path, summary)
-            if removed_wt or removed_orphans:
+            if removed_wt or removed_orphans or removed_sessions:
                 _append_guard_log(
-                    f"AUTO_GC: removed_worktrees={removed_wt} removed_orphans={removed_orphans}"
+                    f"AUTO_GC: removed_worktrees={removed_wt} removed_orphans={removed_orphans} "
+                    f"removed_session_files={removed_sessions}"
                 )
             return summary
         finally:

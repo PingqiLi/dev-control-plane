@@ -21,6 +21,30 @@ _UUID_RE = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 _DCP_NOTICE_PREFIX = "DCP coordination notice for "
 _HUMAN_TURN_GRACE_SECONDS = 10.0
 _HUMAN_GRACE_POLL_SECONDS = 0.25
+ARCHIVED_SESSION_ERROR_MARKERS = (
+    "is archived",
+    "unarchive it first",
+    "archived session",
+    "archived thread",
+)
+_ARCHIVED_REBIND_HINT = "target Codex session is archived; re-claim the task or rebind an active session"
+
+
+def is_archived_session_error(detail: str | None) -> bool:
+    if not detail:
+        return False
+    lowered = detail.lower()
+    return any(marker in lowered for marker in ARCHIVED_SESSION_ERROR_MARKERS)
+
+
+def format_archived_session_error(detail: str, *, max_chars: int = 512) -> str:
+    clean = str(detail or "").strip()
+    lowered = clean.lower()
+    if "rebind" in lowered or "re-claim" in lowered:
+        return clean[:max_chars]
+    suffix = f" ({_ARCHIVED_REBIND_HINT})"
+    budget = max(0, max_chars - len(suffix))
+    return f"{clean[:budget].rstrip()}{suffix}" if clean else _ARCHIVED_REBIND_HINT[:max_chars]
 _BOOTSTRAP_USER_PREFIXES = (
     "# AGENTS.md instructions for ",
     "<environment_context>",
