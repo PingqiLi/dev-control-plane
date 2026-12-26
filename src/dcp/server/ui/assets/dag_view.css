@@ -61,3 +61,31 @@
   .dag-toolbar { gap: 4px; padding: 5px; }
   .dag-minimap { width: 110px; height: 68px; }
 }
+
+/* <details> wraps non-summary children in ::details-content, so flex it to keep .dag-tray-grid bounded and scrollable. */
+.dag-tray[open]::details-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.dag-tray-grid {
+  align-content: start;
+  scrollbar-width: thin;
+}
+@supports not selector(::details-content) {
+  .dag-tray[open] {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-top: 40px;
+  }
+  .dag-tray[open] > .dag-tray-summary {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  .dag-tray[open] > .dag-tray-grid {
+    overflow-y: visible;
+  }
+}
