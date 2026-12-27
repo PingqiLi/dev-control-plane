@@ -42,6 +42,27 @@ def clean_interruption(row, cas):
         return False
 
 
+def resolve_preverified_steps(resolved_spec, preverified_steps, *, cached_steps, cas, pin_digests):
+    """Admit candidate evidence only for matching integration commands with live logs."""
+    for cmd in resolved_spec.commands:
+        if cmd.name in cached_steps or cmd.name not in preverified_steps:
+            continue
+        step, expected_digest, source_run_id = preverified_steps[cmd.name]
+        if not step.passed or cmd.cmd_digest != expected_digest:
+            continue
+        refs = [ref for ref in (step.stdout_cas_sha256, step.stderr_cas_sha256, step.test_events_cas_sha256)
+                if ref is not None]
+        if not all(cas.exists(ref) for ref in refs):
+            continue
+        if refs:
+            pin_digests(refs)
+        cached_steps[cmd.name] = replace(
+            step, cached=True, duration_seconds=0.0, queue_wait_seconds=0.0,
+            reused_from_run_id=source_run_id, reuse_reason="disjoint_merge",
+            tail_excerpt=f"[disjoint merge from {source_run_id}]",
+        )
+
+
 def record_lane(conn, key, run_id, commit_sha, step, now):
     if step is None or not step.passed:
         conn.execute(

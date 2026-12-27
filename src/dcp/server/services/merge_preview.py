@@ -229,29 +229,25 @@ def _path_overlaps_input(changed_path: str, input_path: str) -> bool:
     return changed == inp or changed.startswith(inp + "/") or inp.startswith(changed + "/")
 
 
-def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
-    """Fail-closed proof that `proof['tree_oid']` is input-equivalent to candidate verification."""
-    def _reject(reason: str) -> bool:
+def _evaluate_disjoint_merge(app, spec, plugin, op, proof):
+    """Return full proof success, reusable candidate steps and commands needing a recheck."""
+    def _reject(reason: str):
         proof["disjoint_reason"] = reason
-        return False
+        return False, {}, ()
 
     payload = op.payload
     mode = _verify_mode(payload)
     if mode == "full":
         return _reject("full_mode")
-    if not bool(payload.get("allow_reuse", True)):
+    if not payload.get("allow_reuse", True):
         return _reject("reuse_disabled")
     if proof.get("strategy") == "ff-only":
         return _reject("ff_only")
-    auth_base = payload.get("authoritative_base_sha")
-    if not isinstance(auth_base, str) or not auth_base.strip():
-        return _reject("no_authoritative_base")
     try:
-        check_git_sha(auth_base, "authoritative_base_sha")
-    except Exception:
+        auth_base = check_git_sha(payload.get("authoritative_base_sha"), "authoritative_base_sha")
+    except ValidationError:
         return _reject("no_authoritative_base")
-    verify_cfg = spec.config.get("verify") if isinstance(getattr(spec, "config", None), dict) else None
-    repo_str = (verify_cfg or {}).get("repo_path")
+    repo_str = (spec.config.get("verify") or {}).get("repo_path")
     verifier = getattr(app, "verifier", None)
     if not repo_str or verifier is None or plugin is None:
         return _reject("verifier_unavailable")
@@ -287,17 +283,9 @@ def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
         return _reject("candidate_lookup_error")
     if candidate_result is None or candidate_result.status != "passed":
         return _reject("candidate_not_passed")
-    passed_steps = {step.name for step in candidate_result.steps if step.passed}
-    cmd_inputs: list[tuple[str, tuple[str, ...]]] = []
-    for cmd in candidate_plan.commands:
-        if cmd.name not in passed_steps:
-            return _reject("candidate_not_passed")
-        if not cmd.input_paths:
-            return _reject(f"empty_inputs:{cmd.name}")
-        for inp in cmd.input_paths:
-            if not isinstance(inp, str) or inp.strip("/") in ("", "."):
-                return _reject(f"wildcard_input:{cmd.name}")
-        cmd_inputs.append((cmd.name, tuple(cmd.input_paths)))
+    passed_steps = {step.name: step for step in candidate_result.steps if step.passed}
+    if any(cmd.name not in passed_steps for cmd in candidate_plan.commands):
+        return _reject("candidate_not_passed")
 
     try:
         tree_diff = _git_diff_tree_paths(repo, cand_tree, tree)
@@ -310,10 +298,37 @@ def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
     for path in main_changed:
         if _hits_global_trigger(path, configured_triggers):
             return _reject(f"global_trigger:{path}")
-    for path in main_changed:
-        for cmd_name, inputs in cmd_inputs:
-            if any(_path_overlaps_input(path, inp) for inp in inputs):
-                return _reject(f"overlap:{cmd_name}")
+
+    disjoint, overlap = [], []
+    for cmd in candidate_plan.commands:
+        if not cmd.input_paths:
+            reason = "empty_inputs"
+        elif any(inp.strip("/") in ("", ".") for inp in cmd.input_paths):
+            reason = "wildcard_input"
+        elif any(_path_overlaps_input(path, inp) for path in main_changed for inp in cmd.input_paths):
+            reason = "overlap"
+        else:
+            disjoint.append(cmd)
+            continue
+        if not overlap:
+            first_reason = f"{reason}:{cmd.name}"
+        overlap.append(cmd)
+
+    if not disjoint:
+        return _reject(first_reason)
+    if overlap:
+        preverified_steps = {
+            cmd.name: (passed_steps[cmd.name], cmd.cmd_digest, candidate_result.run_id) for cmd in disjoint
+        }
+        names = [cmd.name for cmd in overlap]
+        proof.update(
+            disjoint_reason=f"partial_disjoint:overlap={','.join(names)}",
+            disjoint_reused_lanes=sorted(preverified_steps),
+            disjoint_overlap_lanes=names,
+            reused_from_run_id=candidate_result.run_id,
+            disjoint_base_files_count=len(main_changed),
+        )
+        return False, preverified_steps, overlap
 
     proof.update(
         basis="disjoint_merge",
@@ -324,7 +339,12 @@ def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
         plan_digest=candidate_plan.plan_digest,
         disjoint_base_files_count=len(main_changed),
     )
-    return True
+    return True, {}, ()
+
+
+def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
+    complete, _, _ = _evaluate_disjoint_merge(app, spec, plugin, op, proof)
+    return complete
 
 
 def _try_fast_proof(app, spec, plugin, op, proof, skip_ci) -> bool:
@@ -334,11 +354,17 @@ def _try_fast_proof(app, spec, plugin, op, proof, skip_ci) -> bool:
     if proof["tree_oid"] == proof["candidate_tree_oid"] and proof["base_sha"] == op.payload.get("authoritative_base_sha"):
         proof["basis"] = "candidate_tree"
         return True
-    return _try_disjoint_merge_reuse(app, spec, plugin, op, proof)
+    return False
 
 
-def _run_integration_check(app, spec, plugin, op, cancel, proof):
-    """Run an integration-tree verification inside `_recheck_turn` and outside `_finalizer_turn`."""
+def _evaluate_preview(app, spec, plugin, op, proof, skip_ci):
+    if _try_fast_proof(app, spec, plugin, op, proof, skip_ci):
+        return True, {}, ()
+    return _evaluate_disjoint_merge(app, spec, plugin, op, proof)
+
+
+def _run_integration_check(app, spec, plugin, op, cancel, proof, *, preverified_steps=None):
+    """Verify the integration tree outside `_finalizer_turn`."""
     payload = op.payload
     base, head, tree = proof["base_sha"], proof["commit_sha"], proof["tree_oid"]
     repo = Path(spec.config["verify"]["repo_path"])
@@ -364,7 +390,7 @@ def _run_integration_check(app, spec, plugin, op, cancel, proof):
                 spec, plan, allow_reuse=mode != "full" and bool(payload.get("allow_reuse", True)),
                 cancel_event=cancel, mode=mode, capacity_priority=10,
                 task_id=payload.get("task_id"), operation_id=op.operation_id,
-                base_sha=base, integration_tree_sha=tree)
+                base_sha=base, integration_tree_sha=tree, preverified_steps=preverified_steps or {})
     except VerificationSkipped as exc:
         return _stop(payload, base, "integration_check_unavailable", str(exc))
     proof.update(basis="integration_tree", verified_commit=candidate, run_id=result.run_id,
@@ -379,9 +405,10 @@ def _run_integration_check(app, spec, plugin, op, cancel, proof):
 
 def _check_result(app, spec, plugin, op, cancel, proof, skip_ci):
     """An extra verification of the integration tree never substitutes for exact-head CI."""
-    if _try_fast_proof(app, spec, plugin, op, proof, skip_ci):
+    complete, steps, _ = _evaluate_preview(app, spec, plugin, op, proof, skip_ci)
+    if complete:
         return None
-    return _run_integration_check(app, spec, plugin, op, cancel, proof)
+    return _run_integration_check(app, spec, plugin, op, cancel, proof, preverified_steps=steps)
 
 
 _DEFAULT_CHECK_RESULT = _check_result
@@ -486,7 +513,8 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                     return
                 proof = observations["merge_preview"]
                 if _check_result is _DEFAULT_CHECK_RESULT:
-                    if not _try_fast_proof(app, spec, plugin, op, proof, ci.use_skip_ci):
+                    complete, steps, overlap = _evaluate_preview(app, spec, plugin, op, proof, ci.use_skip_ci)
+                    if not complete:
                         need_recheck = True
                         checked_proof = proof
                         checked_sig = (proof.get("base_sha"), proof.get("tree_oid"))
@@ -509,7 +537,9 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                     yield None
                     return
 
-        with _recheck_turn(key, cancel) as recheck_admitted:
+        lightweight = bool(steps) and all(not cmd.needs_postgres and cmd.timeout_seconds <= 300 for cmd in overlap)
+        recheck = nullcontext(True) if lightweight else _recheck_turn(key, cancel)
+        with recheck as recheck_admitted:
             if not recheck_admitted or cancel.is_set():
                 yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                 return
@@ -517,19 +547,20 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                 if cancel.is_set():
                     yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                     return
-                failure = preview(app, spec, op, ci.github_pr, observations, strategy=strategy)
-                if failure:
-                    yield failure
-                    return
-                proof = observations["merge_preview"]
-                proof_sig = (proof.get("base_sha"), proof.get("tree_oid"))
-                fast_ok = False
-                if proof is not checked_proof or proof_sig != checked_sig:
-                    fast_ok = _try_fast_proof(app, spec, plugin, op, proof, ci.use_skip_ci)
-                    checked_proof = proof
-                    checked_sig = proof_sig
-                if not fast_ok:
-                    failure = _run_integration_check(app, spec, plugin, op, cancel, proof)
+                if not lightweight:
+                    failure = preview(app, spec, op, ci.github_pr, observations, strategy=strategy)
+                    if failure:
+                        yield failure
+                        return
+                    proof = observations["merge_preview"]
+                    proof_sig = (proof.get("base_sha"), proof.get("tree_oid"))
+                    if proof is not checked_proof or proof_sig != checked_sig:
+                        complete, steps, _ = _evaluate_preview(app, spec, plugin, op, proof, ci.use_skip_ci)
+                        checked_proof = proof
+                        checked_sig = proof_sig
+                if not complete:
+                    kwargs = {"preverified_steps": steps} if steps else {}
+                    failure = _run_integration_check(app, spec, plugin, op, cancel, proof, **kwargs)
                     if failure:
                         yield failure
                         return
@@ -549,6 +580,8 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                             return
                         if retry:
                             attempts_remaining -= 1
+                            if lightweight:
+                                break  # Reclassify against the new base before choosing a queue.
                             continue
                         yield None
                         return

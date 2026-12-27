@@ -21,7 +21,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..core.cache import ImmutableCache
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
@@ -39,7 +39,7 @@ from .checkpoint_resume import (
     settle_maintenance_interrupted_run,
 )
 from .targeted_rerun import apply_targeted_nodeids_to_run_spec
-from .verification_reuse import build_lane_callback, ci_rows, clean_interruption, record_lane
+from .verification_reuse import build_lane_callback, ci_rows, clean_interruption, record_lane, resolve_preverified_steps
 from .verification_summary import pack_summary, unpack_summary
 from .verify_dispatch import dispatch_run_spec
 
@@ -451,6 +451,7 @@ class VerificationService:
         shared_venv_dir: Path | None = None,
         cancel_event: threading.Event | None = None,
         mode: str | None = None,
+        preverified_steps: Mapping[str, tuple[StepResult, str, str]] | None = None,
         _review_prefix: _ReviewPrefix | None = None,
         _base: str | None = None,
         task_id: str | None = None,
@@ -528,7 +529,9 @@ class VerificationService:
             }
 
             def lookup():
-                return self._reuse_candidate(resolved_spec, plan_digest, compat_running_digest, now)
+                existing, reuse_lanes = self._reuse_candidate(resolved_spec, plan_digest, compat_running_digest, now)
+                # An explicit merge proof (even empty) limits reuse to its verified lanes.
+                return existing, reuse_lanes and preverified_steps is None
 
             tree_shas = None
             reserved_run_id: str | None = None
@@ -562,15 +565,18 @@ class VerificationService:
                     if completed and all(self.db.cas.exists(ref) for ref in refs):
                         self._pin_attempt(spec.project_id, run_id, refs)
                         cached_steps = {**cached_steps, **completed}
+                if allow_reuse and mode != "full" and preverified_steps:
+                    resolve_preverified_steps(
+                        resolved_spec, preverified_steps, cached_steps=cached_steps, cas=self.db.cas,
+                        pin_digests=lambda refs: self._pin_attempt(spec.project_id, run_id, refs),
+                    )
                 resume_plan = plan_checkpoint_resume(
                     self.db, spec.project_id, resolved_spec, exclude_run_id=run_id,
                     tree_shas=tree_shas or {}, cached_steps=cached_steps, allow_reuse=allow_reuse, mode=mode,
                     integration_tree_sha=integration_tree_sha, base_sha=base_sha, lane_env_keys=lane_env_keys,
                 )
                 result = self._dispatch_executor(
-                    spec,
-                    run_id,
-                    resume_plan.execution_spec if resume_plan is not None else resolved_spec,
+                    spec, run_id, resume_plan.execution_spec if resume_plan is not None else resolved_spec,
                     shared_venv_dir=shared_venv_dir,
                     cancel_event=cancel_event,
                     cached_steps=cached_steps,
@@ -600,13 +606,9 @@ class VerificationService:
                 skipped_lanes = [c.name for c in resolved_spec.commands if c.name not in executed_names]
                 summary = {
                     **result.to_dict(),
-                    "plan_digest": plan_digest,
-                    "fail_fast": resolved_spec.fail_fast,
-                    "mode": mode,
-                    "skipped_lanes": skipped_lanes,
-                    "reasons": list(resolved_spec.reasons),
-                    "owner_id": owner_id,
-                    "boot_epoch": boot_epoch,
+                    "plan_digest": plan_digest, "fail_fast": resolved_spec.fail_fast,
+                    "mode": mode, "skipped_lanes": skipped_lanes, "reasons": list(resolved_spec.reasons),
+                    "owner_id": owner_id, "boot_epoch": boot_epoch,
                     **integ_meta,
                     **({"resumed_checkpoints": resumed_checkpoints} if resumed_checkpoints else {}),
                 }

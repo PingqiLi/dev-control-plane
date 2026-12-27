@@ -447,7 +447,7 @@ def test_disjoint_reason_telemetry_records_exact_reasons(tmp_path: Path) -> None
     assert op.result["merge_preview"]["basis"] == "disjoint_merge"
     assert op.result["merge_preview"]["disjoint_reason"] == "disjoint_ok"
 
-    # 2. Empty inputs -> empty_inputs:<lane>
+    # 2. Empty inputs require a recheck only for the untracked lane.
     op2 = _run_case(
         "empty",
         main_change={"docs/readme.md": "updated\n"},
@@ -458,7 +458,7 @@ def test_disjoint_reason_telemetry_records_exact_reasons(tmp_path: Path) -> None
     )
     assert op2.state == "succeeded", op2.error
     assert op2.result["merge_preview"]["basis"] == "integration_tree"
-    assert op2.result["merge_preview"]["disjoint_reason"] == "empty_inputs:untracked"
+    assert op2.result["merge_preview"]["disjoint_reason"] == "partial_disjoint:overlap=untracked"
 
     # 3. Wildcard input -> wildcard_input:<lane>
     op3 = _run_case(
@@ -484,7 +484,7 @@ def test_disjoint_reason_telemetry_records_exact_reasons(tmp_path: Path) -> None
     assert op4.result["merge_preview"]["basis"] == "integration_tree"
     assert op4.result["merge_preview"]["disjoint_reason"] == "global_trigger:pyproject.toml"
 
-    # 5. Specific lane overlap -> overlap:<lane>
+    # 5. Specific lane overlap leaves the other lane reusable.
     op5 = _run_case(
         "overlap",
         main_change={"src/b/other.py": "OTHER = 2\n"},
@@ -495,7 +495,7 @@ def test_disjoint_reason_telemetry_records_exact_reasons(tmp_path: Path) -> None
     )
     assert op5.state == "succeeded", op5.error
     assert op5.result["merge_preview"]["basis"] == "integration_tree"
-    assert op5.result["merge_preview"]["disjoint_reason"] == "overlap:lane-b"
+    assert op5.result["merge_preview"]["disjoint_reason"] == "partial_disjoint:overlap=lane-b"
 
     # 6. Direct fail-closed reasons must never mutate `basis`
     dummy_spec = SimpleNamespace(project_id="demo", config={"verify": {"repo_path": str(tmp_path)}})
