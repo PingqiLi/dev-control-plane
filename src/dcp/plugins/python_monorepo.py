@@ -53,6 +53,7 @@ from .python_monorepo_lanes import (
     assemble_monorepo_commands,
     build_incremental_lint_command,
     plan_integration_nopg_split,
+    resolve_lane_budgets,
 )
 from .python_monorepo_sharding import Shards, plan_targeted_shards
 from .python_test_inputs import collect_test_cache_inputs, merge_tiered_targets
@@ -1651,9 +1652,12 @@ class PythonMonorepoVerifyProvider:
             return list(default_prefix)
 
         default_pytest = ["uv", "run", "--no-sync", "pytest", "-q"]
+        full_gov_run = "governance" in plan.lanes and (
+            plan.full_suite or not plan.targeted_governance_tests
+        )
         fast_prefix = _pytest_prefix("fast", default_pytest, full_suite=plan.full_suite)
         integ_prefix = _pytest_prefix("integration", default_pytest, full_suite=plan.full_suite)
-        gov_prefix = _pytest_prefix("governance", default_pytest, full_suite=plan.full_suite)
+        gov_prefix = _pytest_prefix("governance", default_pytest, full_suite=full_gov_run)
 
         executor = verify_executor(vcfg, default=self.default_executor)
         if executor == "docker_host":
@@ -1748,17 +1752,8 @@ class PythonMonorepoVerifyProvider:
             if plan.full_suite
             else float(vcfg.get("timeout_seconds", 600.0))
         )
-        raw_lane_timeouts = vcfg.get("full_lane_timeouts" if plan.full_suite else "lane_timeouts") or {}
-        lane_timeouts: dict[str, float] = (
-            {str(k): float(v) for k, v in raw_lane_timeouts.items() if v is not None}
-            if isinstance(raw_lane_timeouts, dict)
-            else {}
-        )
-        base_lane_res = vcfg.get("lane_resources") if isinstance(vcfg.get("lane_resources"), dict) else {}
-        mode_lane_res = (
-            vcfg.get("full_lane_resources")
-            if plan.full_suite and isinstance(vcfg.get("full_lane_resources"), dict)
-            else {}
+        lane_timeouts, base_lane_res, mode_lane_res = resolve_lane_budgets(
+            vcfg, full_suite=plan.full_suite, full_governance=full_gov_run
         )
 
         lanes = list(plan.lanes)

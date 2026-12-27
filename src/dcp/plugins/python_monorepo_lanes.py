@@ -1110,3 +1110,28 @@ def assemble_monorepo_commands(
     if lint_cmd is not None and not any(c.name == lint_cmd.name for c in commands):
         commands.append(lint_cmd)
     return commands
+
+
+def resolve_lane_budgets(
+    vcfg: dict[str, Any],
+    *,
+    full_suite: bool,
+    full_governance: bool,
+) -> tuple[dict[str, float], dict[str, Any], dict[str, Any]]:
+    """Resolve lane timeouts and base/mode resources; promote governance when running full governance_dir."""
+    raw_timeouts = vcfg.get("full_lane_timeouts" if full_suite else "lane_timeouts") or {}
+    lane_timeouts: dict[str, float] = (
+        {str(k): float(v) for k, v in raw_timeouts.items() if v is not None}
+        if isinstance(raw_timeouts, dict)
+        else {}
+    )
+    base_lane_res = vcfg.get("lane_resources") if isinstance(vcfg.get("lane_resources"), dict) else {}
+    full_lane_res = vcfg.get("full_lane_resources") if isinstance(vcfg.get("full_lane_resources"), dict) else {}
+    mode_lane_res: dict[str, Any] = dict(full_lane_res) if full_suite else {}
+    if not full_suite and full_governance:
+        raw_full_timeouts = vcfg.get("full_lane_timeouts")
+        if isinstance(raw_full_timeouts, dict) and raw_full_timeouts.get("governance") is not None:
+            lane_timeouts["governance"] = float(raw_full_timeouts["governance"])
+        if isinstance(full_lane_res.get("governance"), dict):
+            mode_lane_res["governance"] = dict(full_lane_res["governance"])
+    return lane_timeouts, base_lane_res, mode_lane_res

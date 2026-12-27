@@ -150,6 +150,108 @@ def test_p0_selector_tunes_integration_xdist_and_preserves_tiered_priority_and_l
     assert full_integ.pg_tmpfs_size == "3g"
 
 
+def test_full_governance_trigger_promotes_governance_lane_budgets_only(tmp_path: Path) -> None:
+    repo, sha = _init_selector_repo(tmp_path / "repo")
+    base_verify = {
+        "repo_path": str(repo),
+        "strategy": "python_monorepo",
+        "governance_dir": "tests/governance_ci",
+        "core_governance_tests": ["tests/governance_ci/test_policy.py"],
+        "full_governance_prefixes": ["scripts/governance_ratchet.json", "tests/governance_ci/_"],
+        "executor": "docker_host",
+        "docker_image": "acme-verify:py312",
+        "pytest_argv": ["/app/.venv/bin/pytest", "-n", "2", "-q"],
+        "pytest_governance_argv": ["/app/.venv/bin/pytest", "-n", "2", "-q"],
+        "full_pytest_governance_argv": ["/app/.venv/bin/pytest", "-n", "2", "-q", "--tb=short"],
+        "lane_timeouts": {"fast": 600.0, "integration": 900.0, "governance": 300.0},
+        "full_lane_timeouts": {"fast": 3600.0, "integration": 5400.0, "governance": 900.0},
+        "lane_resources": {
+            "fast": {"cpus": "2.0", "memory": "5g"},
+            "integration": {"cpus": "2.0", "memory": "6g"},
+            "governance": {"cpus": "1.0", "memory": "1g"},
+        },
+        "full_lane_resources": {
+            "fast": {"cpus": "4.0", "memory": "12g"},
+            "integration": {"cpus": "4.0", "memory": "12g"},
+            "governance": {"cpus": "2.0", "memory": "4g"},
+        },
+    }
+    spec = ProjectSpec(
+        project_id="acme",
+        provider="github",
+        host="github.com",
+        repository_id="1",
+        repository_slug="org/acme",
+        default_branch="main",
+        adapter="generic.v1",
+        config={"verify": base_verify},
+    )
+    prov = PythonMonorepoVerifyProvider()
+
+    # 1. Ordinary targeted change runs only core governance tests in the compact governance container.
+    rs_normal = prov.build_run_spec(
+        spec,
+        aggregate_key="task:ordinary",
+        commit_sha=sha,
+        changed_files=("src/acme/research/dedup.py",),
+        mode="targeted",
+    )
+    normal_cmds = {c.name: c for c in rs_normal.commands}
+    assert normal_cmds["governance"].argv[-1] == "tests/governance_ci/test_policy.py"
+    assert "--tb=short" not in normal_cmds["governance"].argv
+    assert normal_cmds["governance"].cpus == "1.0"
+    assert normal_cmds["governance"].memory == "1g"
+    assert normal_cmds["governance"].timeout_seconds == 300.0
+
+    # 2. Targeted change hitting full_governance_trigger runs the full governance_dir with full governance
+    # resources/timeout/argv while keeping other targeted lanes on targeted budgets.
+    rs_full_gov = prov.build_run_spec(
+        spec,
+        aggregate_key="task:full-gov",
+        commit_sha=sha,
+        changed_files=("src/acme/research/dedup.py", "scripts/governance_ratchet.json"),
+        mode="targeted",
+    )
+    fg_cmds = {c.name: c for c in rs_full_gov.commands}
+    assert "full_governance_trigger:scripts/governance_ratchet.json" in rs_full_gov.reasons
+    assert fg_cmds["governance"].argv[-1] == "tests/governance_ci"
+    assert "--tb=short" in fg_cmds["governance"].argv
+    assert fg_cmds["governance"].cpus == "2.0"
+    assert fg_cmds["governance"].memory == "4g"
+    assert fg_cmds["governance"].timeout_seconds == 900.0
+    assert fg_cmds["integration"].cpus == "2.0"
+    assert fg_cmds["integration"].memory == "6g"
+    assert fg_cmds["integration"].timeout_seconds == 900.0
+
+    # 3. Missing full governance overrides cleanly fall back to ordinary governance budgets.
+    fallback_spec = ProjectSpec(
+        **{
+            **spec.__dict__,
+            "config": {
+                "verify": {
+                    **base_verify,
+                    "full_pytest_governance_argv": None,
+                    "full_lane_timeouts": {"integration": 5400.0},
+                    "full_lane_resources": {"integration": {"cpus": "4.0", "memory": "12g"}},
+                }
+            },
+        }
+    )
+    rs_fallback = prov.build_run_spec(
+        fallback_spec,
+        aggregate_key="task:fallback-gov",
+        commit_sha=sha,
+        changed_files=("scripts/governance_ratchet.json",),
+        mode="targeted",
+    )
+    fb_gov = next(c for c in rs_fallback.commands if c.name == "governance")
+    assert fb_gov.argv[-1] == "tests/governance_ci"
+    assert "--tb=short" not in fb_gov.argv
+    assert fb_gov.cpus == "1.0"
+    assert fb_gov.memory == "1g"
+    assert fb_gov.timeout_seconds == 300.0
+
+
 def test_p1_cas_head_tail_preserves_small_exact_and_keeps_both_ends_on_overflow(tmp_path: Path) -> None:
     cas = ContentStore(tmp_path / "cas", max_object_bytes=4096)
 
