@@ -21,6 +21,8 @@ from functools import lru_cache
 from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
 
+from .python_conftest_scope import ConftestScope, extract_pytest_plugins
+
 
 @dataclass(frozen=True)
 class TieredSelectionResult:
@@ -340,25 +342,13 @@ _ModuleImport = tuple[str, tuple[str, ...]]
 
 @dataclass(frozen=True)
 class TestCacheInputsAnalysis:
-    """Complete AST analysis of selected test files, ancestor fixtures/initializers, and imports."""
+    """Test dependencies and any paths requiring a wider scan beyond the AST traversal."""
 
     test_files: tuple[str, ...]
     imported_modules: frozenset[str]
     has_dynamic_imports: bool = False
     import_requests: frozenset[_ModuleImport] = frozenset()
-
-
-def _extract_string_literals(expr: ast.AST) -> list[str] | None:
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        return [expr.value]
-    if isinstance(expr, (ast.List, ast.Tuple)):
-        values: list[str] = []
-        for elt in expr.elts:
-            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
-                return None
-            values.append(elt.value)
-        return values
-    return None
+    truncated_dirs: tuple[str, ...] = ()
 
 
 def _is_valid_dotted_name(name: str) -> bool:
@@ -519,20 +509,14 @@ def _resolve_imports_from_ast(
                     if require_complete and not allow_dynamic_fallback:
                         return None
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            is_plugins = (
-                any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets)
-                if isinstance(node, ast.Assign)
-                else isinstance(node.target, ast.Name) and node.target.id == "pytest_plugins"
-            )
-            if is_plugins and node.value is not None:
-                plugins = _extract_string_literals(node.value)
-                if plugins is None:
-                    has_dynamic = True
-                    if require_complete and not allow_dynamic_fallback:
-                        return None
-                else:
-                    for plugin in plugins:
-                        _resolve_absolute(plugin)
+            plugins = extract_pytest_plugins(node)
+            if plugins is None:
+                has_dynamic = True
+                if require_complete and not allow_dynamic_fallback:
+                    return None
+            else:
+                for plugin in plugins:
+                    _resolve_absolute(plugin)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 _resolve_absolute(alias.name)
@@ -581,11 +565,9 @@ def analyze_test_cache_inputs(
 
     Reads files directly from `repo_path` at `commit_sha` (works with bare repos), performs
     bounded BFS AST import resolution with cycle protection, and degrades safely on syntax
-    errors or Git failures. For lane caching, `require_complete=True` returns None if any
-    selected or discovered file could not be examined within the bounds. When
-    `allow_dynamic_fallback=True`, non-literal dynamic imports/plugins set
-    `has_dynamic_imports=True` instead of returning None so callers can widen cache inputs
-    soundly while still failing closed on syntax/read/relative-import errors.
+    errors or Git failures. Complete analysis rejects unreadable or invalid files. When
+    `allow_dynamic_fallback=True`, callers can widen inputs for dynamic imports/plugins
+    and scan `truncated_dirs` for dependencies beyond the traversal bounds.
     """
     if (
         not selected_tests
@@ -617,13 +599,38 @@ def analyze_test_cache_inputs(
     if not known_py_files:
         return None if require_complete else TestCacheInputsAnalysis((), frozenset())
 
+    if require_complete and not known_py_files.issuperset(norm_selected):
+        return None
     existing = [p for p in ancestor_inputs if p in known_py_files]
+    conftests = {p for p in existing if PurePosixPath(p).name == "conftest.py"} - set(norm_selected)
+    scope = ConftestScope()
     discovered: set[str] = set(existing)
     import_requests: set[_ModuleImport] = set()
     has_dynamic_imports = False
 
     frontier: list[str] = [p for p in (*norm_selected, *existing) if p in known_py_files]
     visited: set[str] = set()
+
+    def resolve(path: str, tree: ast.Module) -> bool:
+        nonlocal has_dynamic_imports
+        parsed = _resolve_imports_from_ast(
+            path,
+            tree,
+            known_py_files,
+            eff_test_roots,
+            require_complete=require_complete,
+            allow_dynamic_fallback=allow_dynamic_fallback,
+        )
+        if parsed is None:
+            return False
+        deps, mods, file_has_dynamic = parsed
+        has_dynamic_imports |= file_has_dynamic
+        import_requests.update(mods)
+        for dep in deps:
+            discovered.add(dep)
+            if dep not in visited:
+                frontier.append(dep)
+        return True
 
     for _depth in range(max(0, max_depth) + 1):
         batch = [p for p in dict.fromkeys(frontier) if p not in visited]
@@ -635,7 +642,7 @@ def analyze_test_cache_inputs(
         visited.update(batch)
 
         blobs = _batch_read_git_blobs(repo_path, commit_sha, batch)
-        next_frontier: list[str] = []
+        frontier = []
         for path in batch:
             raw = blobs.get(path)
             if raw is None:
@@ -649,28 +656,29 @@ def analyze_test_cache_inputs(
                 if require_complete:
                     return None
                 continue
-            parsed = _resolve_imports_from_ast(
-                path,
-                tree,
-                known_py_files,
-                eff_test_roots,
-                require_complete=require_complete,
-                allow_dynamic_fallback=allow_dynamic_fallback,
-            )
-            if parsed is None:
+            if path in conftests:
+                scope.add(path, tree)
+            else:
+                if conftests:
+                    scope.observe(tree)
+                if not resolve(path, tree):
+                    return None
+        for path, tree in scope.take_active():
+            if not resolve(path, tree):
                 return None
-            deps, mods, file_has_dynamic = parsed
-            has_dynamic_imports |= file_has_dynamic
-            import_requests.update(mods)
-            for dep in deps:
-                discovered.add(dep)
-                if dep not in visited:
-                    next_frontier.append(dep)
-        frontier = next_frontier
 
+    truncated_dirs: tuple[str, ...] = ()
     if require_complete:
         if not {*norm_selected, *discovered} <= visited:
-            return None
+            if not allow_dynamic_fallback:
+                return None
+            # Unvisited helpers can request any fixture, including one outside
+            # the truncated subtree. Include its imports before computing bounds.
+            for path, tree in scope.take_active(full=True):
+                if not resolve(path, tree):
+                    return None
+            unvisited = {*norm_selected, *discovered} - visited
+            truncated_dirs = tuple(sorted({p.rpartition("/")[0] or p for p in unvisited}))
         # Absent initializers and conftest.py files also define package/fixture
         # boundaries; include them so creating one invalidates older cache keys.
         discovered.update(ancestor_inputs)
@@ -682,6 +690,7 @@ def analyze_test_cache_inputs(
         ),
         import_requests=frozenset(import_requests),
         has_dynamic_imports=has_dynamic_imports,
+        truncated_dirs=truncated_dirs,
     )
 
 

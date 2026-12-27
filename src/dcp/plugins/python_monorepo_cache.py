@@ -813,7 +813,7 @@ def compute_targeted_lane_inputs(
     if not graph.python_members:
         seed_owners.update(graph.legacy_non_member_src_roots)
     else:
-        for path in (*tests, *analysis.test_files):
+        for path in (*tests, *analysis.test_files, *analysis.truncated_dirs):
             owner = _owner_for_path(path, graph)
             if owner is not None:
                 seed_owners.add(owner)
@@ -865,8 +865,8 @@ def compute_targeted_lane_inputs(
         pending.extend(owners - precise - scanned)
 
     enqueue(test_extras, analysis.import_requests)
-    extra_repo_inputs: set[str] = set()
-    for scan_dir in extra_scan_dirs:
+    extra_repo_inputs = set(analysis.truncated_dirs)
+    for scan_dir in (*extra_scan_dirs, *analysis.truncated_dirs):
         clean_dir = scan_dir.strip("/")
         if not clean_dir:
             continue
