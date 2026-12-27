@@ -63,7 +63,7 @@ Reported checks are evidence only. DCP does not execute them or use them to gran
 | `up` | Start or reuse a local api, worker pool and taskboard | — |
 | `demo` | Walk through a failed and successful local delivery | — |
 | `init` | Register this git repository and verify its current commit | — |
-| `operations` | Inspect and manage the project operation queue | `list`, `cancel` |
+| `operations` | Inspect and manage the project operation queue | `list`, `wait-ready`, `cancel` |
 | `project` | Manage registered projects | `lint`, `diff`, `explain`, `register`, `update`, `list`, `show`, `pause`, `resume`, `backup`, `init` |
 | `status` | Show control plane health, queues, tasks & storage | — |
 | `guide` | Show dynamic project collaboration guide and standard commands | — |
@@ -210,6 +210,21 @@ The `task decision` subcommand supports two input modes depending on the open de
   ```
 
 ## Verification, schedules and snapshots
+
+### Waiting before submission
+
+```sh
+dcp operations wait-ready --project <PROJECT_ID> --task <TASK_ID> --timeout 300 --poll-interval 5
+dcp operations wait-ready --project <PROJECT_ID> --task <TASK_ID> --task <OTHER_TASK_ID> --min-free-cpu 2 --min-free-memory-mb 4096
+```
+
+Use shell `&&` to run `dcp land --wait --project <PROJECT_ID> --task <TASK_ID> --commit <SHA>` only after a successful wait.
+The project must be active with an empty operation queue. Repeat `--task` to wait until every named task has no queued, running or cancellation-pending delivery.
+Other running tasks can continue while the service reports spare CPU and memory. The default requires some of each.
+The second example waits for at least 2 CPU cores and 4096 MiB of free memory. CPU thresholds may be fractional.
+The command reads cached capacity from the service and reserves no resources. Normal admission checks still apply at submission.
+A timeout exits with code 5 and reports the last blockers. Missing capacity or incomplete evidence also exits nonzero.
+Use a connected service that reports capacity, since standalone database access cannot establish available host capacity.
 
 ### Cancelling and superseding operations
 

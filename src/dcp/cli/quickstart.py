@@ -13,6 +13,7 @@ from urllib.request import urlopen
 from ..core import ValidationError
 from ..core.engine import OPERATION_STATES
 from ..core.service_presence import live_service
+from . import delivery_wait
 from .client import (InvalidResponse, _LocalAppError, _check_origin, _default_db_path, _q,
                      _resolve_optional_project_id)
 from .errors import UsageError
@@ -46,6 +47,7 @@ def register(sub):
     init.add_argument("--json", action="store_true", help="output a JSON receipt (default)")
     ops = sub.add_parser("operations", help="inspect and manage the project operation queue")
     ops_sub = ops.add_subparsers(dest="action", required=True)
+    delivery_wait.register(ops_sub)
     listing = ops_sub.add_parser("list", help="list project operations")
     listing.add_argument("--project")
     listing.add_argument("--state", choices=OPERATION_STATES)
@@ -194,6 +196,8 @@ def status(args, client):
 
 
 def operations(args, client, pid, emit):
+    if args.action == "wait-ready":
+        return delivery_wait.wait_ready(args, client, pid, emit)
     if args.action == "cancel":
         op_id = str(getattr(args, "operation", "") or "").strip()
         if not op_id:
