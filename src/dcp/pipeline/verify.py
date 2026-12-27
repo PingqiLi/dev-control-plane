@@ -32,7 +32,7 @@ from ..core.schema import canonical_text, loads_strict_json, sha256_json
 from ..core.test_failures import (
     active_failure_boost, ingest_verification_result, load_open_failure_files, load_step_event_payloads,
 )
-from ..core.test_timings import active_file_timings, load_file_timings
+from ..core.test_timings import active_file_timings, active_lane_history, load_file_timings
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
 from .checkpoint_resume import (
@@ -42,7 +42,9 @@ from .checkpoint_resume import (
     settle_maintenance_interrupted_run,
 )
 from .targeted_rerun import apply_targeted_nodeids_to_run_spec
-from .verification_reuse import build_lane_callback, ci_rows, clean_interruption, record_lane, resolve_preverified_steps
+from .verification_reuse import (
+    build_lane_callback, ci_rows, clean_interruption, previous_targeted_lanes, record_lane, resolve_preverified_steps,
+)
 from .verification_summary import pack_summary, unpack_summary
 from .verify_dispatch import dispatch_run_spec
 
@@ -201,6 +203,8 @@ class VerificationService:
                 for family in ("fast", "integration")
             }
             boost = load_open_failure_files(conn, spec.project_id)
+        history = previous_targeted_lanes(self.db, spec.project_id, aggregate_key) if plugin_mode == "targeted" else ()
+        history_token = active_lane_history.set(history)
         timing_token = active_file_timings.set(timings)
         boost_token = active_failure_boost.set(boost)
         try:
@@ -215,6 +219,7 @@ class VerificationService:
         finally:
             active_failure_boost.reset(boost_token)
             active_file_timings.reset(timing_token)
+            active_lane_history.reset(history_token)
         if is_targeted_rerun:
             raw_spec = apply_targeted_nodeids_to_run_spec(raw_spec, targeted_nodeids, targeted_lane=targeted_lane)
         elif mode == "precheck":

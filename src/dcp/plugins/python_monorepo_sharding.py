@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from itertools import takewhile
 from statistics import median
 from typing import Any
 
-from ..core.test_timings import FileTimings, active_file_timings
+from ..core.test_timings import FileTimings, active_file_timings, active_lane_history
 
 Shards = tuple[tuple[str, tuple[str, ...]], ...]
 
@@ -43,6 +44,61 @@ def _file_shards(family: str, ordered: Sequence[str], weights: Mapping[str, int]
 
     shards = sorted(tuple(sorted(b)) for b in bins if b)
     return tuple((f"{family}-shard-{i + 1}", s) for i, s in enumerate(shards))
+
+
+def _retain_shards(
+    family: str, tests: Sequence[str], weights: Mapping[str, int], count: int,
+    *, layout_members: tuple[str, ...] = (), max_shards: int = 0,
+) -> Shards:
+    """Keep complete prior groups first. Only current selections can enter a new command."""
+    if not (history := active_lane_history.get()):
+        return ()
+    selected = set(tests)
+    names = tuple(f"{family}-shard-{i + 1}" for i in range(count))
+    domains = {f"fast-domain-{m.split('/', 1)[1]}": m for m in layout_members if m.startswith("domains/")}
+    intact = {}
+    for lane in history:
+        if lane.name not in names and lane.name not in domains:
+            continue
+        # The provider appends sorted file targets after the current pytest prefix.
+        files = tuple(sorted(set(takewhile(lambda arg: arg.endswith(".py"), reversed(lane.argv)))))
+        if files and selected.issuperset(files):
+            intact[lane.name] = (files, lane.passed)
+    if not intact:
+        return ()
+
+    # Domain names are valid only for the matching workspace members.
+    if intact.keys() <= domains.keys():
+        prior = tuple((name, files) for name, (files, _) in sorted(intact.items()))
+        if (2 <= len(prior) <= max_shards
+                and sorted(p for _, files in prior for p in files) == sorted(selected)
+                and all(p.startswith(domains[name] + "/") for name, files in prior for p in files)):
+            return prior
+        return ()
+
+    # For an addition with no spare bin, release an unverified group first,
+    # then the least expensive group. Reserve a file for every free bin.
+    def priority(name):
+        files, passed = intact[name]
+        return not passed, -sum(weights[p] for p in files), name
+
+    fixed = {}
+    remaining = selected.copy()
+    for name in sorted(intact.keys() & set(names), key=priority):
+        files, _ = intact[name]
+        free = count - len(fixed) - 1
+        left = len(remaining) - len(files)
+        if not remaining.issuperset(files) or left < free or (not free and left):
+            continue
+        fixed[name] = files
+        remaining.difference_update(files)
+    if not fixed:
+        return ()
+    if remaining:
+        empty = [name for name in names if name not in fixed]
+        groups = _file_shards(family, sorted(remaining), weights, len(empty))
+        fixed.update((name, group) for name, (_, group) in zip(empty, groups, strict=True))
+    return tuple((name, fixed[name]) for name in names)
 
 
 def _test_bucket_key(
@@ -85,6 +141,11 @@ def partition_targeted_fast_tests(
         p: max(1, int(file_weights[p])) if file_weights is not None and p in file_weights else 1
         for p in ordered
     }
+    num_bins = min(len(ordered), max_shards, max(2, (len(ordered) + threshold - 1) // threshold))
+    retained = _retain_shards("fast", ordered, weights, num_bins,
+                              layout_members=layout_members, max_shards=max_shards)
+    if retained:
+        return retained
     members_sorted = tuple(sorted((m.rstrip("/") for m in layout_members if m), key=len, reverse=True))
     legacy_sorted = tuple(sorted((r.rstrip("/") for r in legacy_fast_roots if r), key=len, reverse=True))
 
@@ -108,10 +169,6 @@ def partition_targeted_fast_tests(
             (f"fast-domain-{key.split('/', 1)[1]}", tuple(paths))
             for (_, key), paths in sorted(buckets.items(), key=lambda kv: kv[0][1])
         )
-
-    num_bins = min(len(ordered), max_shards, max(2, (len(ordered) + threshold - 1) // threshold))
-    if num_bins < 2:
-        return ()
 
     # 2a. Keep whole-bucket locality if whole-bucket LPT already yields balanced shards.
     if len(buckets) >= num_bins:
@@ -150,7 +207,8 @@ def partition_targeted_integration_tests(
             return ()
     weights = resolve_shard_file_weights(ordered, file_timings=file_timings, blob_sizes=blob_sizes)
     num_bins = min(len(ordered), max_shards, max(2, (len(ordered) + threshold - 1) // threshold))
-    return _file_shards("integration", ordered, weights, num_bins)
+    return (_retain_shards("integration", ordered, weights, num_bins)
+            or _file_shards("integration", ordered, weights, num_bins))
 
 
 def plan_targeted_shards(

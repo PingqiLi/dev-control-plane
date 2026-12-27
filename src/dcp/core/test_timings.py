@@ -5,11 +5,24 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 from .contracts import StepResult
 
 FileTimings = Mapping[str, Mapping[str, float]]
 active_file_timings: ContextVar[FileTimings | None] = ContextVar("active_file_timings", default=None)
+
+
+@dataclass(frozen=True)
+class LaneHint:
+    """Prior grouping for scheduling only. A passing hint is never evidence."""
+
+    name: str
+    argv: tuple[str, ...]
+    passed: bool
+
+
+active_lane_history: ContextVar[tuple[LaneHint, ...]] = ContextVar("active_lane_history", default=())
 
 
 def _table_exists(conn: sqlite3.Connection) -> bool:

@@ -4,8 +4,42 @@ import time
 
 from ..core.contracts import StepResult
 from ..core.schema import canonical_text, loads_strict_json
+from ..core.test_failures import extract_task_id
+from ..core.test_timings import LaneHint
 from .checkpoint_resume import ELASTIC_WITHDRAW_ERROR, failed_before_interrupt, resumed_step_events_ok
 from .verification_summary import unpack_summary
+
+
+def previous_targeted_lanes(db, project_id, aggregate_key) -> tuple[LaneHint, ...]:
+    """Retain the last task candidate's layout across revisions, including failed CI."""
+    if not extract_task_id(aggregate_key):
+        return ()
+    with db.read() as conn:
+        # A new task has no matches. Avoid walking the whole project's creation index.
+        row = conn.execute(
+            "SELECT summary_json, evidence_cas_sha256 FROM verification_runs INDEXED BY idx_vruns_lookup "
+            "WHERE project_id=? AND aggregate_key=? AND status IN ('passed','failed') "
+            "AND json_valid(summary_json) AND coalesce(json_extract(summary_json, '$.mode'),'targeted')='targeted' "
+            "AND json_extract(summary_json, '$.integration_tree_sha') IS NULL "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (project_id, aggregate_key),
+        ).fetchone()
+    if row is None:
+        return ()
+    try:
+        summary = unpack_summary(row["summary_json"], db.cas)
+        steps = [StepResult.from_dict(s) for s in summary["steps"]]
+        hints = [LaneHint(s.name, s.argv, s.passed) for s in steps]
+    except Exception:
+        return ()  # Pruned or unreadable history must not block fresh planning.
+    skipped = summary.get("skipped_lanes")
+    if skipped and row["evidence_cas_sha256"]:
+        try:
+            plan = db.cas.get_json(row["evidence_cas_sha256"])["plan"]
+            hints.extend(LaneHint(str(c["name"]), tuple(map(str, c["argv"])), False)
+                         for c in plan["commands"] if c["name"] in skipped)
+        except Exception:
+            pass  # The executed lanes are still useful without the full plan.
+    return tuple(hints)
 
 
 def ci_rows(conn, project_id, *, commit_sha, plan_digest=None, aggregate_key=None, limit=1):
