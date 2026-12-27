@@ -22,10 +22,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..core.contracts import CheckCommand
 from ..core.errors import ConflictError, UnavailableError, ValidationError
 
 
 _MEM_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgKMG]?)[bB]?\s*$")
+_CPU_EPSILON = 1e-9
+
+
+def effective_lane_priority(
+    base_priority: int, cmd: CheckCommand, *, req_cpus: float, req_mem_mb: int
+) -> int:
+    """Favor short, lightweight checks and runs that have already cleared earlier stages."""
+    prio = int(base_priority)
+    if cmd.timeout_seconds <= 60.0 and req_cpus <= 1.0 and req_mem_mb <= 1024 and not cmd.effective_services():
+        prio += 20
+    if cmd.stage > 0:
+        prio += min(int(cmd.stage) * 5, 15)
+    return prio
 
 
 def acquire_capacity(gate, lease_id, *, capacity_priority: int = 0, **kwargs):
@@ -220,7 +234,7 @@ class HostCapacityGate:
                 ).fetchone()
                 used_cpu = float(row["used_cpu"])
                 used_mem = int(row["used_mem"])
-                if used_cpu + cpu_cores > self.budget.max_cpu_cores:
+                if used_cpu + cpu_cores > self.budget.max_cpu_cores + _CPU_EPSILON:
                     raise ConflictError(
                         f"host {self.budget.host_id} CPU capacity exceeded: "
                         f"{used_cpu + cpu_cores:.1f}/{self.budget.max_cpu_cores:.1f} cores"
@@ -329,7 +343,7 @@ class HostCapacityGate:
     ) -> tuple[int, _Waiter] | None:
         """Select by priority, breaking ties and accounting for bypasses in arrival order."""
         self._prune_backfill_leases(now_wall)
-        max_cpu = float(self.budget.max_cpu_cores)
+        max_cpu = float(self.budget.max_cpu_cores) + _CPU_EPSILON
         max_mem = int(self.budget.max_memory_mb)
         aging = float(self.budget.backfill_aging_seconds)
         max_passes = int(self.budget.max_backfill_passes)
@@ -417,7 +431,7 @@ class HostCapacityGate:
             raise ValidationError("requested cpu_cores must be finite > 0 and memory_mb > 0")
         if cancel_event is not None and cancel_event.is_set():
             return None, 0.0
-        if req_cpu > float(self.budget.max_cpu_cores):
+        if req_cpu > float(self.budget.max_cpu_cores) + _CPU_EPSILON:
             raise CapacityRejected(
                 f"requested cpu_cores ({req_cpu:.1f}) exceeds host budget ({self.budget.max_cpu_cores:.1f})"
             )

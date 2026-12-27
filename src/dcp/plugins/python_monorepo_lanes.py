@@ -1129,8 +1129,11 @@ def assemble_monorepo_commands(
         if lane_image is None and fallback_lane:
             lane_image = lane_images.get(fallback_lane)
 
-        if lane in raw_lane_stages and raw_lane_stages[lane] is not None:
-            lane_stage = max(0, int(raw_lane_stages[lane]))
+        configured_stage = raw_lane_stages.get(name)
+        if configured_stage is None:
+            configured_stage = raw_lane_stages.get(lane)
+        if configured_stage is not None:
+            lane_stage = max(0, int(configured_stage))
         elif fail_fast and lane == "integration" and has_prereq_lane:
             # Gate heavy PG integration behind fast/governance/nopg/lint stage when fail_fast is enabled
             lane_stage = 1

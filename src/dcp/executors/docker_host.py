@@ -42,7 +42,10 @@ from ..core.contracts import (
 )
 from ..core.errors import ValidationError
 from ..core.schema import check_docker_image, check_safe_relpath, check_slug
-from .capacity import CapacityRejected, CapacityUnavailable, HostCapacityGate, acquire_capacity, parse_cpus, parse_memory_mb
+from .capacity import (
+    CapacityRejected, CapacityUnavailable, HostCapacityGate, acquire_capacity, effective_lane_priority,
+    parse_cpus, parse_memory_mb,
+)
 from ._output import ProcessOutput
 from ._stage_runner import (
     abort_stage, cancel_stop_reason, cancelled_step, format_failure_summary, run_cancellable, run_stages, trigger_fail_fast,
@@ -925,7 +928,10 @@ class DockerHostExecutor:
         if self.capacity_gate is not None:
             cand_lease = f"lane:{run_id}:{idx}:{uuid.uuid4().hex[:8]}"
             lease, queue_wait_seconds = acquire_capacity(
-                self.capacity_gate, cand_lease, capacity_priority=capacity_priority,
+                self.capacity_gate, cand_lease,
+                capacity_priority=effective_lane_priority(
+                    capacity_priority, cmd, req_cpus=req_cpus, req_mem_mb=req_mem_mb,
+                ),
                 owner=f"{self.workspaces.owner_id}:{self.boot_epoch}:{run_id}:{cmd.name}",
                 cpu_cores=req_cpus,
                 memory_mb=req_mem_mb,

@@ -34,7 +34,9 @@ from ._stage_runner import (
     run_stages,
     trigger_fail_fast,
 )
-from .capacity import CapacityRejected, CapacityUnavailable, acquire_capacity, parse_cpus, parse_memory_mb
+from .capacity import (
+    CapacityRejected, CapacityUnavailable, acquire_capacity, effective_lane_priority, parse_cpus, parse_memory_mb,
+)
 from .pytest_events_runtime import PytestEventCapture
 from .workspace import WorkspaceManager
 
@@ -77,10 +79,15 @@ class LocalSandboxExecutor:
             if not result.passed:
                 trigger_fail_fast(cancel_event)
             return result, size
+        req_cpus = parse_cpus(cmd.cpus or "1")
+        req_mem_mb = parse_memory_mb(cmd.memory or "512m")
         lease, waited = acquire_capacity(
-            gate, f"local:{uuid.uuid4().hex}", capacity_priority=capacity_priority,
+            gate, f"local:{uuid.uuid4().hex}",
+            capacity_priority=effective_lane_priority(
+                capacity_priority, cmd, req_cpus=req_cpus, req_mem_mb=req_mem_mb,
+            ),
             owner=f"{self.workspaces.owner_id}:{run_id}:{cmd.name}",
-            cpu_cores=parse_cpus(cmd.cpus or "1"), memory_mb=parse_memory_mb(cmd.memory or "512m"),
+            cpu_cores=req_cpus, memory_mb=req_mem_mb,
             lease_seconds=cmd.timeout_seconds + 60, cancel_event=cancel_event,
         )
         if lease is None:
