@@ -217,17 +217,18 @@ def test_checked_window_releases_finalizer_turn_for_parallel_rechecks_and_fast_l
 ) -> None:
     spec = object()
     app = SimpleNamespace(projects={"p": SimpleNamespace(spec=spec)})
-    state = {"base": 0}
+    state = {"main": 0, "next": 0}
     recheck_barrier = threading.Barrier(2, timeout=5.0)
     fast_landed = threading.Event()
     recheck_calls: list[tuple[str, int]] = []
     merge_order: list[str] = []
 
     def fake_preview(app, spec, op, pr, observations, **kwargs):
+        branch = op.payload["target_branch"]
         observations["merge_preview"] = {
-            "base_sha": f"base-{state['base']}",
+            "base_sha": f"base-{branch}-{state[branch]}",
             "commit_sha": op.payload["commit_sha"],
-            "tree_oid": f"tree-{op.payload['task_id']}-{state['base']}",
+            "tree_oid": f"tree-{op.payload['task_id']}-{state[branch]}",
             "candidate_tree_oid": f"cand-{op.payload['task_id']}",
         }
         return None
@@ -240,53 +241,57 @@ def test_checked_window_releases_finalizer_turn_for_parallel_rechecks_and_fast_l
 
     def fake_recheck(app, spec, plugin, op, cancel, proof):
         tid = op.payload["task_id"]
-        recheck_calls.append((tid, state["base"]))
+        branch = op.payload["target_branch"]
+        recheck_calls.append((tid, state[branch]))
         if tid in ("slow-1", "slow-2") and len([t for t, _ in recheck_calls if t == tid]) == 1:
-            # Both slow workers MUST reach this barrier concurrently — proves `_finalizer_turn` was released!
+            # Independent targets run rechecks concurrently — proves `_finalizer_turn` was released!
             recheck_barrier.wait()
-            # Wait for the fast-path worker to cut ahead and merge while both slow workers are rechecking!
+            # Wait for the fast-path worker on `main` to cut ahead and merge while slow rechecks run!
             assert fast_landed.wait(timeout=5.0), "fast worker was blocked behind slow rechecks!"
         proof["basis"] = "integration_tree"
         return None
 
     def fake_base(app, spec, payload, pr, repo, branch):
-        return f"base-{state['base']}"
+        return f"base-{branch}-{state[branch]}"
 
     monkeypatch.setattr(merge_preview, "preview", fake_preview)
     monkeypatch.setattr(merge_preview, "_try_fast_proof", fake_fast_proof)
     monkeypatch.setattr(merge_preview, "_run_integration_check", fake_recheck)
     monkeypatch.setattr(merge_preview, "_base", fake_base)
 
-    def run_worker(task_id: str, *, skip_ci: bool = False):
+    def run_worker(task_id: str, *, branch: str = "main", skip_ci: bool = False):
         op = SimpleNamespace(
             project_id="p",
-            payload={"task_id": task_id, "commit_sha": f"head-{task_id}", "target_branch": "main"},
+            payload={"task_id": task_id, "commit_sha": f"head-{task_id}", "target_branch": branch},
         )
         ci = SimpleNamespace(github_pr=False, use_skip_ci=skip_ci)
         with merge_preview.checked_window(
-            app, spec, None, op, threading.Event(), {}, lambda *a: nullcontext(), "main", None, "squash", ci
+            app, spec, None, op, threading.Event(), {}, lambda *a: nullcontext(), branch, None, "squash", ci
         ) as stop:
             assert stop is None, stop
-            state["base"] += 1
+            state[branch] += 1
             merge_order.append(task_id)
             if skip_ci:
                 fast_landed.set()
         return task_id
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        f1 = pool.submit(run_worker, "slow-1")
-        f2 = pool.submit(run_worker, "slow-2")
-        f_fast = pool.submit(run_worker, "fast-skip", skip_ci=True)
+        f1 = pool.submit(run_worker, "slow-1", branch="main")
+        f2 = pool.submit(run_worker, "slow-2", branch="next")
+        f_fast = pool.submit(run_worker, "fast-skip", branch="main", skip_ci=True)
         assert f_fast.result(timeout=5) == "fast-skip"
         assert f1.result(timeout=5) == "slow-1"
         assert f2.result(timeout=5) == "slow-2"
 
     assert merge_order[0] == "fast-skip"
     assert set(merge_order[1:]) == {"slow-1", "slow-2"}
-    # Both slow workers retried cleanly after fast-skip advanced base
+    # `slow-1` retried cleanly after `fast-skip` advanced `main`; `slow-2` landed on `next` in one pass
     assert sum(1 for t, _ in recheck_calls if t == "slow-1") >= 2
-    assert sum(1 for t, _ in recheck_calls if t == "slow-2") >= 2
+    assert sum(1 for t, _ in recheck_calls if t == "slow-2") == 1
     assert ("p", "main") not in merge_preview._finalizers
+    assert ("p", "next") not in merge_preview._finalizers
+    assert ("p", "main") not in merge_preview._rechecks
+    assert ("p", "next") not in merge_preview._rechecks
 
 
 # ---------------------------------------------------------------------------

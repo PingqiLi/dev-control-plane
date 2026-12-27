@@ -231,24 +231,30 @@ def _path_overlaps_input(changed_path: str, input_path: str) -> bool:
 
 def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
     """Fail-closed proof that `proof['tree_oid']` is input-equivalent to candidate verification."""
+    def _reject(reason: str) -> bool:
+        proof["disjoint_reason"] = reason
+        return False
+
     payload = op.payload
     mode = _verify_mode(payload)
-    if mode == "full" or not bool(payload.get("allow_reuse", True)):
-        return False
+    if mode == "full":
+        return _reject("full_mode")
+    if not bool(payload.get("allow_reuse", True)):
+        return _reject("reuse_disabled")
     if proof.get("strategy") == "ff-only":
-        return False
+        return _reject("ff_only")
     auth_base = payload.get("authoritative_base_sha")
     if not isinstance(auth_base, str) or not auth_base.strip():
-        return False
+        return _reject("no_authoritative_base")
     try:
         check_git_sha(auth_base, "authoritative_base_sha")
     except Exception:
-        return False
+        return _reject("no_authoritative_base")
     verify_cfg = spec.config.get("verify") if isinstance(getattr(spec, "config", None), dict) else None
     repo_str = (verify_cfg or {}).get("repo_path")
     verifier = getattr(app, "verifier", None)
     if not repo_str or verifier is None or plugin is None:
-        return False
+        return _reject("verifier_unavailable")
 
     repo = Path(repo_str)
     base, head, tree = proof["base_sha"], proof["commit_sha"], proof["tree_oid"]
@@ -264,13 +270,13 @@ def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
             mode=mode,
         )
     except Exception:
-        return False
+        return _reject("plan_build_error")
     if (
         candidate_plan.executor not in ("local_sandbox", "docker_host")
         or candidate_plan.commit_sha != head
         or not candidate_plan.commands
     ):
-        return False
+        return _reject("unsupported_plan")
     try:
         candidate_result = verifier.find_passing(
             spec.project_id,
@@ -278,37 +284,40 @@ def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
             plan_digest=candidate_plan.plan_digest,
         )
     except Exception:
-        return False
+        return _reject("candidate_lookup_error")
     if candidate_result is None or candidate_result.status != "passed":
-        return False
+        return _reject("candidate_not_passed")
     passed_steps = {step.name for step in candidate_result.steps if step.passed}
-    all_inputs: list[str] = []
+    cmd_inputs: list[tuple[str, tuple[str, ...]]] = []
     for cmd in candidate_plan.commands:
         if cmd.name not in passed_steps:
-            return False
+            return _reject("candidate_not_passed")
         if not cmd.input_paths:
-            return False
+            return _reject(f"empty_inputs:{cmd.name}")
         for inp in cmd.input_paths:
             if not isinstance(inp, str) or inp.strip("/") in ("", "."):
-                return False
-            all_inputs.append(inp)
+                return _reject(f"wildcard_input:{cmd.name}")
+        cmd_inputs.append((cmd.name, tuple(cmd.input_paths)))
 
     try:
         tree_diff = _git_diff_tree_paths(repo, cand_tree, tree)
         base_diff = git_diff_paths(repo, f"{auth_base}..{base}") if auth_base != base else ()
     except Exception:
-        return False
+        return _reject("diff_error")
 
     main_changed = tuple(sorted(set(tree_diff) | set(base_diff)))
     configured_triggers = _collect_global_triggers(spec, plugin)
     for path in main_changed:
         if _hits_global_trigger(path, configured_triggers):
-            return False
-        if any(_path_overlaps_input(path, inp) for inp in all_inputs):
-            return False
+            return _reject(f"global_trigger:{path}")
+    for path in main_changed:
+        for cmd_name, inputs in cmd_inputs:
+            if any(_path_overlaps_input(path, inp) for inp in inputs):
+                return _reject(f"overlap:{cmd_name}")
 
     proof.update(
         basis="disjoint_merge",
+        disjoint_reason="disjoint_ok",
         reused_from_run_id=candidate_result.run_id,
         verification_mode=mode,
         verification_status="passed",
@@ -329,7 +338,7 @@ def _try_fast_proof(app, spec, plugin, op, proof, skip_ci) -> bool:
 
 
 def _run_integration_check(app, spec, plugin, op, cancel, proof):
-    """Run an integration-tree verification outside `_finalizer_turn`."""
+    """Run an integration-tree verification inside `_recheck_turn` and outside `_finalizer_turn`."""
     payload = op.payload
     base, head, tree = proof["base_sha"], proof["commit_sha"], proof["tree_oid"]
     repo = Path(spec.config["verify"]["repo_path"])
@@ -380,14 +389,21 @@ _DEFAULT_CHECK_RESULT = _check_result
 
 _finalizers: dict[tuple[str, str], deque[threading.Event]] = {}
 _finalizers_lock = threading.Lock()
+_rechecks: dict[tuple[str, str], deque[threading.Event]] = {}
+_rechecks_lock = threading.Lock()
 
 
 @contextmanager
-def _finalizer_turn(key: tuple[str, str], cancel: threading.Event):
-    """Wake only the next local worker. The branch lock still fences other processes."""
+def _turn_queue(
+    registry: dict[tuple[str, str], deque[threading.Event]],
+    lock: threading.Lock,
+    key: tuple[str, str],
+    cancel: threading.Event,
+):
+    """FIFO cancel-aware per-key turn queue."""
     ready = threading.Event()
-    with _finalizers_lock:
-        queue = _finalizers.setdefault(key, deque())
+    with lock:
+        queue = registry.setdefault(key, deque())
         queue.append(ready)
         if len(queue) == 1:
             ready.set()
@@ -396,27 +412,68 @@ def _finalizer_turn(key: tuple[str, str], cancel: threading.Event):
             ready.wait(0.05)
         yield ready.is_set()
     finally:
-        with _finalizers_lock:
+        with lock:
             queue.remove(ready)
             if not queue:
-                del _finalizers[key]
+                del registry[key]
             elif ready.is_set():
                 queue[0].set()
 
 
 @contextmanager
+def _finalizer_turn(key: tuple[str, str], cancel: threading.Event):
+    """Wake only the next local worker. The branch lock still fences other processes."""
+    with _turn_queue(_finalizers, _finalizers_lock, key, cancel) as admitted:
+        yield admitted
+
+
+@contextmanager
+def _recheck_turn(key: tuple[str, str], cancel: threading.Event):
+    """Serialize heavy integration rechecks per target without blocking fast-path lands."""
+    with _turn_queue(_rechecks, _rechecks_lock, key, cancel) as admitted:
+        yield admitted
+
+
+def _validate_commit_window(app, spec, op, cancel, observations, branch, repo, ci, with_checks):
+    """Validate live base, policy stability, and maintenance commit fence under the branch lock."""
+    live = None
+    if cancel.is_set():
+        return live, False, ("cancelled", {"delivered": False}, "cancelled_by_request")
+    if with_checks:
+        live = _base(app, spec, op.payload, ci.github_pr, repo, branch)
+        if live != observations["merge_preview"]["base_sha"]:
+            return live, True, None
+        if app.projects.get(op.project_id).spec != spec:
+            return live, False, _stop(
+                op.payload, live, "project_policy_changed", "project policy changed during verification"
+            )
+    lifecycle = getattr(app, "lifecycle", None)
+    if lifecycle is not None and not lifecycle.enter_commit_phase(getattr(op, "claim_token", None)):
+        return live, False, ("cancelled", {"delivered": False}, "requeued_for_maintenance")
+    return live, False, None
+
+
+@contextmanager
 def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, repo, strategy, ci):
-    """Serialize local finalization through merge, releasing the finalizer turn during slow integration rechecks."""
+    """Serialize local finalization through merge, isolating heavy rechecks in `_recheck_turn`.
+
+    Lock order is strictly `_recheck_turn -> _finalizer_turn -> branch_lock`. Fast-path lands
+    (`candidate_tree`, `disjoint_merge`, `authorized_skip_ci`) never acquire `_recheck_turn`,
+    so they bypass any in-flight slow integration check without head-of-line blocking.
+    """
     payload = op.payload
     with_checks = bool(payload.get("task_id"))
     key = (op.project_id, branch)
     live = None
-    for _ in range(3):
+    attempts_remaining = 3
+
+    while attempts_remaining > 0:
         if cancel.is_set():
             yield ("cancelled", {"delivered": False}, "cancelled_by_request")
             return
         need_recheck = False
-        recheck_proof = None
+        checked_proof = None
+        checked_sig = None
         turn = _finalizer_turn(key, cancel) if with_checks else nullcontext(True)
         with turn as admitted:
             if not admitted or cancel.is_set():
@@ -431,7 +488,8 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                 if _check_result is _DEFAULT_CHECK_RESULT:
                     if not _try_fast_proof(app, spec, plugin, op, proof, ci.use_skip_ci):
                         need_recheck = True
-                        recheck_proof = proof
+                        checked_proof = proof
+                        checked_sig = (proof.get("base_sha"), proof.get("tree_oid"))
                 else:
                     failure = _check_result(app, spec, plugin, op, cancel, proof, ci.use_skip_ci)
                     if failure:
@@ -439,47 +497,62 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                         return
             if not need_recheck:
                 with lock(op.project_id, branch, repo or None):
-                    if cancel.is_set():
-                        yield ("cancelled", {"delivered": False}, "cancelled_by_request")
+                    live, retry, stop = _validate_commit_window(
+                        app, spec, op, cancel, observations, branch, repo, ci, with_checks
+                    )
+                    if stop is not None:
+                        yield stop
                         return
-                    if with_checks:
-                        live = _base(app, spec, payload, ci.github_pr, repo, branch)
-                        if live != observations["merge_preview"]["base_sha"]:
-                            continue
-                        if app.projects.get(op.project_id).spec != spec:
-                            yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
-                            return
-                    lifecycle = getattr(app, "lifecycle", None)
-                    if lifecycle is not None and not lifecycle.enter_commit_phase(getattr(op, "claim_token", None)):
-                        yield ("cancelled", {"delivered": False}, "requeued_for_maintenance")
-                        return
+                    if retry:
+                        attempts_remaining -= 1
+                        continue
                     yield None
                     return
 
-        failure = _run_integration_check(app, spec, plugin, op, cancel, recheck_proof)
-        if failure:
-            yield failure
-            return
-        with _finalizer_turn(key, cancel) as admitted:
-            if not admitted or cancel.is_set():
+        with _recheck_turn(key, cancel) as recheck_admitted:
+            if not recheck_admitted or cancel.is_set():
                 yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                 return
-            with lock(op.project_id, branch, repo or None):
+            while attempts_remaining > 0:
                 if cancel.is_set():
                     yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                     return
-                live = _base(app, spec, payload, ci.github_pr, repo, branch)
-                if live != observations["merge_preview"]["base_sha"]:
-                    continue
-                if app.projects.get(op.project_id).spec != spec:
-                    yield _stop(payload, live, "project_policy_changed", "project policy changed during verification")
+                failure = preview(app, spec, op, ci.github_pr, observations, strategy=strategy)
+                if failure:
+                    yield failure
                     return
-                lifecycle = getattr(app, "lifecycle", None)
-                if lifecycle is not None and not lifecycle.enter_commit_phase(getattr(op, "claim_token", None)):
-                    yield ("cancelled", {"delivered": False}, "requeued_for_maintenance")
+                proof = observations["merge_preview"]
+                proof_sig = (proof.get("base_sha"), proof.get("tree_oid"))
+                fast_ok = False
+                if proof is not checked_proof or proof_sig != checked_sig:
+                    fast_ok = _try_fast_proof(app, spec, plugin, op, proof, ci.use_skip_ci)
+                    checked_proof = proof
+                    checked_sig = proof_sig
+                if not fast_ok:
+                    failure = _run_integration_check(app, spec, plugin, op, cancel, proof)
+                    if failure:
+                        yield failure
+                        return
+                if cancel.is_set():
+                    yield ("cancelled", {"delivered": False}, "cancelled_by_request")
                     return
-                yield None
-                return
+                with _finalizer_turn(key, cancel) as admitted:
+                    if not admitted or cancel.is_set():
+                        yield ("cancelled", {"delivered": False}, "cancelled_by_request")
+                        return
+                    with lock(op.project_id, branch, repo or None):
+                        live, retry, stop = _validate_commit_window(
+                            app, spec, op, cancel, observations, branch, repo, ci, with_checks=True
+                        )
+                        if stop is not None:
+                            yield stop
+                            return
+                        if retry:
+                            attempts_remaining -= 1
+                            continue
+                        yield None
+                        return
+
     yield _stop(payload, live, "base_branch_moved", "base branch moved repeatedly", base_branch_moved=True)
 
 
