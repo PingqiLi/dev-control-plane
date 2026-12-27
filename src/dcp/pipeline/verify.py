@@ -323,18 +323,18 @@ class VerificationService:
     def _lane_key(self, spec, plan, cmd, tree):
         return spec.project_id, cmd.name, tree, self._lane_env_key(spec, plan, cmd), cmd.cmd_digest
 
-    def _lookup_lane_cache(self, conn, spec, run_spec, tree_shas, run_id, now):
+    def _lookup_lane_cache(self, conn, spec, run_spec, tree_shas, run_id, now, *, exact_commit_only=False):
         hits = {}
         for cmd in run_spec.commands:
             tsha = tree_shas.get(cmd.name)
             if not tsha:
                 continue
             row = conn.execute(
-                "SELECT run_id, result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
+                "SELECT run_id, commit_sha, result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
                 "AND tree_sha = ? AND env_key = ? AND cmd_digest = ? AND created_at >= ?",
                 (*self._lane_key(spec, run_spec, cmd, tsha), now - LANE_CACHE_TTL_SECONDS),
             ).fetchone()
-            if row is not None:
+            if row is not None and (not exact_commit_only or row["commit_sha"] == run_spec.commit_sha):
                 raw = loads_strict_json(row["result_json"])
                 logs = [raw.get("stdout_cas_sha256"), raw.get("stderr_cas_sha256"), raw.get("test_events_cas_sha256")]
                 if any(digest and not self.db.cas.exists(digest) for digest in logs):
@@ -435,7 +435,7 @@ class VerificationService:
         # A negative or unresolved exact attempt supersedes all older lane hits too.
         return None, False
 
-    def _reserve_run(self, spec, plan, summary, tree_shas, lookup, now):
+    def _reserve_run(self, spec, plan, summary, tree_shas, lookup, now, *, preverified_steps):
         """Check again in the INSERT transaction after computing lane hashes outside the writer."""
         rid = summary["run_id"]
         with self.db.publication_scope(rid) as writer:
@@ -454,7 +454,12 @@ class VerificationService:
                     (spec.project_id, rid, plan.aggregate_key, plan.commit_sha, plan.executor, initial_json,
                      summary["owner_id"], summary["boot_epoch"], ts, ts),
                 )
-                hits = self._lookup_lane_cache(conn, spec, plan, tree_shas, rid, ts) if reuse_lanes else {}
+                if preverified_steps is not None:
+                    # An empty merge proof permits withdrawn lanes only on this synthetic commit.
+                    reuse_lanes = reuse_lanes and not preverified_steps and bool(summary.get("integration_tree_sha"))
+                hits = self._lookup_lane_cache(
+                    conn, spec, plan, tree_shas, rid, ts, exact_commit_only=preverified_steps is not None,
+                ) if reuse_lanes else {}
                 return None, hits
 
     def execute_spec(
@@ -544,9 +549,7 @@ class VerificationService:
             }
 
             def lookup():
-                existing, reuse_lanes = self._reuse_candidate(resolved_spec, plan_digest, compat_running_digest, now)
-                # An explicit merge proof (even empty) limits reuse to its verified lanes.
-                return existing, reuse_lanes and preverified_steps is None
+                return self._reuse_candidate(resolved_spec, plan_digest, compat_running_digest, now)
 
             tree_shas = None
             reserved_run_id: str | None = None
@@ -559,6 +562,7 @@ class VerificationService:
                             initial_summary["lane_tree_shas"] = dict(tree_shas)
                     existing, cached_steps = self._reserve_run(
                         spec, resolved_spec, initial_summary, tree_shas, lookup if allow_reuse else None, now,
+                        preverified_steps=preverified_steps,
                     )
                     if existing is None:
                         reserved_run_id = run_id
@@ -788,6 +792,10 @@ class VerificationService:
         runner_id: str | None = None,
         operation_id: str | None = None,
         mode: str | None = None,
+        task_id: str | None = None,
+        base_sha: str | None = None,
+        integration_tree_sha: str | None = None,
+        resume_checkpoints: dict | None = None,
         now: float | None = None,
     ) -> PreparedExternalResult:
         """Validate a frozen plan and stage its evidence before the settlement transaction."""
@@ -809,6 +817,7 @@ class VerificationService:
         raw_ev = raw_res.get("evidence_cas_sha256")
         remote_evidence_sha = raw_ev.strip() if isinstance(raw_ev, str) and raw_ev.strip() else None
 
+        integration = {k: v for k, v in (("base_sha", base_sha), ("integration_tree_sha", integration_tree_sha)) if v}
         with self.db.publication_scope(run_id) as writer:
             central_existing_ev = self._existing_central_cas_digest(remote_evidence_sha)
             if central_existing_ev is not None:
@@ -828,6 +837,7 @@ class VerificationService:
                         "executor": run_spec.executor,
                         "plan_digest": plan_digest,
                         "plan": run_spec.to_dict(),
+                        **integration,
                         "status": status,
                         "steps": [s.to_dict() for s in sanitized_steps],
                         "error": eff_err,
@@ -855,7 +865,7 @@ class VerificationService:
             skipped_lanes = [c.name for c in run_spec.commands if c.name not in executed_names]
             owner_id = str(runner_id).strip() if runner_id and str(runner_id).strip() else "pull-runner"
             summary: dict[str, Any] = {
-                **result.to_dict(),
+                **result.to_dict(), **integration,
                 "plan_digest": plan_digest,
                 "fail_fast": run_spec.fail_fast,
                 "mode": mode,
@@ -866,6 +876,9 @@ class VerificationService:
                 "operation_id": operation_id,
                 "remote_run_id": remote_run_id,
             }
+            if resume_checkpoints is not None:
+                summary.update(reconciled_at=ts, resume_checkpoints=resume_checkpoints,
+                               docker_image=run_spec.docker_image, shared_cache_key=run_spec.shared_cache_key)
             if remote_evidence_sha and remote_evidence_sha != evidence_sha:
                 summary["remote_evidence_cas_sha256"] = remote_evidence_sha
 
@@ -880,6 +893,7 @@ class VerificationService:
                 summary_json,
                 staged,
                 step_payloads=step_payloads,
+                task_id=task_id, base_sha=base_sha, integration_tree_sha=integration_tree_sha,
                 operation_id=operation_id,
                 docker_image=run_spec.docker_image,
             )
@@ -935,6 +949,9 @@ class VerificationService:
         runner_id: str | None = None,
         operation_id: str | None = None,
         mode: str | None = None,
+        task_id: str | None = None,
+        base_sha: str | None = None,
+        integration_tree_sha: str | None = None,
         now: float | None = None,
     ) -> VerificationResult:
         if spec.project_id != run_spec.project_id:
@@ -946,6 +963,7 @@ class VerificationService:
         with self.staged_external_result(
             run_spec, outcome=outcome, reported_result=reported_result, error=error,
             runner_id=runner_id, operation_id=operation_id, mode=mode, now=now,
+            task_id=task_id, base_sha=base_sha, integration_tree_sha=integration_tree_sha,
         ) as prepared:
             with self.db.write() as conn:
                 self.insert_external_result(conn, prepared)

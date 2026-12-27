@@ -9,7 +9,7 @@ import subprocess
 import threading
 import uuid
 
-from . import path_delivery
+from . import elastic_candidate, path_delivery
 from ...core.conflict_context import CONFLICT_ERROR_CODES, build_conflict_context
 from ...core.contracts import WakeSignal
 from ...core.errors import ConflictError, ValidationError
@@ -385,12 +385,19 @@ def _run_integration_check(app, spec, plugin, op, cancel, proof, *, preverified_
         )
         if plan.executor not in ("local_sandbox", "docker_host") or plan.commit_sha != candidate:
             return _stop(payload, base, "requires_rebase", "integration tree requires CI on an updated candidate", app=app, spec=spec)
+        options = dict(
+            operation_id=op.operation_id, mode=mode, allow_reuse=mode != "full" and bool(payload.get("allow_reuse", True)),
+            task_id=payload.get("task_id"), base_sha=base, integration_tree_sha=tree,
+        )
         with app.lifecycle.cancellation(cancel):
-            result = app.verifier.execute_spec(
-                spec, plan, allow_reuse=mode != "full" and bool(payload.get("allow_reuse", True)),
-                cancel_event=cancel, mode=mode, capacity_priority=10,
-                task_id=payload.get("task_id"), operation_id=op.operation_id,
-                base_sha=base, integration_tree_sha=tree, preverified_steps=preverified_steps or {})
+            result = None
+            if mode == "targeted" and plan.executor == "docker_host" and not preverified_steps:
+                result = elastic_candidate.try_plan(app, spec, plan, cancel, **options)
+            if result is None:
+                result = app.verifier.execute_spec(
+                    spec, plan, cancel_event=cancel, capacity_priority=10,
+                    preverified_steps=preverified_steps or {}, **options,
+                )
     except VerificationSkipped as exc:
         return _stop(payload, base, "integration_check_unavailable", str(exc))
     proof.update(basis="integration_tree", verified_commit=candidate, run_id=result.run_id,

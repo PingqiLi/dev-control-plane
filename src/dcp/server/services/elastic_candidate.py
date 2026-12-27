@@ -14,25 +14,33 @@ from pathlib import Path
 from ...core.contracts import StepResult
 from ...core.errors import ValidationError
 from ...core.schema import loads_strict_json
+from ...pipeline.checkpoint_resume import ELASTIC_WITHDRAW_ERROR
 
 _LOG = logging.getLogger(__name__)
 _LIMIT = 2 * 1024 * 1024
 
 
-def _endpoint(db, project_id):
+def _endpoints(db, project_id):
     if not hasattr(socket, "AF_UNIX") or not getattr(db, "path", None):
-        return None
+        return []
     parent = Path(db.path).parent / "elastic-candidates"
-    path = parent / f"{project_id}.sock"
+    uid = os.geteuid()
     try:
-        directory, entry = parent.lstat(), path.lstat()
+        directory = parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid or directory.st_mode & 0o077:
+            return []
+        paths = [parent / f"{project_id}.sock", *parent.glob(f"{project_id}-*.sock")]
     except OSError:
-        return None
-    if not stat.S_ISDIR(directory.st_mode) or not stat.S_ISSOCK(entry.st_mode):
-        return None
-    if any(s.st_uid != os.geteuid() or s.st_mode & 0o077 for s in (directory, entry)):
-        return None
-    return path
+        return []
+    endpoints = []
+    for path in sorted(paths):
+        try:
+            entry = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISSOCK(entry.st_mode) and entry.st_uid == uid and not entry.st_mode & 0o077:
+            endpoints.append(path)
+    return endpoints
 
 
 def _receive(peer, cancel, seconds):
@@ -65,6 +73,8 @@ def _outcome(plan, report):
     if not isinstance(report, dict) or any(report.get(key) != getattr(plan, key)
             for key in ("commit_sha", "plan_digest", "project_id", "aggregate_key", "executor")):
         return None
+    if report.get("status") == "withdrawn":
+        return "withdrawn"
     expected = {cmd.name: list(cmd.argv) for cmd in plan.commands}
     seen = set()
     failing = False
@@ -87,56 +97,134 @@ def _outcome(plan, report):
     return None
 
 
+def _withdraw(app, spec, plan, report, **metadata):
+    verifier, db = app.verifier, app.db
+    trees = verifier._lane_tree_shas(spec, plan)
+    expected = {cmd.name: list(cmd.argv) for cmd in plan.commands}
+    passed = []
+    for data in report.get("steps") or ():
+        if not isinstance(data, dict) or data.get("passed") is not True or type(data.get("exit_code")) is not int:
+            continue
+        try:
+            step = StepResult.from_dict(data)
+        except (ValidationError, KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if (step.passed and step.exit_code == 0 and not step.cancelled and not step.cached
+                and not step.oom_killed and not step.stop_reason and trees.get(step.name)
+                and data.get("argv") == expected.get(step.name)):
+            passed.append(dict(data, tree_sha=trees[step.name]))
+
+    owner = uuid.uuid4().hex
+    with db.publication_scope(owner) as writer:
+        checkpoints = {}
+        raw = report.get("resume_checkpoints")
+        if not isinstance(raw, dict):
+            raw = {}
+        for cmd in plan.commands:
+            cp = raw.get(cmd.name)
+            if not isinstance(cp, dict) or cp.get("cmd_digest") != cmd.cmd_digest:
+                continue
+            events = cp.get("events_ndjson")
+            if not isinstance(events, str) or not events:
+                continue
+            payload = events.encode()
+            if len(payload) > 512 * 1024:
+                continue
+            checkpoints[cmd.name] = {
+                "lane": cmd.name, "cmd_digest": cmd.cmd_digest, "tree_sha": trees.get(cmd.name),
+                "env_key": verifier._lane_env_key(spec, plan, cmd),
+                "completed_test_files": cp.get("completed_test_files"),
+                "remaining_test_files": cp.get("remaining_test_files"),
+                "collected_count": cp.get("collected_count"),
+                "completed_nodeids_count": cp.get("completed_nodeids_count"),
+                "events_cas_sha256": writer.put_bytes(payload).sha256,
+            }
+        if not passed and not checkpoints:
+            return
+        digests = [cp["events_cas_sha256"] for cp in checkpoints.values()]
+        partial = dict(commit_sha=plan.commit_sha, plan_digest=plan.plan_digest, steps=passed)
+        with verifier.staged_external_result(
+            plan, outcome="failed", reported_result=partial, error=ELASTIC_WITHDRAW_ERROR,
+            resume_checkpoints=checkpoints, **metadata,
+        ) as prepared:
+            result, now = prepared.result, prepared.timestamp
+            # Missing lanes are unfinished, so leave their existing cache entries alone.
+            completed = {step.name: trees[step.name] for step in result.steps}
+            with db.write() as conn:
+                db.transfer_publication(conn, owner, digests)
+                verifier.insert_external_result(conn, prepared)
+                db.pin_cas(conn, "verification_run", f"{plan.project_id}:{result.run_id}", digests, now=now)
+                verifier._record_lane_cache(conn, spec, plan, result, completed, now)
+
+
+def try_plan(app, spec, plan, cancel, *, operation_id=None, mode="targeted", allow_reuse=True,
+             task_id=None, base_sha=None, integration_tree_sha=None):
+    """Offer a resolved plan once, falling back locally if no broker accepts or completes it."""
+    if mode != "targeted" or plan.executor != "docker_host" or cancel.is_set():
+        return None
+    endpoints = _endpoints(app.db, spec.project_id)
+    if not endpoints:
+        return None
+    if allow_reuse:
+        fields = {"commit_sha": plan.commit_sha, "plan_digest": plan.plan_digest}
+        previous = app.verifier.find_passing(spec.project_id, **fields)
+        if previous:
+            return previous.reused_for(plan.aggregate_key, "exact_plan")
+        if app.verifier.find_running(spec.project_id, **fields):
+            return None
+    request = plan.to_dict()
+    request.pop("source_repo_path", None)
+    nonce = uuid.uuid4().hex
+    frame = json.dumps(dict(nonce=nonce, plan=request, digest=plan.plan_digest)).encode()
+    if len(frame) > _LIMIT:
+        return None
+    metadata = dict(runner_id="elastic-local-broker", operation_id=operation_id, mode=mode,
+                    task_id=task_id, base_sha=base_sha, integration_tree_sha=integration_tree_sha)
+    for endpoint in endpoints:
+        if cancel.is_set():
+            return None
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.settimeout(1)
+            try:
+                peer.connect(str(endpoint))
+                if peer.recv(1) != b"1":
+                    continue
+            except OSError:
+                continue
+            if cancel.is_set():
+                return None
+            try:
+                peer.sendall(frame + b"\n")
+                reply = _receive(peer, cancel, 120 + sum(c.timeout_seconds for c in plan.commands))
+                if not isinstance(reply, dict) or reply.get("nonce") != nonce or cancel.is_set():
+                    return None
+                report = reply.get("result")
+                outcome = _outcome(plan, report)
+                if outcome == "withdrawn":
+                    _withdraw(app, spec, plan, report, **metadata)
+                    return None
+                if not outcome:
+                    return None
+            except (OSError, ValidationError, TypeError, ValueError, KeyError, OverflowError) as exc:
+                _LOG.warning("Elastic candidate %s returning to local CI: %s", operation_id, type(exc).__name__)
+                return None
+            return app.verifier.record_external_result(
+                spec, plan, outcome=outcome, reported_result=report, **metadata,
+            )
+    return None
+
+
 def try_candidate(app, spec, plugin, op, cancel):
     """Return None to keep ordinary local delivery. Never send the operation or its claim."""
     payload = op.payload
     if (not payload.get("task_id") or payload.get("mode", "targeted") != "targeted"
             or not payload.get("changed_files_verified") or cancel.is_set()
-            or spec.config.get("verify", {}).get("executor") != "docker_host"):
+            or spec.config.get("verify", {}).get("executor") != "docker_host"
+            or not _endpoints(app.db, spec.project_id)):
         return None
-    endpoint = _endpoint(getattr(app, "db", None), spec.project_id)
-    if endpoint is None:
-        return None
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-        peer.settimeout(1)
-        try:
-            peer.connect(str(endpoint))
-            if peer.recv(1) != b"1":
-                return None
-        except OSError:
-            return None
-        plan = app.verifier.build_run_spec(
-            spec, plugin, aggregate_key=op.aggregate_key, commit_sha=payload["commit_sha"],
-            changed_files=tuple(payload.get("changed_files", ())), mode="targeted",
-        )
-        if plan.executor != "docker_host" or cancel.is_set():
-            return None
-        if payload.get("allow_reuse", True):
-            fields = {"commit_sha": plan.commit_sha, "plan_digest": plan.plan_digest}
-            previous = app.verifier.find_passing(spec.project_id, **fields)
-            if previous:
-                return previous.reused_for(plan.aggregate_key, "exact_plan")
-            if app.verifier.find_running(spec.project_id, **fields):
-                return None
-        request = plan.to_dict()
-        request.pop("source_repo_path", None)
-        nonce = uuid.uuid4().hex
-        try:
-            frame = json.dumps(dict(nonce=nonce, plan=request, digest=plan.plan_digest)).encode()
-            if len(frame) > _LIMIT:
-                return None
-            peer.sendall(frame + b"\n")
-            reply = _receive(peer, cancel, 120 + sum(c.timeout_seconds for c in plan.commands))
-            if not isinstance(reply, dict) or reply.get("nonce") != nonce or cancel.is_set():
-                return None
-            report = reply.get("result")
-            outcome = _outcome(plan, report)
-            if not outcome:
-                return None
-        except (OSError, ValidationError, TypeError, ValueError, KeyError, OverflowError) as exc:
-            _LOG.warning("Elastic candidate %s returning to local CI: %s", op.operation_id, type(exc).__name__)
-            return None
-        return app.verifier.record_external_result(
-            spec, plan, outcome=outcome, reported_result=report, runner_id="elastic-local-broker",
-            operation_id=op.operation_id, mode="targeted",
-        )
+    plan = app.verifier.build_run_spec(
+        spec, plugin, aggregate_key=op.aggregate_key, commit_sha=payload["commit_sha"],
+        changed_files=tuple(payload.get("changed_files", ())), mode="targeted",
+    )
+    return try_plan(app, spec, plan, cancel, operation_id=op.operation_id,
+                    allow_reuse=bool(payload.get("allow_reuse", True)), task_id=payload["task_id"])

@@ -41,6 +41,8 @@ from .verification_summary import pack_summary, unpack_summary
 
 _LOG = logging.getLogger(__name__)
 
+ELASTIC_WITHDRAW_ERROR = "interrupted_by_elastic_withdraw"
+
 _CI_ROWS = "coalesce(json_extract(summary_json, '$.mode'), '') NOT IN ('precheck', 'targeted_rerun')"
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -346,7 +348,7 @@ def settle_maintenance_interrupted_run(
 def _is_clean_restart_base(row_status: str, summary: dict[str, Any]) -> bool:
     if row_status != "failed":
         return False
-    if summary.get("error") != "interrupted_by_restart":
+    if summary.get("error") not in ("interrupted_by_restart", ELASTIC_WITHDRAW_ERROR):
         return False
     if summary.get("reconciled_at") is None:
         return False
@@ -467,8 +469,11 @@ def _validate_lane_checkpoint(
         return None
     if len(completed) != len(raw_completed) or len(remaining) != len(raw_remaining):
         return None
-    collected_count = int(cp.get("collected_count") or 0)
-    completed_nodeids_count = int(cp.get("completed_nodeids_count") or 0)
+    try:
+        collected_count = int(cp.get("collected_count") or 0)
+        completed_nodeids_count = int(cp.get("completed_nodeids_count") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
     if collected_count <= 0 or completed_nodeids_count <= 0 or completed_nodeids_count >= collected_count:
         return None
     return ev_sha, completed, remaining, collected_count, completed_nodeids_count

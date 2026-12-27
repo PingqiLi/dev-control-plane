@@ -4,7 +4,7 @@ import time
 
 from ..core.contracts import StepResult
 from ..core.schema import canonical_text, loads_strict_json
-from .checkpoint_resume import failed_before_interrupt, resumed_step_events_ok
+from .checkpoint_resume import ELASTIC_WITHDRAW_ERROR, failed_before_interrupt, resumed_step_events_ok
 from .verification_summary import unpack_summary
 
 
@@ -31,7 +31,7 @@ def clean_interruption(row, cas):
         summary = unpack_summary(row["summary_json"], cas) if "summary_parts" in hot else hot
         return (
             summary.get("reconciled_at") is not None
-            and summary.get("error") in ("interrupted_by_restart", "interrupted_stale_run")
+            and summary.get("error") in ("interrupted_by_restart", "interrupted_stale_run", ELASTIC_WITHDRAW_ERROR)
             and not summary.get("lane_reuse_blocked")
             and not summary.get("cancelled")
             and isinstance(summary.get("steps"), list)
