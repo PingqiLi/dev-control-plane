@@ -88,3 +88,44 @@ def test_compound_refs_are_data_and_stale_evidence_does_not_count():
     assert result["checks_from_cards"][0]["check_ref"] == "risk-1"
     assert result["evidence"] == "unknown" and "touch" not in result["verify_command"]
     assert not result["new_checks"]
+
+
+def test_monorepo_preview_uses_exact_candidate_and_labels_unavailable_head(example):
+    app, repo, _ = example
+    name = "tests/integration/test_local.py"
+    path = repo / name
+    path.parent.mkdir(parents=True)
+    path.write_text("def test_local(): assert True\n")
+    git("add", ".")
+    git("commit", "-qm", "local-only test")
+    base = git("rev-parse", "HEAD")
+    git("branch", "-f", "main", base)
+    path.write_text("def test_local(): connect(postgres_url='postgresql://localhost/db')\n")
+    git("commit", "-qam", "add database dependency")
+    head = git("rev-parse", "HEAD")
+    spec = app.projects.get("demo").spec
+    spec.config["verify"] = {"strategy": "python_monorepo", "executor": "docker_host",
+                             "repo_path": str(repo), "docker_image": "demo:v1", "split_non_pg_integration": True}
+    app.projects.update_config(spec)
+
+    def preview(sha):
+        result = app.dispatch("GET", "/v1/projects/demo/tasks/T/context", query={
+            "view": "candidate", "files": json.dumps([name]), "base_sha": base, "commit_sha": sha,
+        })
+        assert result.status == 200, result.body
+        checks = result.body["context"]["candidate_checklist"]
+        assert not checks["path_evidence"]["verified"]
+        assert checks["path_evidence"]["commit_sha"] == sha
+        return checks
+
+    candidate = preview(head)
+    assert candidate["verification_source"] == {"commit_sha": head, "basis": "candidate"}
+    assert "integration" in {c["name"] for c in candidate["commands"]}
+    assert "integration-nopg" not in {c["name"] for c in candidate["commands"]}
+    fallback = preview("f" * 40)
+    assert fallback["verification_source"] == {"commit_sha": base, "basis": "target_branch"}
+    assert base[:12] in fallback["summary"][0] and "估算" in fallback["summary"][0]
+    assert "integration-nopg" in {c["name"] for c in fallback["commands"]}
+    assert git("rev-parse", "main") == base
+    with app.db.read() as conn:
+        assert conn.execute("SELECT count(*) FROM verification_runs").fetchone()[0] == 0

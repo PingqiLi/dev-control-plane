@@ -1,5 +1,6 @@
 """Explain the plan on the same host and plugin registry that execute it."""
 
+import os
 import subprocess
 from itertools import islice
 
@@ -27,7 +28,7 @@ from ...plugins.protocol import resolve_merge_lock_key, resolve_review_mode
 from ...pipeline.review_policy import pre_land_config
 
 
-def _verification(spec, plugin, files, target, *, baseline=None):
+def _verification(spec, plugin, files, target, *, baseline=None, candidate=None, verifier=None, task_id=None):
     cfg = spec.config.get("verify", {})
     if spec.adapter == "generic.v1" and cfg.get("strategy", "commands") == "commands":
         validate_verify(cfg, generic=True)
@@ -44,14 +45,26 @@ def _verification(spec, plugin, files, target, *, baseline=None):
             raise ValidationError("verify.repo_path required to inspect the workspace for this strategy")
         ref = f"refs/heads/{target}"
         commit = baseline
+        if candidate:
+            # The checkout may still be local. Never fetch or stage objects from a preview.
+            obj = subprocess.run(
+                ["git", "-C", repo, "cat-file", "-t", candidate], timeout=10,
+                env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, capture_output=True, text=True,
+            )
+            if obj.returncode == 0 and obj.stdout.strip() == "commit":
+                commit = candidate
         if not commit:
             rev = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", ref],
                                  timeout=10, capture_output=True, text=True)
             if rev.returncode:
                 raise ValidationError(f"cannot resolve verify.repo_path {repo!r} at {ref!r}")
             commit = rev.stdout.strip()
-        run = plugin.verify.build_run_spec(spec, aggregate_key="explain", commit_sha=commit,
-                                           source_repo_path=repo, changed_files=files)
+        if candidate and verifier is not None:
+            run = verifier.build_run_spec(spec, plugin, aggregate_key=f"task:{task_id}", commit_sha=commit,
+                                          source_repo_path=repo, changed_files=files)
+        else:
+            run = plugin.verify.build_run_spec(spec, aggregate_key="explain", commit_sha=commit,
+                                               source_repo_path=repo, changed_files=files)
         commands, reasons, executor = run.commands, list(run.reasons), run.executor
         basis = {"commit_sha": commit, "ref": ref}
     return {**basis, "executor": executor, "commands": [{"name": c.name, "cmd": list(c.argv), "stage": c.stage} for c in commands],
@@ -119,14 +132,21 @@ def _preview_paths(spec, task, evidence, raw, query, db):
     return advice
 
 
-def preview_task_checks(spec, plugin, task, packet, query, *, db=None):
+def preview_task_checks(spec, plugin, task, packet, query, *, db=None, verifier=None):
     """Project only. A preview is not a recorded exposure or a delivery attempt."""
     raw = loads_strict_json(query.get("files", "null"))
     if not isinstance(raw, list) or len(raw) > 1000:
         raise ValidationError("preview requires a list of at most 1000 changed files")
     evidence = candidate_paths(raw, base_sha=query.get("base_sha"), commit_sha=query.get("commit_sha"))
     paths = evidence.paths
-    checklist = _plan(spec, plugin, paths, task.to_dict(), "changed_files")["land_checklist"]
+    prediction = _plan(spec, plugin, paths, task.to_dict(), "changed_files",
+                       candidate=evidence.commit_sha, verifier=verifier)
+    checklist = prediction["land_checklist"]
+    if evidence.commit_sha and (used := prediction["verify"].get("commit_sha")):
+        exact = used == evidence.commit_sha
+        checklist["verification_source"] = {"commit_sha": used, "basis": "candidate" if exact else "target_branch"}
+        if not exact:
+            checklist["summary"].insert(0, f"服务端尚无法读取候选，验证步骤按目标分支 {used[:12]} 估算，实际分流可能不同。")
     checklist["path_advisory"] = _preview_paths(spec, task, evidence, raw, query, db)
     if checklist["path_advisory"].get("protected") and not checklist.get("protected_paths"):
         checklist["summary"] = [line for line in checklist["summary"] if line != "未命中受保护路径"]
@@ -181,12 +201,13 @@ def _signoff(spec, plugin, files, packet):
     return {"requires_human_signoff": bool(reasons), "reasons": reasons}
 
 
-def _plan(spec, plugin, files, packet, basis, *, baseline=None):
+def _plan(spec, plugin, files, packet, basis, *, baseline=None, candidate=None, verifier=None):
     config = effective_config(spec)
     packet = {**packet, "changed_files": list(files)}
     target = config.get("merge", {}).get("target_branch", spec.default_branch)
     try:
-        verify = _verification(spec, plugin, files, target, baseline=baseline)
+        verify = _verification(spec, plugin, files, target, baseline=baseline, candidate=candidate,
+                               verifier=verifier, task_id=packet["task_id"])
     except (ValidationError, OSError, subprocess.SubprocessError) as exc:
         verify = {"status": "skipped" if isinstance(exc, VerificationSkipped) else "unavailable",
                   "commands": [], "reason": str(exc)}
