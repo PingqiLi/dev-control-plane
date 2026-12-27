@@ -372,10 +372,49 @@ def _compact_step(step: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return out, trimmed_failures
 
 
+def _failure_scope(ver, steps):
+    """Keep confirmed failures separate from siblings stopped by fail-fast."""
+    scope = {}
+    for step in steps:
+        if not isinstance(step, dict) or step.get("cached"):
+            continue
+        summary = step.get("test_summary") or {}
+        if not isinstance(summary, dict):
+            summary = {}
+        if step.get("oom_killed"):
+            kind = "resource_exhausted"
+        elif step.get("cancelled") or step.get("stop_reason") == "fail_fast":
+            kind = "interrupted"
+        elif step.get("timed_out"):
+            kind = "timeout"
+        elif step.get("exit_code") in (125, 126, 127, 137, -9):
+            kind = "infrastructure_interruption"
+        elif summary.get("failed") or summary.get("collect_errors"):
+            kind = "test_failure"
+        elif step.get("passed") is False:
+            kind = "unknown"
+        else:
+            continue
+        scope[str(step.get("name"))] = {"kind": kind, **{
+            key: summary[key] for key in ("failed", "interrupted", "not_run") if key in summary
+        }}
+    for name in ver.get("skipped_lanes") or ():
+        scope.setdefault(name, {"kind": "not_run"})
+    if not scope and ver.get("status") == "failed":
+        error = str(ver.get("error") or "")
+        if error.startswith("capacity_rejected:"):
+            scope["run"] = {"kind": "resource_exhausted"}
+        elif error in ("interrupted_by_restart", "interrupted_stale_run", "interrupted_by_elastic_withdraw"):
+            scope["run"] = {"kind": "infrastructure_interruption"}
+    return scope
+
+
 def _compact_verification(args: Any, pid: str, ver: dict[str, Any]) -> dict[str, Any]:
     out = dict(ver)
     steps = out.get("steps")
     any_trimmed = False
+    if scope := _failure_scope(ver, steps if isinstance(steps, list) else []):
+        out["failure_scope"] = scope
     if isinstance(steps, list):
         new_steps = []
         for item in steps:

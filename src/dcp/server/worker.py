@@ -1187,14 +1187,14 @@ def _execute_operation(
                 cancel_event=cancel_event,
                 task_id=payload.get("task_id"),
                 operation_id=op.operation_id,
-                base_sha=payload.get("authoritative_base_sha") or payload.get("expected_base_sha"),
+                base_sha=payload.get("authoritative_base_sha") or payload.get("expected_base_sha") or payload.get("base_sha"),
                 targeted_nodeids=tuple(payload.get("targeted_nodeids") or ()),
                 targeted_lane=payload.get("targeted_lane"),
             )
         except VerificationSkipped as exc:
             return "succeeded", {"status": "skipped", "reason": str(exc), "commit_sha": commit_sha}, None
         verify_result = res.to_dict()
-        if verify_mode == "precheck":
+        if verify_mode in ("precheck", "targeted_rerun"):
             verify_result.update(mode=verify_mode, is_authoritative_ci=False)
         outcome, error = operation_outcome(res, cancel_event)
         return outcome, verify_result, error

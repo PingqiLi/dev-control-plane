@@ -16,6 +16,7 @@ from typing import Iterable
 from ..core.contracts import CheckCommand, RunSpec
 from ..core.errors import ValidationError
 from ..core.test_failures import is_synthetic_unknown_nodeid
+from ..core.test_timings import normalize_lane_family
 
 _SHELL_BINS = frozenset({"sh", "bash", "dash", "zsh"})
 _PYTEST_VALUE_FLAGS = frozenset(
@@ -310,6 +311,10 @@ def apply_targeted_nodeids_to_run_spec(
     if targeted_lane is not None:
         lane_name = targeted_lane.strip()
         candidates = tuple(c for c in candidates if c.name == lane_name)
+        if not candidates and re.fullmatch(r"(?:(?:fast|integration)-shard-[1-9][0-9]*|fast-domain-.+)", lane_name):
+            # Targeted shards are generated dynamically and absent from a full-mode plan.
+            family = normalize_lane_family(lane_name)
+            candidates = tuple(c for c in raw_spec.commands if c.name == family)
         if not candidates:
             available = [c.name for c in raw_spec.commands]
             raise ValidationError(

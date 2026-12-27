@@ -11,6 +11,7 @@ from ...core.errors import NotFoundError, ValidationError
 from ...core.schema import check_git_sha
 from ...core.test_failures import TestFailureStore
 from ...pipeline.targeted_rerun import validate_targeted_nodeids
+from ...pipeline.failure_comparison import compare_failure
 from ...core import continuation_recovery
 from .base import HttpResponse
 
@@ -75,6 +76,7 @@ class TestFailuresRouterMixin:
         except ValueError as exc:
             raise ValidationError("occurrence_limit must be an integer") from exc
         case = self.test_failures.get_case(pid, case_id, occurrence_limit=occ_limit)
+        case["comparison"] = compare_failure(self.db, pid, case_id, operations=self.ops)
         return HttpResponse(200, {"case": case})
 
     def _handle_note_test_failure(self, params, raw_body, headers, query) -> HttpResponse:
@@ -157,12 +159,17 @@ class TestFailuresRouterMixin:
             commit_sha = check_git_sha(raw_commit, "commit_sha")
         else:
             commit_sha = None
-            if raw_case_ids:
+            if run_id:
+                # A later observation of this case may belong to an entirely different candidate.
+                with self.db.read() as conn:
+                    run = conn.execute(
+                        "SELECT commit_sha FROM verification_runs WHERE project_id=? AND run_id=?", (pid, run_id),
+                    ).fetchone()
+                if not run:
+                    raise NotFoundError("selected verification run is unavailable; specify an explicit commit")
+                commit_sha = run["commit_sha"]
+            elif raw_case_ids:
                 commit_sha = self.test_failures.get_case(pid, raw_case_ids[0].strip())["last_commit_sha"]
-            elif run_id:
-                cases = self.test_failures.list_cases(pid, run_id=run_id, limit=1)
-                if cases:
-                    commit_sha = cases[0]["last_commit_sha"]
             elif task_id:
                 cases = self.test_failures.list_cases(pid, task_id=task_id, limit=1)
                 if cases:
@@ -225,6 +232,7 @@ class TestFailuresRouterMixin:
             {
                 "created": created,
                 "mode": "targeted_rerun",
+                "is_authoritative_ci": False,
                 "commit_sha": commit_sha,
                 "targeted_nodeids": validated_nodes,
                 "targeted_lane": eff_lane,

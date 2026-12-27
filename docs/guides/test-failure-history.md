@@ -72,3 +72,20 @@ Corresponding HTTP routes (`verify:run` scope):
 - Targeted reruns rewrite only matching pytest lanes to run the exact requested node IDs.
 - If no exact node IDs can be located (for example, an `unknown` historical run) or no rewritable pytest lane matches, DCP **fails closed** with an explicit error and **never** falls back to a full test suite run.
 - Targeted reruns execute in `targeted_rerun` mode and never satisfy authoritative full-CI checks for `dcp land`.
+
+### Compare a failure with existing evidence
+
+The failure details returned by `dcp failures show <CASE_ID>` include `case.comparison` for the most recent formal failure.
+It looks up the recorded base commit and the latest later rerun of that candidate
+only when requested. It never schedules CI. A matching failure on the base is
+reported as `preexisting_failure`. A recorded pass on the base and failure
+on the candidate are reported as `new_regression`. Missing evidence, interrupts
+and different runtime settings leave the classification `unknown`.
+
+The comparison checks the captured command, image, services and resource limits
+for the same node. For example, a pass with a larger memory budget remains
+diagnostic. To supply a missing control, use
+`dcp failures rerun --project <PROJECT_ID> --run-id <RUN_ID> --commit <BASE_SHA> --wait`. Omitting the commit selects the
+original run's commit. Generated shards can map to the matching full-plan lane.
+The rerun covers only its selected nodes. It cannot clear a formal failure,
+prove skipped work, or override a project's acceptance policy.
