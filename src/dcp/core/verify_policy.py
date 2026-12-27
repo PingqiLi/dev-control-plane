@@ -107,6 +107,8 @@ def validate_verify(cfg, *, generic):
         check_docker_image(cfg["docker_image"], "verify.docker_image")
     if "repo_path" in cfg:
         require(isinstance(cfg["repo_path"], str), "verify.repo_path must be a string")
+    if (path := cfg.get("coverage_index_path")) is not None:
+        require(isinstance(path, str) and bool(path.strip()), "verify.coverage_index_path must be a non-empty string")
     if "required_workflows" in cfg:
         string_list(cfg["required_workflows"], "verify.required_workflows")
     lanes = cfg.get("lane_commands", {})

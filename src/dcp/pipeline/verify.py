@@ -29,7 +29,9 @@ from ..core.db import LANE_CACHE_TTL_SECONDS, StateDB
 from ..core.errors import ConflictError, ValidationError
 from ..core.projects import ProjectSpec
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
-from ..core.test_failures import ingest_verification_result, load_step_event_payloads
+from ..core.test_failures import (
+    active_failure_boost, ingest_verification_result, load_open_failure_files, load_step_event_payloads,
+)
 from ..core.test_timings import active_file_timings, load_file_timings
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
@@ -198,7 +200,9 @@ class VerificationService:
                 family: load_file_timings(conn, spec.project_id, lane_family=family, exclude_commit_sha=commit_sha)
                 for family in ("fast", "integration")
             }
-        token = active_file_timings.set(timings)
+            boost = load_open_failure_files(conn, spec.project_id)
+        timing_token = active_file_timings.set(timings)
+        boost_token = active_failure_boost.set(boost)
         try:
             raw_spec = plugin.verify.build_run_spec(
                 spec,
@@ -209,7 +213,8 @@ class VerificationService:
                 mode=plugin_mode,
             )
         finally:
-            active_file_timings.reset(token)
+            active_failure_boost.reset(boost_token)
+            active_file_timings.reset(timing_token)
         if is_targeted_rerun:
             raw_spec = apply_targeted_nodeids_to_run_spec(raw_spec, targeted_nodeids, targeted_lane=targeted_lane)
         elif mode == "precheck":

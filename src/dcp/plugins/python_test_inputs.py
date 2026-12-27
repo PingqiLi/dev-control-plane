@@ -15,7 +15,7 @@ import ast
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.util import resolve_name
@@ -54,6 +54,8 @@ def merge_tiered_targets(
     stem_mirrors: Sequence[str],
     cap: int,
     label: str,
+    hit_counts: Mapping[str, int] | None = None,
+    failure_boost: Collection[str] | None = None,
 ) -> TieredSelectionResult:
     """Preserve all mandatory targets (`t0` + `ownership`) uncapped; cap heuristic candidates.
 
@@ -61,22 +63,19 @@ def merge_tiered_targets(
     fill only the remaining budget `max(0, cap - len(mandatory))`. When `len(mandatory) >= cap`,
     all mandatory tests are still preserved 100% and heuristic candidates receive budget 0.
     """
-    ordered: list[str] = []
-    seen: set[str] = set()
+    # Mandatory targets retain path order within each tier regardless of signals.
+    t0_u = sorted(set(t0))
+    ownership_u = sorted(set(ownership).difference(t0_u))
+    mandatory = [*t0_u, *ownership_u]
+    ordered = mandatory.copy()
+    seen = set(mandatory)
+    counts = hit_counts or {}
+    boosted = failure_boost or ()
 
     def _dedupe(items: Sequence[str]) -> list[str]:
-        out: list[str] = []
-        for item in sorted(set(items)):
-            if item not in seen:
-                seen.add(item)
-                out.append(item)
-        return out
-
-    # Mandatory layer: directly modified tests (t0) + explicit ownership_map contracts (uncapped).
-    t0_u = _dedupe(t0)
-    ownership_u = _dedupe(ownership)
-    mandatory = [*t0_u, *ownership_u]
-    ordered.extend(mandatory)
+        candidates = set(items) - seen
+        seen.update(candidates)
+        return sorted(candidates, key=lambda p: (-counts.get(p, 0), p not in boosted, p))
 
     # Heuristic layer: subject to the remaining budget `max(0, cap - len(mandatory))`.
     schema_u = _dedupe(schema_t1)

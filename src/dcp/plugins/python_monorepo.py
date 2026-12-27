@@ -25,7 +25,8 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -33,8 +34,10 @@ from typing import Any
 from ..core.contracts import CheckCommand, RunSpec
 from ..core.errors import ValidationError
 from ..core.projects import ProjectSpec
+from ..core.test_failures import active_failure_boost
 from ..core.test_timings import FileTimings
 from ..core.verify_policy import require_selected_commands, select_commands, validate_verify, verify_executor
+from .python_coverage_index import load_coverage_index, load_recently_changed_tests, select_tests_from_coverage_index
 from .python_monorepo_cache import (
     WorkspaceSourceGraph,
     _is_frontend_dir,
@@ -771,12 +774,13 @@ def _discover_targets_from_repo(
     workspace_roots: tuple[str, ...],
     migration_paths: tuple[str, ...] = (),
     preset: PythonMonorepoPreset = DEFAULT_MONOREPO_PRESET,
+    coverage_index_path: str | None = None,
+    failure_boost: Collection[str] | None = None,
 ) -> _DiscoveredTargets:
     """Discover mandatory and heuristic targeted test sets from `repo_path` at `commit_sha`."""
     extra_members = preset.extra_member_prefixes
     gov_dir = preset.governance_dir.strip("/")
     fe_prefixes = tuple(f"{fp.rstrip('/')}/" for fp in preset.frontend_prefixes if fp)
-    fe_shared_prefixes = preset.frontend_shared_prefixes
 
     test_roots = tuple(dict.fromkeys((*preset.legacy_test_roots, *layout.member_tests)))
     source_roots = layout.src_roots
@@ -798,11 +802,7 @@ def _discover_targets_from_repo(
         if any(path.startswith(prefix) for path in changed_files):
             search_roots.extend(tests)
     idx = _load_repo_test_index(
-        repo_path,
-        commit_sha,
-        workspace_roots,
-        search_roots=tuple(dict.fromkeys(search_roots)),
-        preset=preset,
+        repo_path, commit_sha, workspace_roots, search_roots=tuple(dict.fromkeys(search_roots)), preset=preset,
     )
     if idx is None:
         return _DiscoveredTargets()
@@ -845,7 +845,7 @@ def _discover_targets_from_repo(
         for sub in ("alembic", "migrations")
     )
 
-    for path in changed_files:
+    for path in dict.fromkeys(changed_files):
         if _member_path(path, "tests", workspace_roots, extra_member_prefixes=extra_members) and path.endswith(
             "/conftest.py"
         ):
@@ -864,9 +864,7 @@ def _discover_targets_from_repo(
                     elif m in idx.integration_tests:
                         integ_ownership.append(m)
         if schema_triggers and path.startswith(schema_triggers):
-            for st in preset.schema_unit_tests:
-                if st in idx.unit_tests:
-                    unit_t1.append(st)
+            unit_t1.extend(st for st in preset.schema_unit_tests if st in idx.unit_tests)
             if mig_unit_prefixes:
                 mig_units = sorted(p for p in idx.unit_tests if p.startswith(mig_unit_prefixes))
                 unit_t1.extend(mig_units[:15])
@@ -875,12 +873,19 @@ def _discover_targets_from_repo(
                 integ_t1.extend(mig_integs[:10])
         if _source_file_to_module(path, workspace_roots, preset=preset):
             changed_source_files.append(path)
-            subsystems_touched.update(_subsystem_tokens(path, workspace_roots, preset=preset))
 
     # Strict tiered reverse-import & mirror discovery: direct > 1-hop > stem mirror
     scope = tuple(r + "/" for r in mirror_roots)
     unit_candidates = {p for p in idx.unit_tests if p.startswith(scope)}
     candidates = unit_candidates.union(p for p in idx.integration_tests if p.startswith(scope))
+    known_tests = idx.unit_tests | idx.integration_tests
+    hit_counts: Counter[str] = Counter()
+    used_count = 0
+    index = load_coverage_index(coverage_index_path) if changed_source_files else None
+    recent: frozenset[str] | None = frozenset()
+    if index and "indexed_commit_sha" in index:
+        recent = load_recently_changed_tests(repo_path, index["indexed_commit_sha"], commit_sha, known_tests)
+
     for src_path in changed_source_files:
         mod = _source_file_to_module(src_path, workspace_roots, preset=preset)
         pats = [mod] if mod else []
@@ -888,28 +893,37 @@ def _discover_targets_from_repo(
         sub_tokens = set(_subsystem_tokens(src_path, workspace_roots, preset=preset))
         stem = PurePosixPath(src_path).stem.lstrip("_")
 
-        direct_hits = _grep_paths_in_commit(repo_path, commit_sha, pats, test_roots)
-        direct_tests = [h for h in direct_hits if h in idx.unit_tests or h in idx.integration_tests]
+        covered = None
+        if index and recent is not None:
+            covered = select_tests_from_coverage_index(
+                repo_path, commit_sha, src_path, index, known_tests=known_tests, recently_changed_tests=recent,
+            )
+        if covered:
+            direct_hits, _ = covered
+            if recent:
+                direct_hits |= _grep_paths_in_commit(repo_path, commit_sha, pats, test_roots) & recent
+            used_count += 1
+        else:
+            subsystems_touched.update(sub_tokens)
+            direct_hits = _grep_paths_in_commit(repo_path, commit_sha, pats, test_roots) & known_tests
 
         hop_hits: set[str] = set()
         # 1-hop helper expansion when a changed private/internal helper has few direct test hits
-        if mod and len(direct_tests) < 5 and not src_path.startswith("scripts/"):
+        if not covered and mod and len(direct_hits) < 5 and not src_path.startswith("scripts/"):
             src_importers = sorted(
                 h
                 for h in _grep_paths_in_commit(repo_path, commit_sha, pats, source_roots)
                 if h != src_path and h.endswith(".py")
             )[:10]
-            hop_pats: list[str] = []
-            for imp in src_importers:
-                imod = _source_file_to_module(imp, workspace_roots, preset=preset)
-                if imod:
-                    hop_pats.append(imod)
+            hop_pats = [
+                imod for imp in src_importers if (imod := _source_file_to_module(imp, workspace_roots, preset=preset))
+            ]
             if hop_pats:
                 hop_hits = _grep_paths_in_commit(repo_path, commit_sha, hop_pats, test_roots) - direct_hits
 
         stem_hits: set[str] = set()
         # Filename stem mirrors inside the same subsystem
-        if len(stem) >= 4 and stem not in _GENERIC_STEMS:
+        if not covered and len(stem) >= 4 and stem not in _GENERIC_STEMS:
             for cand in candidates:
                 cname = PurePosixPath(cand).stem
                 cparts = set(PurePosixPath(cand).parts)
@@ -923,37 +937,30 @@ def _discover_targets_from_repo(
                 len(stem) >= 4 and stem not in _GENERIC_STEMS and _stem_matches(stem, cstem)
             )
 
-        for h in sorted(direct_hits):
-            same = _is_same_sub(h)
-            if h in idx.unit_tests:
-                (unit_direct_same if same else unit_direct_cross).append(h)
-            elif h in idx.integration_tests:
-                (integ_direct_same if same else integ_direct_cross).append(h)
+        hit_counts.update(direct_hits | hop_hits)
+        for hits, unit_same, unit_cross, integ_same, integ_cross in (
+            (direct_hits, unit_direct_same, unit_direct_cross, integ_direct_same, integ_direct_cross),
+            (hop_hits, unit_hop_same, unit_hop_cross, integ_hop_same, integ_hop_cross),
+        ):
+            for h in hits:
+                if h in idx.unit_tests:
+                    (unit_same if _is_same_sub(h) else unit_cross).append(h)
+                elif h in idx.integration_tests:
+                    (integ_same if _is_same_sub(h) else integ_cross).append(h)
 
-        for h in sorted(hop_hits):
-            same = _is_same_sub(h)
-            if h in idx.unit_tests:
-                (unit_hop_same if same else unit_hop_cross).append(h)
-            elif h in idx.integration_tests:
-                (integ_hop_same if same else integ_hop_cross).append(h)
-
-        for h in sorted(stem_hits - direct_hits - hop_hits):
+        for h in stem_hits - direct_hits - hop_hits:
             if h in idx.unit_tests:
                 unit_stem.append(h)
             elif h in idx.integration_tests:
                 integ_stem.append(h)
 
-    # Subsystem fallback ONLY if changed source files produced zero unit targets
-    if changed_source_files and not (
-        unit_t0
-        or unit_ownership
-        or unit_t1
-        or unit_direct_same
-        or unit_direct_cross
-        or unit_hop_same
-        or unit_hop_cross
-        or unit_stem
-    ):
+    if used_count:
+        reasons.append(f"coverage_index_used:{used_count}/{len(changed_source_files)}")
+
+    # Only statically selected sources need a subsystem fallback.
+    if subsystems_touched and not any((
+        unit_t0, unit_ownership, unit_t1, unit_direct_same, unit_direct_cross, unit_hop_same, unit_hop_cross, unit_stem,
+    )):
         fallback_roots = tuple(
             [
                 f"{r.rstrip('/')}/{token}/"
@@ -971,28 +978,14 @@ def _discover_targets_from_repo(
                 full_recommended = True
 
     unit_merged = merge_tiered_targets(
-        unit_t0,
-        unit_ownership,
-        unit_t1,
-        unit_direct_same,
-        unit_direct_cross,
-        unit_hop_same,
-        unit_hop_cross,
-        unit_stem,
-        max_unit_tests,
-        "unit",
+        unit_t0, unit_ownership, unit_t1, unit_direct_same, unit_direct_cross,
+        unit_hop_same, unit_hop_cross, unit_stem, max_unit_tests, "unit",
+        hit_counts=hit_counts, failure_boost=failure_boost,
     )
     integ_merged = merge_tiered_targets(
-        integ_t0,
-        integ_ownership,
-        integ_t1,
-        integ_direct_same,
-        integ_direct_cross,
-        integ_hop_same,
-        integ_hop_cross,
-        integ_stem,
-        max_integration_tests,
-        "integration",
+        integ_t0, integ_ownership, integ_t1, integ_direct_same, integ_direct_cross,
+        integ_hop_same, integ_hop_cross, integ_stem, max_integration_tests, "integration",
+        hit_counts=hit_counts, failure_boost=failure_boost,
     )
     full_recommended = full_recommended or unit_merged.full_recommended or integ_merged.full_recommended
     reasons.extend(unit_merged.reasons)
@@ -1003,6 +996,23 @@ def _discover_targets_from_repo(
     gov_changed = tuple(sorted(p for p in changed_files if p in idx.governance_tests))
     gov_targets = tuple(dict.fromkeys((*gov_core, *gov_changed)))
 
+    return _DiscoveredTargets(
+        unit_targets=unit_merged.selected,
+        integ_targets=integ_merged.selected,
+        mandatory_unit_tests=unit_merged.mandatory,
+        mandatory_integ_tests=integ_merged.mandatory,
+        gov_targets=gov_targets,
+        fe_targets=_frontend_test_targets(changed_files, idx, fe_prefixes, preset.frontend_shared_prefixes),
+        full_recommended=full_recommended,
+        reasons=tuple(reasons),
+        index_ok=True,
+    )
+
+
+def _frontend_test_targets(
+    changed_files: tuple[str, ...], idx: _RepoTestIndex, fe_prefixes: tuple[str, ...],
+    fe_shared_prefixes: tuple[str, ...],
+) -> tuple[str, ...]:
     # Targeted frontend tests when only isolated frontend files changed
     fe_changed = [p for p in changed_files if fe_prefixes and p.startswith(fe_prefixes)]
     fe_targets: list[str] = []
@@ -1036,17 +1046,7 @@ def _discover_targets_from_repo(
         if not all_mapped:
             fe_targets = []
 
-    return _DiscoveredTargets(
-        unit_targets=unit_merged.selected,
-        integ_targets=integ_merged.selected,
-        mandatory_unit_tests=unit_merged.mandatory,
-        mandatory_integ_tests=integ_merged.mandatory,
-        gov_targets=gov_targets,
-        fe_targets=tuple(sorted(set(fe_targets))),
-        full_recommended=full_recommended,
-        reasons=tuple(reasons),
-        index_ok=True,
-    )
+    return tuple(sorted(set(fe_targets)))
 
 
 def _docker_pytest_prefix(prefix: list[str]) -> list[str]:
@@ -1555,6 +1555,35 @@ def _compute_lane_inputs(
     return out
 
 
+def _selection_plan(
+    repo: Path | None, commit_sha: str, changed_files: tuple[str, ...], mode: str,
+    vcfg: dict[str, Any], eff: PythonMonorepoPreset, layout: _WorkspaceLayout,
+    omap: dict[str, list[str]], failure_boost: Collection[str] | None,
+) -> SelectionPlan:
+    discovered = _DiscoveredTargets()
+    if mode == "targeted" and repo and changed_files:
+        discovered = _discover_targets_from_repo(
+            repo, commit_sha, changed_files, ownership_map=omap,
+            max_unit_tests=int(vcfg.get("max_targeted_unit_tests", 60)),
+            max_integration_tests=int(vcfg.get("max_targeted_integration_tests", 20)),
+            migration_paths=eff.migration_prefixes, workspace_roots=eff.workspace_roots,
+            layout=layout, preset=eff, coverage_index_path=vcfg.get("coverage_index_path"),
+            failure_boost=failure_boost,
+        )
+    return classify_monorepo_changes(
+        changed_files, mode=mode, preset=eff, ownership_map=omap,
+        discovered_unit_tests=discovered.unit_targets,
+        discovered_integration_tests=discovered.integ_targets,
+        discovered_mandatory_unit_tests=discovered.mandatory_unit_tests,
+        discovered_mandatory_integration_tests=discovered.mandatory_integ_tests,
+        discovered_core_governance_tests=discovered.gov_targets or eff.core_governance_tests,
+        discovered_frontend_tests=discovered.fe_targets,
+        existing_tests_checked=discovered.index_ok,
+        extra_full_recommended=discovered.full_recommended,
+        extra_reasons=discovered.reasons,
+    )
+
+
 class PythonMonorepoVerifyProvider:
     """Generic Python monorepo VerifyProvider parameterized by `PythonMonorepoPreset` + `[verify]` config."""
     default_executor = "docker_host"
@@ -1581,6 +1610,7 @@ class PythonMonorepoVerifyProvider:
         source_repo_path: str | None = None,
         mode: str = "targeted",
         file_timings: FileTimings | None = None,
+        failure_boost: Collection[str] | None = None,
     ) -> RunSpec:
         if mode not in ("targeted", "full"):
             raise ValidationError(f"unsupported verify mode: {mode}")
@@ -1592,48 +1622,9 @@ class PythonMonorepoVerifyProvider:
         repo = Path(repo_str) if repo_str else None
         layout = _inspect_workspace(repo, commit_sha, eff.workspace_roots, preset=eff)
         omap = dict(vcfg.get("ownership_map", {}))
-        max_unit = int(vcfg.get("max_targeted_unit_tests", 60))
-        max_integ = int(vcfg.get("max_targeted_integration_tests", 20))
-
-        discovered = _DiscoveredTargets()
-        disc_gov: tuple[str, ...] = eff.core_governance_tests
-
-        if mode == "targeted" and repo_str and changed_files:
-            discovered = _discover_targets_from_repo(
-                Path(str(repo_str)),
-                commit_sha,
-                changed_files,
-                ownership_map=omap,
-                max_unit_tests=max_unit,
-                max_integration_tests=max_integ,
-                migration_paths=eff.migration_prefixes,
-                workspace_roots=eff.workspace_roots,
-                layout=layout,
-                preset=eff,
-            )
-            if discovered.gov_targets:
-                disc_gov = discovered.gov_targets
-
-        plan = classify_monorepo_changes(
-            changed_files,
-            mode=mode,
-            preset=eff,
-            workspace_roots=eff.workspace_roots,
-            full_triggers=eff.full_triggers,
-            migration_prefixes=eff.migration_prefixes,
-            frontend_prefixes=eff.frontend_prefixes,
-            workflow_prefixes=eff.workflow_prefixes,
-            full_governance_prefixes=eff.full_governance_prefixes,
-            ownership_map=omap,
-            discovered_unit_tests=discovered.unit_targets,
-            discovered_integration_tests=discovered.integ_targets,
-            discovered_mandatory_unit_tests=discovered.mandatory_unit_tests,
-            discovered_mandatory_integration_tests=discovered.mandatory_integ_tests,
-            discovered_core_governance_tests=disc_gov,
-            discovered_frontend_tests=discovered.fe_targets,
-            existing_tests_checked=discovered.index_ok,
-            extra_full_recommended=discovered.full_recommended,
-            extra_reasons=discovered.reasons,
+        plan = _selection_plan(
+            repo, commit_sha, changed_files, mode, vcfg, eff, layout, omap,
+            active_failure_boost.get() if failure_boost is None else failure_boost,
         )
 
         raw_lane_cmds: dict[str, list[str]] = {
@@ -1682,11 +1673,7 @@ class PythonMonorepoVerifyProvider:
         if plan.full_suite:
             index = (
                 _load_repo_test_index(
-                    repo,
-                    commit_sha,
-                    eff.workspace_roots,
-                    search_roots=layout.member_tests,
-                    preset=eff,
+                    repo, commit_sha, eff.workspace_roots, search_roots=layout.member_tests, preset=eff,
                 )
                 if repo and layout.member_tests
                 else None
@@ -1802,15 +1789,8 @@ class PythonMonorepoVerifyProvider:
 
         # Input paths for Git tree-SHA `lane_cache` reuse!
         lane_inputs = _compute_lane_inputs(
-            eff,
-            plan,
-            layout,
-            changed_files,
-            repo=repo,
-            commit_sha=commit_sha,
-            ownership_map=omap,
-            shards=shards,
-            pg_integration_tests=integ_targets,
+            eff, plan, layout, changed_files, repo=repo, commit_sha=commit_sha,
+            ownership_map=omap, shards=shards, pg_integration_tests=integ_targets,
             nopg_integration_tests=nopg_integ_tests,
         )
 

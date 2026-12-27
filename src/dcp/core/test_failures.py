@@ -28,6 +28,7 @@ import logging
 import re
 import sqlite3
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,8 @@ from .test_events import (
 from .test_timings import record_step_file_timings
 
 _LOG = logging.getLogger(__name__)
+
+active_failure_boost: ContextVar[frozenset[str] | None] = ContextVar("active_failure_boost", default=None)
 
 VALID_CASE_STATUSES = frozenset({"open", "resolved", "unknown"})
 VALID_MUTABLE_STATUSES = frozenset({"open", "resolved"})
@@ -140,6 +143,17 @@ def _table_exists(conn: sqlite3.Connection) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def load_open_failure_files(conn: sqlite3.Connection, project_id: str, *, limit: int = 200) -> frozenset[str]:
+    if not _table_exists(conn):
+        return frozenset()
+    rows = conn.execute(
+        "SELECT nodeid FROM test_failure_cases WHERE project_id = ? AND status = 'open' "
+        "ORDER BY last_seen_at DESC LIMIT ?",
+        (project_id, limit),
+    )
+    return frozenset(nodeid.split("::", 1)[0] for (nodeid,) in rows)
 
 
 def compute_case_id(project_id: str, nodeid: str, error_fingerprint: str) -> str:
