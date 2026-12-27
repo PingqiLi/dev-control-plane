@@ -465,3 +465,48 @@ def test_docker_host_event_mounts_and_post_container_removal_survival(tmp_path: 
     assert step.test_summary is not None
     assert step.test_summary["capture_status"] == "partial"
     assert step.test_summary["failed_nodeids"] == ["tests/t.py::test_oom"]
+
+
+@pytest.mark.parametrize("xdist", [False, True])
+def test_collection_hook_internal_error_captures_redacted_cause_without_failing_a_node(tmp_path, xdist):
+    if xdist:
+        pytest.importorskip("xdist")
+    repo = tmp_path / "repo"
+    sha = _init_git_repo(repo, {
+        "conftest.py": (
+            "def pytest_collection_finish(session):\n"
+            "    raise ConnectionRefusedError('service unavailable password=secret_value')\n"
+        ),
+        "test_sample.py": "def test_not_started(): assert False\n",
+    })
+    executor, cas = _make_local_executor(tmp_path)
+    options = ("-n", "2") if xdist else ()
+    cmd = CheckCommand("unit", (sys.executable, "-m", "pytest", "-q", *options), timeout_seconds=20)
+    plan = RunSpec("proj", "agg", sha, "local_sandbox", (cmd,), source_repo_path=str(repo))
+    result = executor.execute("vr-internal", plan)
+    step, = result.steps
+    assert result.status == "failed" and step.exit_code == 3
+    summary = step.test_summary
+    assert summary["failed"] == 0 and not summary["failed_nodeids"]
+    assert summary["internal_error"]["message"].startswith("ConnectionRefusedError: service unavailable")
+    payload = cas.get_json(step.test_events_cas_sha256)
+    assert "secret_value" not in str(payload) and "[REDACTED]" in str(payload)
+
+
+def test_internal_error_preserves_worker_root_cause_and_forbids_checkpoint(tmp_path):
+    from dcp.pipeline.checkpoint_resume import compute_file_level_checkpoint, resumed_step_events_ok
+
+    records = [
+        {"event": "session_start", "worker": "controller", "xdist_mode": "controller"},
+        {"event": "collection_batch", "nodeids": ["a.py::test_a", "b.py::test_b"]},
+        {"event": "test_report", "phase": "call", "outcome": "passed", "nodeid": "a.py::test_a"},
+        {"event": "internal_error", "worker": "controller", "message": "KeyError: worker"},
+        {"event": "internal_error", "worker": "gw0", "message": "OSError: broken token=privateValue"},
+        {"event": "session_finish", "worker": "controller", "exitstatus": 3},
+    ]
+    (tmp_path / "events-test.ndjson").write_text("".join(json.dumps(r) + "\n" for r in records))
+    summary, payload = parse_pytest_events_dir(tmp_path, step_name="unit", exit_code=3)
+    assert summary["internal_error"] == {"worker": "gw0", "message": "OSError: broken token=[REDACTED]"}
+    assert summary["capture_status"] == "complete" and summary["not_run"] == 1 and not summary["failed"]
+    assert compute_file_level_checkpoint(summary, payload) is None
+    assert not resumed_step_events_ok(StepResult("unit", ("pytest",), 0, 1, test_summary=summary))

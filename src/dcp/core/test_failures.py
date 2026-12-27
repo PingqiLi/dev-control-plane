@@ -547,12 +547,24 @@ def ingest_verification_result(
             capture_status = str(source.get("capture_status") or "")
             failures = source.get("failures") or []
 
-            if capture_status == "unknown" or (not step.passed and not failures and capture_status != "complete"):
+            internal = source.get("internal_error")
+            internal = internal.get("message") if isinstance(internal, dict) else None
+            # pytest exit 3 is a session error even when its event stream ended cleanly.
+            # Preserve the original node counts and never target an unexecuted test.
+            session_error = not step.passed and not failures and not step.cancelled and (
+                internal or (step.exit_code == 3 and _looks_like_pytest_argv(step.argv))
+            )
+            if (session_error or capture_status == "unknown"
+                    or (not step.passed and not failures and capture_status != "complete")):
                 unknown_reason = str(source.get("unknown_reason") or "no_events_captured")
+                if session_error:
+                    unknown_reason = (
+                        f"pytest internal error: {internal or 'exit 3'}, not_run={source.get('not_run', 'unknown')}"
+                    )
                 nodeid = f"{UNKNOWN_NODEID_PREFIX}{step.name}>"
                 msg, _ = bound_text(
                     redact_sensitive_text(
-                        f"Test failure evidence unavailable for lane '{step.name}' "
+                        f"No failing test identified for lane '{step.name}' "
                         f"({unknown_reason}; {step.failure_summary()})"
                     ),
                     MAX_MESSAGE_CHARS,

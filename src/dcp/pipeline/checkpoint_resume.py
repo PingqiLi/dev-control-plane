@@ -97,7 +97,7 @@ def compute_file_level_checkpoint(
         or int(ev_summary.get("malformed_lines") or 0) != 0
     ):
         return None
-    if cas_payload.get("worker_downs"):
+    if ev_summary.get("internal_error") or cas_payload.get("worker_downs"):
         return None
 
     raw_collected = cas_payload.get("collected_nodeids")
@@ -327,7 +327,7 @@ def failed_before_interrupt(step: StepResult) -> bool:
         return not step.passed
     counts = step.test_summary or {}
     return bool(step.timed_out or step.oom_killed or any(
-        counts.get(key) for key in ("failed", "collect_errors", "worker_crashes")
+        counts.get(key) for key in ("failed", "collect_errors", "worker_crashes", "internal_error")
     ))
 
 
@@ -672,7 +672,8 @@ def resumed_step_events_ok(step: StepResult) -> bool:
     if not isinstance(step.test_summary, dict):
         return True
     return (
-        step.test_summary.get("capture_status") != "unknown"
+        not step.test_summary.get("internal_error")
+        and step.test_summary.get("capture_status") != "unknown"
         and int(step.test_summary.get("failed") or 0) == 0
         and int(step.test_summary.get("collect_errors") or 0) == 0
         and int(step.test_summary.get("worker_crashes") or 0) == 0

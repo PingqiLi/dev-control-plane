@@ -332,3 +332,36 @@ def test_unknown_missing_evidence_and_external_runner_ingestion(tmp_path: Path) 
     assert resolved["nodeids"] == []
     assert len(resolved["unknown_cases"]) == 1
     assert resolved["lanes"] == ["unit"]
+
+
+@pytest.mark.parametrize("has_message", [True, False])
+def test_complete_stream_without_any_executed_nodes_records_a_session_error(tmp_path, has_message):
+    from dcp.cli.output_views import format_operation_receipt
+
+    db = StateDB(tmp_path / "state.db")
+    spec = _register_project(db)
+    verifier = VerificationService(db, WorkspaceManager(tmp_path / "ws"))
+    store = TestFailureStore(db)
+    command = CheckCommand("unit", ("pytest", "-q", "tests/"))
+    plan = RunSpec("demo", "task:C", "c" * 40, "docker_host", (command,), docker_image="python:3.12-slim")
+    summary = {"capture_status": "complete", "collected": 33, "not_run": 33, "failed": 0, "failures": []}
+    if has_message:
+        summary["internal_error"] = {"worker": "gw0", "message": "Connection refused token=privateValue"}
+    step = StepResult("unit", command.argv, 3, 1, test_summary=summary)
+    result = verifier.record_external_result(
+        spec, plan, outcome="failed", reported_result={
+            "commit_sha": plan.commit_sha, "plan_digest": plan.plan_digest, "status": "failed",
+            "steps": [step.to_dict()],
+        },
+    )
+    case, = store.list_cases("demo", run_id=result.run_id)
+    assert case["status"] == "unknown" and case["nodeid"] == "<unknown:unit>"
+    assert "not_run=33" in case["message"] and "pytest internal error" in case["message"]
+    if has_message:
+        assert "Connection refused" in case["message"] and "privateValue" not in case["message"]
+    assert not store.resolve_targeted_nodeids("demo", run_id=result.run_id)["nodeids"]
+    assert verifier.find_passing("demo", commit_sha=plan.commit_sha) is None
+    receipt = format_operation_receipt(None, "demo", {"operation": {"result": result.to_dict()}})
+    assert receipt["operation"]["result"]["failure_scope"]["unit"] == {
+        "kind": "pytest_internal_error", "failed": 0, "not_run": 33,
+    }

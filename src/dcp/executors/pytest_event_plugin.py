@@ -401,6 +401,16 @@ class _EventStreamPlugin:
         except Exception:
             pass
 
+    def pytest_internalerror(self, excrepr: Any, excinfo: Any) -> None:
+        # A worker can stop during collection without ever emitting a test report.
+        # Capture the exception before the controller reports a secondary error.
+        try:
+            reason = f"{excinfo.typename}: {excinfo.value}"
+            message, _ = _bound(_redact(reason), _MAX_MESSAGE_CHARS)
+            self.emit({"event": "internal_error", "message": message}, fsync=True)
+        except Exception:
+            pass
+
     def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
         try:
             code = int(exitstatus) if isinstance(exitstatus, int) else int(getattr(exitstatus, "value", 0))

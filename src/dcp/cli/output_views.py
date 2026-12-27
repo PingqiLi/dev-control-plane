@@ -389,6 +389,8 @@ def _failure_scope(ver, steps):
             kind = "timeout"
         elif step.get("exit_code") in (125, 126, 127, 137, -9):
             kind = "infrastructure_interruption"
+        elif summary.get("internal_error") or (summary and step.get("exit_code") == 3):
+            kind = "pytest_internal_error"
         elif summary.get("failed") or summary.get("collect_errors"):
             kind = "test_failure"
         elif step.get("passed") is False:

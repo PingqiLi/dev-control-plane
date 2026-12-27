@@ -210,6 +210,17 @@ def _file_durations(durations: dict[tuple[str, str, str, int], float]) -> dict[s
     return {path: round(sec, 2) for path, sec in sorted(totals.items()) if sec > 0}
 
 
+def _internal_error(previous, event):
+    """Prefer the worker's primary exception over controller teardown noise."""
+    worker = str(event.get("worker") or "main")
+    if previous and (previous["worker"] != "controller" or worker == "controller"):
+        return previous
+    return {
+        "worker": redact_sensitive_text(worker)[:80],
+        "message": bound_text(redact_sensitive_text(str(event.get("message") or "")), MAX_MESSAGE_CHARS)[0],
+    }
+
+
 def parse_pytest_events_dir(
     events_dir: Path,
     *,
@@ -280,6 +291,7 @@ def parse_pytest_events_dir(
     failures_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     controller_dedup_seen: dict[tuple[str, str, str, str], tuple[str, str, str, int]] = {}
     worker_downs: list[dict[str, Any]] = []
+    internal_error = None
     saw_session_finish = False
     xdist_controller_seen = False
 
@@ -349,6 +361,8 @@ def parse_pytest_events_dir(
                 skipped_nodeids.add(nid)
             elif outcome == "xfail":
                 xfail_nodeids.add(nid)
+        elif kind == "internal_error":
+            internal_error = _internal_error(internal_error, ev)
         elif kind == "worker_down":
             worker_downs.append(
                 {
@@ -433,6 +447,8 @@ def parse_pytest_events_dir(
         "interrupted_tests": interrupted_tests[:MAX_SUMMARY_INTERRUPTED],
         "not_run_sample": not_run_nodeids[:MAX_SUMMARY_NOT_RUN_SAMPLE],
     }
+    if internal_error:
+        summary["internal_error"] = internal_error
     if file_seconds := _file_durations(durations):
         summary["file_durations"] = file_seconds
     if worker_downs:
