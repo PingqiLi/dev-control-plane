@@ -417,6 +417,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_land.add_argument("--aggregate")
     p_land.add_argument("--task", dest="task_id", help="link a non-empty change to this task under its live project policy")
     p_land.add_argument("--operation-id", help="reuse this delivery operation ID when retrying the same land")
+    p_land.add_argument("--supersede", metavar="OPERATION_ID", help="supersede an active delivery operation for this task")
     p_land.add_argument("--claim-token", dest="claim_token", help="optional fencing token from `dcp task claim`")
     p_land.add_argument("--ack-spec-rev", dest="ack_spec_rev", type=int, default=None, help="explicitly acknowledge task spec_rev atomically before landing")
     p_land.add_argument("--author-model", help="optional developing model id (defaults to DCP_AUTHOR_MODEL)")
@@ -1976,6 +1977,7 @@ def _dispatch_command(args: argparse.Namespace, client: CliClient) -> int:
             f"/v1/projects/{_q(pid)}/land",
             {
                 **({"operation_id": args.operation_id} if getattr(args, "operation_id", None) else {}),
+                **({"supersede_operation_id": args.supersede.strip()} if (getattr(args, "supersede", None) or "").strip() else {}),
                 "commit_sha": land_commit,
                 "expected_base_sha": args.expected_base,
                 "aggregate_key": args.aggregate,

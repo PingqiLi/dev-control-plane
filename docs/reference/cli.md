@@ -63,7 +63,7 @@ Reported checks are evidence only. DCP does not execute them or use them to gran
 | `up` | Start or reuse a local api, worker pool and taskboard | — |
 | `demo` | Walk through a failed and successful local delivery | — |
 | `init` | Register this git repository and verify its current commit | — |
-| `operations` | Inspect the project operation queue | `list` |
+| `operations` | Inspect and manage the project operation queue | `list`, `cancel` |
 | `project` | Manage registered projects | `lint`, `diff`, `explain`, `register`, `update`, `list`, `show`, `pause`, `resume`, `backup`, `init` |
 | `status` | Show control plane health, queues, tasks & storage | — |
 | `guide` | Show dynamic project collaboration guide and standard commands | — |
@@ -210,6 +210,15 @@ The `task decision` subcommand supports two input modes depending on the open de
   ```
 
 ## Verification, schedules and snapshots
+
+### Cancelling and superseding operations
+
+```sh
+dcp operations cancel --operation <OP_ID> --project <PROJECT_ID> --reason "Superseded by newer commit"
+dcp land --wait --project <PROJECT_ID> --commit <SHA> --task <TASK_ID> --supersede <OP_ID>
+```
+
+`dcp operations cancel --operation <OP_ID>` requests cancellation with `cancel_source: "user_stop"` (and optional `--reason`). A `queued` operation transitions immediately to `cancelled`; a `running` operation transitions cooperatively to `cancel_requested` and returns a `follow_up_command` to poll `dcp status --project <PROJECT_ID> --operation <OP_ID>`. When a task already has an active delivery operation, `dcp land` exits with code 4 (HTTP 409) and includes the active `operation_id` and `next_action`; pass `--supersede <OP_ID>` on `dcp land` to supersede that active delivery operation with a new candidate.
 
 `dcp verify --aggregate nightly --commit <SHA> --no-reuse` requests a fresh run and generates a new operation ID. To retry the same submission after a lost response, supply the same explicit `--operation-id` and arguments. With reuse enabled, workers can wait for an identical in-flight plan for the same project and commit and reuse passing evidence.
 

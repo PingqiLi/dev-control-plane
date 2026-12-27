@@ -84,6 +84,8 @@ def report_exception(exc, args, *, receipt=None, follow_up=None):
     if code == "task_spec_changed" and pid and tid and body.get("spec_rev") is not None:
         next_action = ack_command(args, pid, tid, body["spec_rev"], getattr(args, "claim_token", None) or "<claim-token>")
     detail = body.get("detail") or {}
+    if next_action is None and isinstance(detail, dict) and isinstance(detail.get("next_action"), str):
+        next_action = detail["next_action"]
     if isinstance(detail, dict) and detail.get("candidate_tracks") and pid:
         tid = detail["task_id"]
         next_action = task_command(args, pid, tid, "update", "--track", detail["candidate_tracks"][0],

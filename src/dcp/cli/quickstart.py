@@ -13,9 +13,10 @@ from urllib.request import urlopen
 from ..core import ValidationError
 from ..core.engine import OPERATION_STATES
 from ..core.service_presence import live_service
-from .client import (_LocalAppError, _check_origin, _default_db_path, _q,
+from .client import (InvalidResponse, _LocalAppError, _check_origin, _default_db_path, _q,
                      _resolve_optional_project_id)
 from .errors import UsageError
+from .hints import command
 from .output_views import add_raw_arg, format_operations_list, print_operations_text
 from .runtime_paths import add_runtime_storage_args
 
@@ -43,14 +44,19 @@ def register(sub):
     init.add_argument("--no-verify", action="store_true")
     init.add_argument("--verify-cmd", "--cmd", action="append", help="verification argv (shell quoting supported)")
     init.add_argument("--json", action="store_true", help="output a JSON receipt (default)")
-    ops = sub.add_parser("operations", help="inspect the project operation queue")
-    listing = ops.add_subparsers(dest="action", required=True).add_parser("list")
+    ops = sub.add_parser("operations", help="inspect and manage the project operation queue")
+    ops_sub = ops.add_subparsers(dest="action", required=True)
+    listing = ops_sub.add_parser("list", help="list project operations")
     listing.add_argument("--project")
     listing.add_argument("--state", choices=OPERATION_STATES)
     listing.add_argument("--kind")
     listing.add_argument("--limit", type=int, default=50)
     listing.add_argument("--text", action="store_true")
     add_raw_arg(listing)
+    cancel = ops_sub.add_parser("cancel", help="cancel a queued or running project operation")
+    cancel.add_argument("--operation", required=True, metavar="OP_ID", help="target operation ID")
+    cancel.add_argument("--project", help="target project ID (auto-inferred when omitted)")
+    cancel.add_argument("--reason", help="optional cancellation reason")
 
 
 def checkout_env():
@@ -188,6 +194,29 @@ def status(args, client):
 
 
 def operations(args, client, pid, emit):
+    if args.action == "cancel":
+        op_id = str(getattr(args, "operation", "") or "").strip()
+        if not op_id:
+            raise UsageError("--operation must be non-empty")
+        payload = {"cancel_source": "user_stop"}
+        raw_reason = getattr(args, "reason", None)
+        if raw_reason is not None:
+            reason = str(raw_reason).strip()
+            if reason:
+                payload["cancel_reason"] = reason
+        result = client.request("POST", f"/v1/projects/{_q(pid)}/operations/{_q(op_id)}/cancel", payload)
+        op = result.get("operation") if isinstance(result, dict) else None
+        if not isinstance(op, dict) or not op.get("operation_id") or not op.get("state"):
+            raise InvalidResponse("Invalid operation receipt from cancel endpoint")
+        follow_up = command(args, "status", "--project", pid, "--operation", op["operation_id"])
+        cooperative = op["state"] == "cancel_requested"
+        receipt = {**result, "operation": op, "follow_up_command": follow_up, "cooperative": cooperative}
+        if cooperative:
+            receipt["note"] = (
+                "Cancellation requested cooperatively while the operation is running; "
+                f"it may still finish before stopping. Check `{follow_up}`."
+            )
+        return emit(receipt)
     if not 1 <= args.limit <= 500:
         raise UsageError("--limit must be between 1 and 500")
     query = urlencode({k: v for k, v in vars(args).items() if k in ("state", "kind", "limit") and v is not None})

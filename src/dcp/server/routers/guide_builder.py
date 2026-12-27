@@ -61,6 +61,8 @@ def _path_scope_rule(config, caps):
 def _recovery_rule(commands):
     return (
         f"Check `{commands['status_operation']}` after a wait timeout or a path wait. Track the existing operation. "
+        "To stop a queued or running operation explicitly, run `dcp operations cancel --operation <OP_ID>` "
+        "(or replace an active delivery with `dcp land --supersede <OLD_OP_ID>`). "
         "When the base advances, let Core recheck and update the branch if required. "
         "For parallel merge conflicts or combined integration failures, read the attached intervening task contracts "
         "(`conflict_context` / `delivery_conflict`) and reconcile both sides' requirements in the original worktree "
