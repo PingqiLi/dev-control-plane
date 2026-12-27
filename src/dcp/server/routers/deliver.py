@@ -12,7 +12,7 @@ from typing import Any
 
 from ..services import path_delivery
 from ...core.review_policy import review_pre_land_cfg
-from ...core import continuation_recovery
+from ...core import continuation_recovery, delivery_supersede
 from ...core.merge_recovery import retire_older
 from ...core import (
     AuthenticationError,
@@ -729,6 +729,7 @@ class DeliverRouterMixin:
         if task_id is not None and not isinstance(task_id, str):
             raise ValidationError("task_id must be a string")
         clean_task_id = task_id.strip() or None if isinstance(task_id, str) else None
+        target = delivery_supersede.requested_target(body, clean_task_id)
         raw_claim_token = body.get("claim_token")
         if raw_claim_token is not None and not isinstance(raw_claim_token, str):
             raise ValidationError("claim_token must be a string")
@@ -741,14 +742,10 @@ class DeliverRouterMixin:
             raise ValidationError("author_model must be a string")
         clean_author_model = raw_author_model.strip()[:128] or None if isinstance(raw_author_model, str) else None
         pr_number = body.get("pr_number")
-        agg = str(
-            body.get("aggregate_key")
-            or (
-                f"pr:{pr_number}"
-                if isinstance(pr_number, int)
-                else (f"task:{clean_task_id}" if clean_task_id else f"commit:{head[:12]}")
-            )
-        )
+        default_agg = f"task:{clean_task_id}" if clean_task_id else f"commit:{head[:12]}"
+        if isinstance(pr_number, int):
+            default_agg = f"pr:{pr_number}"
+        agg = str(body.get("aggregate_key") or default_agg)
         # Compare caller inputs independently of the live branch, lease and attestations
         # which can legitimately change between submission and receipt retrieval.
         request_hash = sha256_json({k: v for k, v in body.items() if k != "operation_id" and v is not None})
@@ -761,6 +758,7 @@ class DeliverRouterMixin:
             if (prev.kind != "deliver" or prev.authority.get("mode") != "declarative_land"
                     or prev.authority.get("principal") != principal.name
                     or prev.authority.get("land_request_hash", request_hash) != request_hash
+                    or prev.payload.get("supersede_operation_id") != target
                     or prev.payload.get("claim_token") != clean_claim_token
                     or prev.aggregate_key != agg or prev.payload.get("task_id") != clean_task_id
                     or prev.payload.get("commit_sha") != head or prev.payload.get("pr_number") != pr_number):
@@ -835,14 +833,7 @@ class DeliverRouterMixin:
                 snapshot["pre_land_claim_generation"] = sha256_json(task_rec.claim_token)
             if review_cfg.get("mode") == "gated":
                 snapshot["pre_land_gated"] = True
-            if task_rec.state in ("done", "cancelled"):
-                raise ConflictError(
-                    f"task '{clean_task_id}' is already '{task_rec.state}' and cannot be landed"
-                )
-            if isinstance(task_rec.context.get("merged_pending_settlement"), dict):
-                raise ConflictError(
-                    f"task '{clean_task_id}' has merged_pending_settlement; settle it instead of re-landing"
-                )
+            delivery_supersede.check_task_state(task_rec, target, head)
             path_delivery.require_owner(proj.spec.config, task_rec, clean_claim_token)
             if clean_claim_token is not None:
                 if task_rec.state not in ("claimed", "verifying") or task_rec.claim_token != clean_claim_token:
@@ -976,16 +967,25 @@ class DeliverRouterMixin:
         )
         serialize_verify = bool(merge_cfg.get("serialize_deliver_verify", False))
         lock_key = merge_lock_key if (requires_serial_lock or serialize_verify) else None
-        if clean_task_id is not None and clean_author_model and not task_rec.context.get("author_model"):
-            self.tasks.update_task_context(pid, clean_task_id, {"author_model": clean_author_model})
+
+        def admit(conn, payload):
+            current = delivery_supersede.admit(
+                self.ops, conn, pid, op_id, payload, automatic_id=not body.get("operation_id"),
+            )
+            if clean_author_model and not current.context.get("author_model"):
+                self.tasks.update_task_context(pid, clean_task_id, {"author_model": clean_author_model}, conn=conn)
+            if retire := retire_older(pid, current, clean_claim_token, head, diff_base):
+                retire(conn)
+
         try:
             op, created = self.ops.submit(
                 project_id=pid,
                 operation_id=op_id,
                 aggregate_key=agg, lock_key=lock_key, kind="deliver",
-                on_submit=retire_older(pid, task_rec if clean_task_id else None, clean_claim_token, head, diff_base),
+                post_idempotency_hook=admit if clean_task_id else None,
                 payload={
                     **snapshot,
+                    **({"supersede_operation_id": target} if target else {}),
                     "target_branch": target_branch,
                     "commit_sha": head,
                     "expected_base_sha": expected_base,
@@ -1023,6 +1023,7 @@ class DeliverRouterMixin:
     def _land_receipt(op, *, created: bool) -> HttpResponse:
         return HttpResponse(202, {
             "created": created, "operation": op.to_dict(), "lock_key": op.lock_key,
+            **({"superseded_operation_id": target} if (target := op.payload.get("supersede_operation_id")) else {}),
             "merge_lock_key": op.payload.get("merge_lock_key"),
             "changed_files": op.payload.get("changed_files", []),
             "skip_ci_attestation": op.payload.get("skip_ci_attestation"),

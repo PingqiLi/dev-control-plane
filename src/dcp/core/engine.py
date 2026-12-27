@@ -89,6 +89,7 @@ class OperationEngine:
         authority: dict[str, Any],
         lock_key: str | None = None,
         on_submit: Callable[[sqlite3.Connection], None] | None = None,
+        post_idempotency_hook: Callable[[sqlite3.Connection, Any], None] | None = None,
         available_at: float | None = None,
         now: float | None = None,
     ) -> tuple[OperationRecord, bool]:
@@ -136,6 +137,9 @@ class OperationEngine:
                 raise ConflictError(
                     f"operation '{operation_id}' already exists with different specification"
                 )
+
+            if post_idempotency_hook is not None:
+                post_idempotency_hook(conn, payload)
 
             if kind == "deliver" and authority.get("mode") == "declarative_land" and isinstance(payload, dict):
                 self._supersede_path_wait(conn, project_id, payload, ts)
@@ -823,64 +827,95 @@ class OperationEngine:
         from .continuation_recovery import normalize_cancel_provenance
 
         norm_source, norm_reason = normalize_cancel_provenance(cancel_source, cancel_reason)
-        ts = time.time() if now is None else now
         with self.db.write() as conn:
-            row = conn.execute(
-                "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
-                (project_id, operation_id),
-            ).fetchone()
-            if row is None:
-                raise NotFoundError(f"operation not found: {project_id}/{operation_id}")
-            state = row["state"]
-            auth = loads_strict_json(row["authority_json"]) if row["authority_json"] else {}
-            if not isinstance(auth, dict):
-                auth = {}
-            if state in ("queued", "running"):
-                auth = {
-                    **auth,
-                    "cancel_source": norm_source,
-                    "cancelled_at": ts,
-                    **({"cancel_reason": norm_reason} if norm_reason else {}),
-                }
-            result = loads_strict_json(row["result_inline"]) if row["result_inline"] and state == "queued" else None
-            if (state == "queued" and isinstance(result, dict) and isinstance(result.get("path_wait"), dict)
-                    and result["path_wait"].get("version") == 1):
-                self._change_queued_wait(conn, project_id, row, result, "cancelled", ts)
-                conn.execute(
-                    "UPDATE operations SET authority_json = ? WHERE project_id = ? AND operation_id = ?",
-                    (canonical_text(auth), project_id, operation_id),
-                )
-            elif state == "queued":
-                conn.execute(
-                    "UPDATE operations SET state = 'cancelled', cancel_requested = 1, "
-                    "authority_json = ?, version = version + 1, updated_at = ? "
-                    "WHERE project_id = ? AND operation_id = ?",
-                    (canonical_text(auth), ts, project_id, operation_id),
-                )
-            elif state == "running":
-                conn.execute(
-                    "UPDATE operations SET state = 'cancel_requested', cancel_requested = 1, "
-                    "authority_json = ?, version = version + 1, updated_at = ? "
-                    "WHERE project_id = ? AND operation_id = ?",
-                    (canonical_text(auth), ts, project_id, operation_id),
-                )
-            if state in ("running", "queued") and row["kind"] in ("verify", "deliver"):
-                # The checkpoint transaction may have committed just before the
-                # cancel request. Veto only this operation's interrupted evidence.
-                conn.execute(
-                    "UPDATE verification_runs SET summary_json=json_set(summary_json,'$.lane_reuse_blocked',1) "
-                    "WHERE project_id=? AND aggregate_key=? AND status='failed' "
-                    "AND json_valid(summary_json) AND json_extract(summary_json,'$.maintenance_operation_id')=?",
-                    (project_id, row["aggregate_key"], operation_id),
-                )
-            updated = conn.execute(
-                "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
-                (project_id, operation_id),
-            ).fetchone()
-            rec = self.row_to_op(updated)
-            if state in ("queued", "running") and on_cancelled is not None:
-                on_cancelled(conn, rec)
-            return rec
+            return self.request_cancel_in_tx(
+                conn, project_id, operation_id, cancel_source=norm_source, cancel_reason=norm_reason,
+                on_cancelled=on_cancelled, now=now,
+            )
+
+    def request_cancel_in_tx(
+        self, conn: sqlite3.Connection, project_id: str, operation_id: str, *,
+        cancel_source: str, cancel_reason: str | None = None, superseded_by: str | None = None,
+        on_cancelled: Callable[[sqlite3.Connection, OperationRecord], None] | None = None,
+        now: float | None = None,
+    ) -> OperationRecord:
+        """Apply trusted cancellation provenance under the caller's write lock."""
+        ts = time.time() if now is None else now
+        row = conn.execute(
+            "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
+            (project_id, operation_id),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"operation not found: {project_id}/{operation_id}")
+        state = row["state"]
+        auth = loads_strict_json(row["authority_json"]) if row["authority_json"] else {}
+        if not isinstance(auth, dict):
+            auth = {}
+        if superseded_by:
+            auth["superseded_by"] = superseded_by
+        if state in ("queued", "running"):
+            auth = {
+                **auth,
+                "cancel_source": cancel_source,
+                "cancelled_at": ts,
+                **({"cancel_reason": cancel_reason} if cancel_reason else {}),
+            }
+        result = loads_strict_json(row["result_inline"]) if row["result_inline"] and state == "queued" else None
+        if (state == "queued" and isinstance(result, dict) and isinstance(result.get("path_wait"), dict)
+                and result["path_wait"].get("version") == 1):
+            status = "superseded" if superseded_by else "cancelled"
+            self._change_queued_wait(conn, project_id, row, result, status, ts)
+            conn.execute(
+                "UPDATE operations SET authority_json = ? WHERE project_id = ? AND operation_id = ?",
+                (canonical_text(auth), project_id, operation_id),
+            )
+        elif state == "queued":
+            error = "superseded_by_newer_commit" if superseded_by else row["error"]
+            conn.execute(
+                "UPDATE operations SET state = 'cancelled', cancel_requested = 1, "
+                "error = ?, authority_json = ?, version = version + 1, updated_at = ? "
+                "WHERE project_id = ? AND operation_id = ?",
+                (error, canonical_text(auth), ts, project_id, operation_id),
+            )
+        elif state == "running":
+            conn.execute(
+                "UPDATE operations SET state = 'cancel_requested', cancel_requested = 1, "
+                "authority_json = ?, version = version + 1, updated_at = ? "
+                "WHERE project_id = ? AND operation_id = ?",
+                (canonical_text(auth), ts, project_id, operation_id),
+            )
+        elif superseded_by:
+            # A previous cancellation retains its provenance, even after it finishes.
+            conn.execute(
+                "UPDATE operations SET authority_json=?, version=version+1, updated_at=? "
+                "WHERE project_id=? AND operation_id=?",
+                (canonical_text(auth), ts, project_id, operation_id),
+            )
+        if state in ("running", "queued") and row["kind"] in ("verify", "deliver"):
+            # The checkpoint transaction may have committed just before the
+            # cancel request. Veto only this operation's interrupted evidence.
+            conn.execute(
+                "UPDATE verification_runs SET summary_json=json_set(summary_json,'$.lane_reuse_blocked',1) "
+                "WHERE project_id=? AND aggregate_key=? AND status='failed' "
+                "AND json_valid(summary_json) AND json_extract(summary_json,'$.maintenance_operation_id')=?",
+                (project_id, row["aggregate_key"], operation_id),
+            )
+        updated = conn.execute(
+            "SELECT * FROM operations WHERE project_id = ? AND operation_id = ?",
+            (project_id, operation_id),
+        ).fetchone()
+        rec = self.row_to_op(updated)
+        if superseded_by and state in ("running", "cancel_requested"):
+            # An in-flight run has no maintenance_operation_id until it settles.
+            # Fence the old candidate before its worker can relinquish the claim.
+            conn.execute(
+                "UPDATE verification_runs SET summary_json=json_set(summary_json,'$.lane_reuse_blocked',1) "
+                "WHERE project_id=? AND aggregate_key=? AND commit_sha=? AND status='running'",
+                (project_id, rec.aggregate_key, rec.payload["commit_sha"]),
+            )
+        if state in ("queued", "running") and on_cancelled is not None:
+            on_cancelled(conn, rec)
+        return rec
 
     def resolve_uncertain(
         self,
@@ -906,6 +941,12 @@ class OperationEngine:
     ) -> OperationRecord:
         if outcome not in ("succeeded", "failed", "cancelled", "queued"):
             raise ValidationError(f"invalid resolution outcome: {outcome}")
+        if outcome == "queued" and conn.execute(
+            "SELECT 1 FROM operations WHERE project_id=? AND operation_id=? "
+            "AND json_extract(authority_json, '$.superseded_by') IS NOT NULL",
+            (project_id, operation_id),
+        ).fetchone():
+            raise ConflictError(f"cannot requeue superseded operation {project_id}/{operation_id}")
         row = conn.execute(
             "UPDATE operations SET state = ?, version = version + 1, error = NULL, updated_at = ?, "
             "result_inline = ?, result_cas_sha256 = ?, "

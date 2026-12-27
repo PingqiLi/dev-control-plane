@@ -171,7 +171,8 @@ def test_owner_change_or_replacement_before_settlement_never_targets_a_new_sessi
             conn.execute("UPDATE tasks SET claim_lease_until=0 WHERE task_id='T'")
     elif event == "superseded":
         newer = _push_branch_commit(work, live, "new", {"app.py": "combined = 9\n"}, "new")
-        assert _land(app, claim, newer).status == 202
+        assert _land(app, claim, newer).status == 409
+        assert _land(app, claim, newer, supersede_operation_id=op.operation_id).status == 202
     elif event == "cancel":
         app.ops.request_cancel("demo", op.operation_id)
     WorkerPool(app)._finish_operation(op, *result)

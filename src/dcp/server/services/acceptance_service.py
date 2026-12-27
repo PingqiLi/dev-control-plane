@@ -16,7 +16,7 @@ from dcp.core.review_policy import (
     review_pre_land_cfg,
     review_signoff_cfg,
 )
-from dcp.core.schema import check_git_sha, check_sha256, sha256_json
+from dcp.core.schema import check_git_sha, check_sha256, loads_strict_json, sha256_json
 from dcp.core.tasks import TERMINAL_TASK_STATES, get_task_spec_rev, has_active_delivery_fence
 from dcp.executors import acceptance_batch_policy
 from dcp.executors.rework_diagnosis import attach_diagnosis, review_findings
@@ -675,6 +675,8 @@ def settle_late_pre_land_reject(app, conn, spec, job, report, now):
     row = conn.execute(
         "SELECT * FROM operations WHERE project_id=? AND operation_id=?", (pid, job.get("operation_id")),
     ).fetchone()
+    if row and loads_strict_json(row["authority_json"]).get("superseded_by"):
+        return None
     if row and row["state"] in ("running", "cancel_requested") and (row["lease_until"] or 0) > now:
         return None  # The waiting worker owns settlement and still expects the original fingerprint.
     try:

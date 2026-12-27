@@ -43,7 +43,7 @@ from ..core import (
     ValidationError,
 )
 from .services import merge_preview, path_delivery
-from ..core import continuation_recovery, merge_recovery
+from ..core import continuation_recovery, delivery_supersede, merge_recovery
 from ..core.errors import DetailedConflictError
 from .services.candidate_precheck import before_review, finish_verification
 from .services.scheduled_verify import advance_cursor, unchanged_head
@@ -2246,7 +2246,7 @@ class WorkerPool(WorkerMaintenance):
             on_finish = self.app.coordination.continuation_notice_callback(op, cont, on_finish)
         self.app.ops.finish(
             op.project_id, op.operation_id, op.claim_token or "",
-            outcome=outcome, result=result, error=error, on_finish=on_finish,
+            outcome=outcome, result=result, error=error, on_finish=delivery_supersede.guard_finish(op, on_finish),
         )
         if notify:
             notify_pre_land_reject(self.app, *notify)

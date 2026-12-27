@@ -39,6 +39,7 @@ ALLOWED_CANCEL_SOURCES: tuple[str, ...] = (
     "worker_restart",
 )
 ALLOWED_CANCEL_SOURCE_SET: frozenset[str] = frozenset(ALLOWED_CANCEL_SOURCES)
+INTERNAL_CANCEL_SOURCES = frozenset({"superseded"})
 USER_STOP_SOURCES: frozenset[str] = frozenset({"user_stop", "author_stop"})
 RECOVERABLE_CANCEL_SOURCES: frozenset[str] = frozenset(
     {"maintenance", "operator_cancel", "shutdown", "worker_restart"}
@@ -397,6 +398,11 @@ def recovery_for_operation(
     commit_sha = head if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head) else None
     owner_gen = op.payload.get("expected_owner_gen")
 
+    auth = op.authority if isinstance(op.authority, Mapping) else {}
+    source = str(auth.get("cancel_source") or "").strip().lower()
+    if source in INTERNAL_CANCEL_SOURCES or auth.get("superseded_by"):
+        return None
+
     if outcome == "uncertain":
         return {
             "kind": "continuation",
@@ -411,8 +417,6 @@ def recovery_for_operation(
         }
 
     if outcome == "cancelled":
-        auth = op.authority if isinstance(op.authority, Mapping) else {}
-        source = str(auth.get("cancel_source") or "").strip().lower()
         err_text = str(error or "").strip().lower()
         if source in USER_STOP_SOURCES:
             return None

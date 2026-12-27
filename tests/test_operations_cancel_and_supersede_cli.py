@@ -383,8 +383,15 @@ def test_land_supersede_forwards_payload_in_local_mode(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from dcp.core import TaskSpec
+
     db = tmp_path / "state.sqlite3"
-    _make_app(db)
+    app = _make_app(db)
+    app.tasks.add_task("demo", TaskSpec(task_id="T-1", title="Supersede CLI e2e"))
+    claimed = app.tasks.claim_task("demo", "T-1", owner_thread="thr-1", harness="human")
+    claim_token = claimed.claim_token
+    app.db.close()
+
     seen: list[tuple[str, str, dict | None]] = []
     orig_request = _LocalAppClient.request
 
@@ -394,26 +401,53 @@ def test_land_supersede_forwards_payload_in_local_mode(
 
     monkeypatch.setattr(_LocalAppClient, "request", spy_request)
 
+    # 1) Unbound land with --supersede forwards payload and fails closed (HTTP 409 -> exit 4).
     rc = main(
         [
-            "--db",
-            str(db),
-            "land",
-            "--project",
-            "demo",
-            "--commit",
-            SHA,
-            "--no-preflight",
-            "--no-wait",
-            "--supersede",
-            "land:commit:old999",
+            "--db", str(db), "land", "--project", "demo", "--commit", SHA,
+            "--no-preflight", "--no-wait", "--supersede", "land:commit:old999",
         ]
     )
     out = capsys.readouterr()
-    assert rc == 0, out.err
-    assert seen[-1][0] == "POST"
-    assert seen[-1][1] == "/v1/projects/demo/land"
+    assert rc == 4, out.err
+    assert seen[-1][0] == "POST" and seen[-1][1] == "/v1/projects/demo/land"
     assert seen[-1][2]["supersede_operation_id"] == "land:commit:old999"
+
+    # 2) Task-linked end-to-end: submit commit A, hit 409 on commit B without --supersede, then succeed with --supersede.
+    sha_b = "b" * 40
+    rc_a = main(
+        [
+            "--db", str(db), "land", "--project", "demo", "--task", "T-1",
+            "--claim-token", claim_token, "--commit", SHA, "--no-preflight", "--no-wait",
+        ]
+    )
+    out_a = capsys.readouterr()
+    assert rc_a == 0, out_a.err
+    op_a = json.loads(out_a.out)["operation"]["operation_id"]
+
+    rc_conflict = main(
+        [
+            "--db", str(db), "land", "--project", "demo", "--task", "T-1",
+            "--claim-token", claim_token, "--commit", sha_b, "--no-preflight", "--no-wait",
+        ]
+    )
+    out_conflict = capsys.readouterr()
+    assert rc_conflict == 4
+    err_payload = json.loads(out_conflict.err)
+    assert op_a in (err_payload.get("next_action") or "")
+
+    rc_b = main(
+        [
+            "--db", str(db), "land", "--project", "demo", "--task", "T-1",
+            "--claim-token", claim_token, "--commit", sha_b, "--no-preflight", "--no-wait",
+            "--supersede", op_a,
+        ]
+    )
+    out_b = capsys.readouterr()
+    assert rc_b == 0, out_b.err
+    assert seen[-1][2]["supersede_operation_id"] == op_a
+    receipt_b = json.loads(out_b.out)
+    assert receipt_b["superseded_operation_id"] == op_a
 
 
 @pytest.mark.parametrize("mode", ["http_top_level", "local_app_error", "http_detail_next_action"])
