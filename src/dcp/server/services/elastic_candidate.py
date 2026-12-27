@@ -15,6 +15,7 @@ from ...core.contracts import StepResult
 from ...core.errors import ValidationError
 from ...core.schema import loads_strict_json
 from ...pipeline.checkpoint_resume import ELASTIC_WITHDRAW_ERROR
+from ...pipeline.verification_reuse import ci_rows, lookup_lane_cache
 
 _LOG = logging.getLogger(__name__)
 _LIMIT = 2 * 1024 * 1024
@@ -77,29 +78,32 @@ def _outcome(plan, report):
         return "withdrawn"
     expected = {cmd.name: list(cmd.argv) for cmd in plan.commands}
     seen = set()
-    failing = False
+    failing = cancelled = False
     for data in report.get("steps") or ():
         if not isinstance(data, dict) or type(data.get("exit_code")) is not int:
             return None
         step = StepResult.from_dict(data)
         if step.name in seen or data.get("argv") != expected.get(step.name):
             return None
-        if step.cancelled or step.cached or step.oom_killed or step.exit_code in (125, 126, 127, 137):
+        if step.cached or step.oom_killed or data.get("passed", step.passed) is not step.passed:
             return None
-        if step.passed and step.stop_reason:
+        if step.cancelled and plan.fail_fast and step.stop_reason == "fail_fast":
+            # A cancelled sibling is neither a passing step nor a reason to repeat a real failure.
+            cancelled = True
+        elif step.cancelled or step.exit_code in (125, 126, 127, 137) or (step.passed and step.stop_reason):
             return None
-        failing |= not step.passed
+        else:
+            failing |= not step.passed
         seen.add(step.name)
-    if report.get("status") == "passed" and not failing and seen == expected.keys() and not report.get("error"):
+    if report.get("status") == "passed" and not (failing or cancelled) and seen == expected.keys() and not report.get("error"):
         return "succeeded"
     if report.get("status") == "failed" and failing:
         return "failed"
     return None
 
 
-def _withdraw(app, spec, plan, report, **metadata):
+def _withdraw(app, spec, plan, report, trees, **metadata):
     verifier, db = app.verifier, app.db
-    trees = verifier._lane_tree_shas(spec, plan)
     expected = {cmd.name: list(cmd.argv) for cmd in plan.commands}
     passed = []
     for data in report.get("steps") or ():
@@ -160,18 +164,28 @@ def _withdraw(app, spec, plan, report, **metadata):
 def try_plan(app, spec, plan, cancel, *, operation_id=None, mode="targeted", allow_reuse=True,
              task_id=None, base_sha=None, integration_tree_sha=None):
     """Offer a resolved plan once, falling back locally if no broker accepts or completes it."""
+    if spec.project_id != plan.project_id:
+        raise ValidationError("external RunSpec project mismatch")
     if mode != "targeted" or plan.executor != "docker_host" or cancel.is_set():
         return None
     endpoints = _endpoints(app.db, spec.project_id)
     if not endpoints:
         return None
+    verifier = app.verifier
+    fields = {"commit_sha": plan.commit_sha, "plan_digest": plan.plan_digest}
+    prior = verifier._latest_ci_row(spec.project_id, **fields)
     if allow_reuse:
-        fields = {"commit_sha": plan.commit_sha, "plan_digest": plan.plan_digest}
-        previous = app.verifier.find_passing(spec.project_id, **fields)
+        previous, sources = verifier._reuse_from_row(plan, prior)
         if previous:
-            return previous.reused_for(plan.aggregate_key, "exact_plan")
-        if app.verifier.find_running(spec.project_id, **fields):
-            return None
+            return previous if previous.status == "passed" else None
+    trees = verifier._lane_tree_shas(spec, plan)
+    if allow_reuse and sources and trees:
+        # The broker runs whole plans. Prefer the normal incremental executor when
+        # a lane can be recovered. Never import arbitrary hits into a merge proof.
+        with app.db.read() as conn:
+            if lookup_lane_cache(verifier, conn, spec, plan, trees, None, time.time(),
+                                 sources=sources, exact_commit_only=bool(integration_tree_sha)):
+                return None
     request = plan.to_dict()
     request.pop("source_repo_path", None)
     nonce = uuid.uuid4().hex
@@ -201,16 +215,26 @@ def try_plan(app, spec, plan, cancel, *, operation_id=None, mode="targeted", all
                 report = reply.get("result")
                 outcome = _outcome(plan, report)
                 if outcome == "withdrawn":
-                    _withdraw(app, spec, plan, report, **metadata)
+                    _withdraw(app, spec, plan, report, trees, **metadata)
                     return None
                 if not outcome:
                     return None
             except (OSError, ValidationError, TypeError, ValueError, KeyError, OverflowError) as exc:
                 _LOG.warning("Elastic candidate %s returning to local CI: %s", operation_id, type(exc).__name__)
                 return None
-            return app.verifier.record_external_result(
-                spec, plan, outcome=outcome, reported_result=report, **metadata,
-            )
+            # Only validated owner-broker reports may populate the central lane cache.
+            # Stage large evidence before publishing it atomically with these entries.
+            with verifier.staged_external_result(
+                plan, outcome=outcome, reported_result=report, retry_passed_lanes=allow_reuse, **metadata,
+            ) as prepared:
+                with app.db.write() as conn:
+                    latest = ci_rows(conn, spec.project_id, **fields).fetchone()
+                    if cancel.is_set() or (latest and latest["run_id"]) != (prior and prior["run_id"]):
+                        return None
+                    verifier.insert_external_result(conn, prepared)
+                    if allow_reuse or outcome == "failed":
+                        verifier._record_lane_cache(conn, spec, plan, prepared.result, trees, prepared.timestamp)
+                return prepared.result
     return None
 
 

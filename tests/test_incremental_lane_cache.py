@@ -359,3 +359,62 @@ def test_lane_reuse_blocked_also_blocks_file_checkpoint_resume(case):
         service.db, spec.project_id, plan, exclude_run_id="vr-next",
         tree_shas=tree_shas, cached_steps={}, allow_reuse=True, mode="targeted",
     ) is None
+
+
+def test_retry_reuses_only_proven_siblings_not_failure_or_unexecuted_stage(case, tmp_path):
+    service, spec, plan = case
+    marker = tmp_path / "broken"
+    marker.touch()
+    fast, check = plan.commands
+    check = replace(check, argv=("test", "!", "-f", str(marker)))
+    last = replace(fast, name="last", stage=2)
+    plan = replace(plan, commands=(fast, check, last), fail_fast=True)
+
+    def run(**options):
+        return service.execute_spec(spec, plan, mode="targeted", **options)
+
+    first = run()
+    assert first.status == "failed" and [s.name for s in first.steps] == ["fast", "integration"]
+    for _ in range(2):
+        failed = run()
+        assert failed.status == "failed"
+        assert failed.steps[0].cached and failed.steps[0].reused_from_run_id == first.run_id
+        assert not failed.steps[1].cached and not failed.steps[1].passed
+        assert not service.find_passing(spec.project_id, commit_sha=plan.commit_sha)
+    marker.unlink()
+    retry = run()
+    assert retry.status == "passed"
+    assert [(s.name, s.cached) for s in retry.steps] == [("fast", True), ("integration", False), ("last", False)]
+    marker.touch()
+    assert run(allow_reuse=False).status == "failed"
+    assert not any(s.cached for s in run().steps)
+
+
+def test_retry_rejects_changed_source_even_when_a_lane_key_matches(case):
+    service, spec, plan = case
+    fast, check = plan.commands
+    plan = replace(plan, commands=(fast, replace(check, argv=("false",))))
+    assert service.execute_spec(spec, plan, mode="targeted").status == "failed"
+    with service.db.write() as conn:
+        conn.execute("UPDATE lane_cache SET run_id='older-pass'")
+    result = service.execute_spec(spec, plan, mode="targeted")
+    assert result.status == "failed" and not any(s.cached for s in result.steps)
+
+
+def test_cold_retry_summary_obeys_hot_block_and_oversize_cache_misses(case):
+    from dcp.pipeline.verification_reuse import retry_sources, record_lane
+
+    service, spec, plan = case
+    ok = StepResult("fast", ("true",), 0, 1)
+    bad = replace(ok, name="integration", exit_code=1)
+    cold = {"steps": [s.to_dict() for s in (ok, bad)], "retry_passed_lanes": True}
+    part = service.db.cas.put_json(cold).sha256
+    hot = {"summary_parts": [{"cas_sha256": part}], "lane_reuse_blocked": 1}
+    assert not retry_sources(dict(run_id="old", status="failed", summary_json=json.dumps(hot)), service.db.cas)
+
+    result = service.execute_spec(spec, plan, mode="targeted")
+    row = _lanes(service.db)["fast"]
+    key = tuple(row[field] for field in ("project_id", "lane_name", "tree_sha", "env_key", "cmd_digest"))
+    with service.db.write() as conn:
+        record_lane(conn, key, result.run_id, plan.commit_sha, replace(ok, test_summary={"x": "x"*300000}), 1)
+    assert "fast" not in _lanes(service.db)

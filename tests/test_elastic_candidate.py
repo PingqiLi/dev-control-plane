@@ -237,3 +237,79 @@ def test_integration_tree_offload_and_local_fallback(candidate, monkeypatch, sta
         for row in rows:
             summary = json.loads(row[0])
             assert summary["base_sha"] == base and summary["integration_tree_sha"] == tree
+
+
+def test_broker_failure_recovers_verified_siblings_but_not_the_failed_lane(candidate, monkeypatch):
+    from dataclasses import replace
+
+    app, _, _, head = prepare(candidate)
+    spec, verifier = candidate[1], app.verifier
+    spec.config["verify"]["commands"] = [
+        {"name": "fast", "cmd": ["true"], "input_paths": ["first.txt"]},
+        {"name": "check", "cmd": ["false"], "input_paths": ["last.txt"]},
+        {"name": "skipped", "cmd": ["true"], "input_paths": ["last.txt"]},
+    ]
+    plan = verifier.build_run_spec(spec, app.plugins.get(spec.adapter), aggregate_key="task:T", commit_sha=head)
+    cancel = threading.Event()
+
+    def fail(frame):
+        report = frame["result"]
+        report["status"] = "failed"
+        report["steps"][1].update(exit_code=1, passed=False)
+        report["steps"].pop()
+
+    with monkeypatch.context() as patch, offer(patch, fail):
+        first = elastic.try_plan(app, spec, plan, cancel)
+    assert first.status == "failed"
+    with app.db.read() as conn:
+        assert [r[0] for r in conn.execute("SELECT lane_name FROM lane_cache")] == ["fast"]
+    # Different images and changed commands must not use this hit.
+    for alt in (replace(plan, docker_image="local:v2"),
+                replace(plan, commands=(replace(plan.commands[0], argv=("other",)), *plan.commands[1:]))):
+        with monkeypatch.context() as patch, offer(patch, fail):
+            assert elastic.try_plan(app, spec, alt, cancel).status == "failed"
+    monkeypatch.setattr(elastic, "_endpoints", lambda *args: [object()])
+    assert elastic.try_plan(app, spec, plan, cancel) is None
+
+    def dispatch(spec, run_id, plan, *, cached_steps, **kwargs):
+        assert list(cached_steps) == ["fast"] and cached_steps["fast"].reused_from_run_id == first.run_id
+        steps = (cached_steps["fast"], StepResult("check", ("false",), 1, 0.1))
+        return VerificationResult(run_id, "demo", plan.aggregate_key, head, plan.executor, "failed", steps, .1)
+
+    monkeypatch.setattr(verifier, "_dispatch_executor", dispatch)
+    assert verifier.execute_spec(spec, plan, mode="targeted").status == "failed"
+    assert not verifier.find_passing(spec.project_id, commit_sha=head, plan_digest=plan.plan_digest)
+
+
+def test_fail_fast_sibling_is_not_a_reason_to_repeat_an_attested_failure(candidate, monkeypatch):
+    from dataclasses import replace
+    from dcp.core.errors import ValidationError
+
+    app, _, _, head = prepare(candidate)
+    spec = candidate[1]
+    spec.config["verify"].update(fail_fast=True, commands=[
+        {"name": name, "cmd": ["true"], "input_paths": ["first.txt"]}
+        for name in ("completed", "broken", "stopped")
+    ])
+    plan = app.verifier.build_run_spec(spec, app.plugins.get(spec.adapter), aggregate_key="task:T", commit_sha=head)
+    cancel = threading.Event()
+    with pytest.raises(ValidationError, match="project mismatch"):
+        elastic.try_plan(app, spec, replace(plan, project_id="other"), cancel)
+
+    def fail(frame):
+        report = frame["result"]
+        report["status"] = "failed"
+        passed, broken, stopped = report["steps"]
+        stopped.update(exit_code=137, passed=False, cancelled=True, stop_reason="fail_fast")
+        assert elastic._outcome(plan, report) is None
+        broken.update(exit_code=1, passed=False)
+        assert elastic._outcome(plan, report) == "failed"
+        passed.update(passed=False)
+        assert elastic._outcome(plan, report) is None
+        passed.update(passed=True)
+
+    with offer(monkeypatch, fail):
+        result = elastic.try_plan(app, spec, plan, cancel)
+    assert result.status == "failed" and result.steps[2].cancelled and not result.steps[1].passed
+    with app.db.read() as conn:
+        assert [r[0] for r in conn.execute("SELECT lane_name FROM lane_cache")] == ["completed"]

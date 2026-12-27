@@ -3,10 +3,14 @@ from dataclasses import replace
 import time
 
 from ..core.contracts import StepResult
-from ..core.schema import canonical_text, loads_strict_json
+from ..core.db import LANE_CACHE_TTL_SECONDS
+from ..core.errors import ValidationError
+from ..core.schema import DEFAULT_JSON_MAX_BYTES, canonical_text, loads_strict_json
 from ..core.test_failures import extract_task_id
 from ..core.test_timings import LaneHint
-from .checkpoint_resume import ELASTIC_WITHDRAW_ERROR, failed_before_interrupt, resumed_step_events_ok
+from .checkpoint_resume import (
+    ELASTIC_WITHDRAW_ERROR, _unpack_unblocked_summary, failed_before_interrupt, resumed_step_events_ok,
+)
 from .verification_summary import unpack_summary
 
 
@@ -76,6 +80,63 @@ def clean_interruption(row, cas):
         return False
 
 
+def retry_sources(row, cas):
+    """Only the latest completed attempt can attest to a passing sibling on retry."""
+    if row["status"] != "failed":
+        return False
+    try:
+        summary = _unpack_unblocked_summary(row["summary_json"], cas)
+        if (not summary or not summary.get("retry_passed_lanes")
+                or summary.get("reconciled_at") is not None or summary.get("cancelled")
+                or summary.get("error") == "cancelled_by_request"):
+            return False
+        steps = [StepResult.from_dict(raw) for raw in summary["steps"]]
+        if not any(not s.passed and not s.cancelled for s in steps):
+            return False
+        return {
+            s.name: s.reused_from_run_id if s.cached else row["run_id"]
+            for s in steps if s.passed and not s.stop_reason
+        }
+    except Exception:
+        return False
+
+
+def lookup_lane_cache(verifier, conn, spec, run_spec, tree_shas, run_id, now, *, exact_commit_only=False, sources=True):
+    hits = {}
+    for cmd in run_spec.commands:
+        tsha = tree_shas.get(cmd.name)
+        if not tsha:
+            continue
+        row = conn.execute(
+            "SELECT run_id, commit_sha, result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
+            "AND tree_sha = ? AND env_key = ? AND cmd_digest = ? AND created_at >= ?",
+            (*verifier._lane_key(spec, run_spec, cmd, tsha), now - LANE_CACHE_TTL_SECONDS),
+        ).fetchone()
+        if row is None or (exact_commit_only and row["commit_sha"] != run_spec.commit_sha):
+            continue
+        if sources is not True and (not sources or sources.get(cmd.name) != row["run_id"]):
+            continue
+        try:
+            step = StepResult.from_dict(loads_strict_json(row["result_json"]))
+        except (ValidationError, ValueError, TypeError, KeyError, OverflowError):
+            continue
+        if not step.passed or step.stop_reason or step.name != cmd.name or step.argv != cmd.argv:
+            continue
+        logs = [step.stdout_cas_sha256, step.stderr_cas_sha256, step.test_events_cas_sha256]
+        if any(digest and not verifier.db.cas.exists(digest) for digest in logs):
+            continue
+        if run_id is None:
+            # Probe only. The incremental executor rechecks and pins the hit at admission.
+            return True
+        hits[cmd.name] = replace(
+            step, cached=True, duration_seconds=0.0, queue_wait_seconds=0.0, tree_sha=tsha,
+            reused_from_run_id=row["run_id"], reuse_reason="lane_cache",
+            tail_excerpt=f"[cached lane hit tree={tsha[:12]}]",
+        )
+        verifier.db.pin_cas(conn, "verification_attempt", f"{spec.project_id}:{run_id}", logs, now=now)
+    return hits
+
+
 def resolve_preverified_steps(resolved_spec, preverified_steps, *, cached_steps, cas, pin_digests):
     """Admit candidate evidence only for matching integration commands with live logs."""
     for cmd in resolved_spec.commands:
@@ -98,19 +159,22 @@ def resolve_preverified_steps(resolved_spec, preverified_steps, *, cached_steps,
 
 
 def record_lane(conn, key, run_id, commit_sha, step, now):
-    if step is None or not step.passed:
+    if step is not None and step.cached:
+        return
+    raw = canonical_text(step.to_dict()) if step and step.passed and not step.stop_reason else None
+    if not raw or len(raw) > DEFAULT_JSON_MAX_BYTES:
         conn.execute(
             "DELETE FROM lane_cache WHERE project_id=? AND lane_name=? AND tree_sha=? "
             "AND env_key=? AND cmd_digest=?", key,
         )
-    elif not step.cached:
+    else:
         # snapshot_roots scans lane_cache.result_json for all three log digests.
         # This row pins them independently of the attempt until replacement or expiry.
         conn.execute(
             "INSERT OR REPLACE INTO lane_cache("
             "project_id, lane_name, tree_sha, env_key, cmd_digest, run_id, "
             "commit_sha, result_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (*key, run_id, commit_sha, canonical_text(step.to_dict()), now),
+            (*key, run_id, commit_sha, raw, now),
         )
 
 

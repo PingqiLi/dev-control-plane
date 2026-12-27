@@ -25,7 +25,7 @@ from typing import Any, Callable, Mapping
 
 from ..core.cache import ImmutableCache
 from ..core.contracts import CheckCommand, RunSpec, StepResult, VerificationResult
-from ..core.db import LANE_CACHE_TTL_SECONDS, StateDB
+from ..core.db import StateDB
 from ..core.errors import ConflictError, ValidationError
 from ..core.projects import ProjectSpec
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
@@ -40,7 +40,10 @@ from .checkpoint_resume import (
 )
 from .targeted_rerun import apply_targeted_nodeids_to_run_spec
 from .verification_planning import PlanningSnapshot
-from .verification_reuse import build_lane_callback, ci_rows, clean_interruption, record_lane, resolve_preverified_steps
+from .verification_reuse import (
+    build_lane_callback, ci_rows, clean_interruption, lookup_lane_cache, record_lane, resolve_preverified_steps,
+    retry_sources,
+)
 from .verification_summary import pack_summary, unpack_summary
 from .verify_dispatch import dispatch_run_spec
 
@@ -314,40 +317,6 @@ class VerificationService:
     def _lane_key(self, spec, plan, cmd, tree):
         return spec.project_id, cmd.name, tree, self._lane_env_key(spec, plan, cmd), cmd.cmd_digest
 
-    def _lookup_lane_cache(self, conn, spec, run_spec, tree_shas, run_id, now, *, exact_commit_only=False):
-        hits = {}
-        for cmd in run_spec.commands:
-            tsha = tree_shas.get(cmd.name)
-            if not tsha:
-                continue
-            row = conn.execute(
-                "SELECT run_id, commit_sha, result_json FROM lane_cache WHERE project_id = ? AND lane_name = ? "
-                "AND tree_sha = ? AND env_key = ? AND cmd_digest = ? AND created_at >= ?",
-                (*self._lane_key(spec, run_spec, cmd, tsha), now - LANE_CACHE_TTL_SECONDS),
-            ).fetchone()
-            if row is not None and (not exact_commit_only or row["commit_sha"] == run_spec.commit_sha):
-                raw = loads_strict_json(row["result_json"])
-                logs = [raw.get("stdout_cas_sha256"), raw.get("stderr_cas_sha256"), raw.get("test_events_cas_sha256")]
-                if any(digest and not self.db.cas.exists(digest) for digest in logs):
-                    continue
-                hits[cmd.name] = StepResult(
-                    name=cmd.name,
-                    argv=tuple(raw["argv"]),
-                    exit_code=0,
-                    duration_seconds=0.0,
-                    cached=True,
-                    reused_from_run_id=row["run_id"],
-                    reuse_reason="lane_cache",
-                    tree_sha=tsha,
-                    stdout_cas_sha256=raw.get("stdout_cas_sha256"),
-                    stderr_cas_sha256=raw.get("stderr_cas_sha256"),
-                    tail_excerpt=f"[cached lane hit tree={tsha[:12]}]",
-                    test_events_cas_sha256=raw.get("test_events_cas_sha256"),
-                    test_summary=raw.get("test_summary") if isinstance(raw.get("test_summary"), dict) else None,
-                )
-                self.db.pin_cas(conn, "verification_attempt", f"{spec.project_id}:{run_id}", logs, now=now)
-        return hits
-
     def _record_lane_cache(self, conn, spec, plan, result, tree_shas, now):
         """Publish or retire lane evidence in the same transaction as the authoritative result."""
         steps = {step.name: step for step in result.steps} if result.status != "uncertain" else {}
@@ -401,9 +370,12 @@ class VerificationService:
         )
 
     def _reuse_candidate(self, plan, digest, compat_digest, now):
-        """Return an exact result or active attempt, and whether lane evidence is eligible."""
-        fields = dict(commit_sha=plan.commit_sha, plan_digest=digest)
-        row = self._latest_ci_row(plan.project_id, **fields)
+        row = self._latest_ci_row(plan.project_id, commit_sha=plan.commit_sha, plan_digest=digest)
+        return self._reuse_from_row(plan, row, compat_digest=compat_digest, now=now)
+
+    def _reuse_from_row(self, plan, row, *, compat_digest=None, now=None):
+        """Return exact result plus lane eligibility (all, none or source IDs by name)."""
+        fields = dict(commit_sha=plan.commit_sha, plan_digest=plan.plan_digest)
         if row is None:
             if compat_digest:
                 running = self.find_running(plan.project_id, commit_sha=plan.commit_sha,
@@ -423,8 +395,7 @@ class VerificationService:
                     if not clean_interruption(attempt, self.db.cas):
                         return None, attempt["status"] == "passed"
             return None, True
-        # A negative or unresolved exact attempt supersedes all older lane hits too.
-        return None, False
+        return None, retry_sources(row, self.db.cas)
 
     def _reserve_run(self, spec, plan, summary, tree_shas, lookup, now, *, preverified_steps):
         """Check again in the INSERT transaction after computing lane hashes outside the writer."""
@@ -445,11 +416,12 @@ class VerificationService:
                     (spec.project_id, rid, plan.aggregate_key, plan.commit_sha, plan.executor, initial_json,
                      summary["owner_id"], summary["boot_epoch"], ts, ts),
                 )
-                if preverified_steps is not None:
-                    # An empty merge proof permits withdrawn lanes only on this synthetic commit.
-                    reuse_lanes = reuse_lanes and not preverified_steps and bool(summary.get("integration_tree_sha"))
-                hits = self._lookup_lane_cache(
-                    conn, spec, plan, tree_shas, rid, ts, exact_commit_only=preverified_steps is not None,
+                # An empty merge proof permits withdrawn lanes only on this synthetic commit.
+                if preverified_steps or (preverified_steps is not None and not summary.get("integration_tree_sha")):
+                    reuse_lanes = False
+                hits = lookup_lane_cache(
+                    self, conn, spec, plan, tree_shas, rid, ts, sources=reuse_lanes,
+                    exact_commit_only=preverified_steps is not None,
                 ) if reuse_lanes else {}
                 return None, hits
 
@@ -620,6 +592,7 @@ class VerificationService:
                     "mode": mode, "skipped_lanes": skipped_lanes, "reasons": list(resolved_spec.reasons),
                     "owner_id": owner_id, "boot_epoch": boot_epoch,
                     **integ_meta,
+                    **({"retry_passed_lanes": True} if allow_reuse and mode == "targeted" and result.status == "failed" else {}),
                     **({"resumed_checkpoints": resumed_checkpoints} if resumed_checkpoints else {}),
                 }
                 writer = self.db.cas.with_publication_pin(lambda d: self._pin_attempt(spec.project_id, run_id, [d]))
@@ -787,6 +760,7 @@ class VerificationService:
         base_sha: str | None = None,
         integration_tree_sha: str | None = None,
         resume_checkpoints: dict | None = None,
+        retry_passed_lanes: bool = False,
         now: float | None = None,
     ) -> PreparedExternalResult:
         """Validate a frozen plan and stage its evidence before the settlement transaction."""
@@ -867,6 +841,8 @@ class VerificationService:
                 "operation_id": operation_id,
                 "remote_run_id": remote_run_id,
             }
+            if retry_passed_lanes and status == "failed" and mode == "targeted":
+                summary["retry_passed_lanes"] = True
             if resume_checkpoints is not None:
                 summary.update(reconciled_at=ts, resume_checkpoints=resume_checkpoints,
                                docker_image=run_spec.docker_image, shared_cache_key=run_spec.shared_cache_key)
