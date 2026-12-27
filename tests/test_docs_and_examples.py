@@ -155,7 +155,7 @@ def test_advanced_policy_lints_cleanly_without_local_harnesses_and_rejects_unkno
 
 def test_release_metadata():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert project["version"] == __version__ == "1.0.0"
+    assert project["version"] == __version__ == "1.0.1"
     license_text = (ROOT / "LICENSE").read_text()
     assert "MIT License" in license_text and "Permission is hereby granted, free of charge" in license_text
     assert project["readme"] == "README.md" and project["dependencies"] == []

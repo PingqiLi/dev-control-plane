@@ -16,15 +16,16 @@ from typing import Any
 from ..core.review_policy import BLOCKING_SEVERITIES, review_cfg, review_severity
 from ..core.contracts import ReviewFinding, ReviewVerdict
 from ..core.projects import ProjectSpec
-
-
-def effective_review_mode(spec, gate):
-    default = "strict" if isinstance(gate, StrictSingleGenReviewGate) else "optional"
-    return str(review_cfg(spec.config).get("mode", default)).strip().lower()
+from .protocol import resolve_review_mode
 
 
 class StrictSingleGenReviewGate:
     """Strict single-generation review gate with settlement window and lineage verification."""
+
+    default_review_mode: str = "strict"
+
+    def requires_live_review(self, spec: ProjectSpec) -> bool:
+        return True
 
     def evaluate(
         self,
@@ -38,7 +39,7 @@ class StrictSingleGenReviewGate:
         rcfg = review_cfg(spec.config)
         settlement_seconds = float(rcfg.get("settlement_window_seconds", 60.0))
         blocking = rcfg.get("blocking_severities", BLOCKING_SEVERITIES)
-        review_mode = effective_review_mode(spec, self)
+        review_mode = resolve_review_mode(spec, self)
         allow_optional = rcfg.get("optional_review") is True or review_mode == "optional"
 
         # Incomplete provider observation -> fail closed as uncertain.

@@ -20,6 +20,7 @@ from ...pipeline.merge import (
     GitMergeTreeUnsupported, GitRefMissing, MergeConflict, is_commit_ancestor,
     projected_pr_tree, task_delivery_path_changes,
 )
+from ...plugins.protocol import collect_plugin_global_triggers
 from ...providers.github import validate_pr_target
 from ...pipeline.verify_dispatch import operation_outcome
 
@@ -126,7 +127,6 @@ _DEFAULT_GLOBAL_TRIGGER_FILENAMES: frozenset[str] = frozenset(
         "setup.cfg",
         "pytest.ini",
         "tox.ini",
-        "alembic.ini",
         "poetry.lock",
         "requirements.txt",
         "package.json",
@@ -139,7 +139,7 @@ _DEFAULT_GLOBAL_TRIGGER_FILENAMES: frozenset[str] = frozenset(
         "go.sum",
     }
 )
-_DEFAULT_GLOBAL_TRIGGER_DIRS: frozenset[str] = frozenset({"alembic", "migrations"})
+_DEFAULT_GLOBAL_TRIGGER_DIRS: frozenset[str] = frozenset({"migrations"})
 
 
 def _verify_mode(payload):
@@ -160,11 +160,11 @@ def _git_diff_tree_paths(repo: Path, left_tree: str, right_tree: str) -> tuple[s
     return tuple(sorted(os.fsdecode(path) for path in proc.stdout.split(b"\0") if path))
 
 
-def _collect_global_triggers(spec) -> tuple[str, ...]:
+def _collect_global_triggers(spec, plugin=None) -> tuple[str, ...]:
     cfg = spec.config if isinstance(getattr(spec, "config", None), dict) else {}
     verify_cfg = cfg.get("verify") if isinstance(cfg.get("verify"), dict) else {}
     merge_cfg = cfg.get("merge") if isinstance(cfg.get("merge"), dict) else {}
-    triggers: list[str] = []
+    triggers: list[str] = list(collect_plugin_global_triggers(plugin, spec)) if plugin is not None else []
     for source, keys in (
         (
             verify_cfg,
@@ -208,9 +208,12 @@ def _hits_global_trigger(changed_path: str, configured_triggers: tuple[str, ...]
     if any(seg in _DEFAULT_GLOBAL_TRIGGER_DIRS for seg in parts[:-1]) or parts[0] in _DEFAULT_GLOBAL_TRIGGER_DIRS:
         return True
     for raw in configured_triggers:
-        trig = raw.strip("/")
+        stripped = raw.strip()
+        trig = stripped.strip("/")
         if not trig:
             continue
+        if "/" not in stripped and trig in parts:
+            return True
         if norm == trig or norm.startswith(trig + "/"):
             return True
     return False
@@ -297,7 +300,7 @@ def _try_disjoint_merge_reuse(app, spec, plugin, op, proof) -> bool:
         return False
 
     main_changed = tuple(sorted(set(tree_diff) | set(base_diff)))
-    configured_triggers = _collect_global_triggers(spec)
+    configured_triggers = _collect_global_triggers(spec, plugin)
     for path in main_changed:
         if _hits_global_trigger(path, configured_triggers):
             return False

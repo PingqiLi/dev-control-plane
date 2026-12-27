@@ -57,6 +57,7 @@ FORBIDDEN_DOMAIN_TERMS_CI: tuple[str, ...] = (
 
 FORBIDDEN_TOOLCHAIN_LITERALS: tuple[str, ...] = (
     "alembic/versions/",
+    "alembic.ini",
     "migration-chain:",
     "layer:",
 )
@@ -163,6 +164,82 @@ def test_coord_relay_uses_public_workspace_guard_helpers():
     for module, name in _imports("cli/coord_relay.py"):
         if module == "dcp.cli.workspace_guard":
             assert not name.startswith("_"), name
+
+
+def test_protected_packages_only_import_plugin_registry_or_protocol() -> None:
+    allowed_registry_symbols = {
+        "AcceptanceVerifier",
+        "MergePolicy",
+        "PluginRegistry",
+        "ProjectPlugin",
+        "ReviewGate",
+        "VerifyProvider",
+        "WakeNotifier",
+        "default_registry",
+    }
+    violations: list[str] = []
+    for src_file in _iter_core_source_files():
+        if src_file.suffix != ".py":
+            continue
+        rel = src_file.relative_to(SRC_ROOT).as_posix()
+        for base, name in _imports(rel):
+            if base == "dcp.plugins.protocol":
+                continue
+            if base == "dcp.plugins":
+                if not name or name not in allowed_registry_symbols:
+                    violations.append(f"{rel}: imports non-protocol plugin symbol {base}.{name or '*'}")
+            elif base.startswith("dcp.plugins."):
+                violations.append(f"{rel}: imports concrete plugin module {base} ({name})")
+    assert violations == [], "Protected packages must depend only on dcp.plugins registry/protocol:\n" + "\n".join(violations)
+
+
+def test_plugin_protocol_helpers_decouple_review_triggers_and_wake_records() -> None:
+    from dcp.core.contracts import WakeSignal
+    from dcp.plugins.generic import FileInboxWakeNotifier
+    from dcp.plugins.protocol import (
+        ProjectPlugin,
+        collect_plugin_global_triggers,
+        gate_requires_live_review,
+        resolve_review_mode,
+    )
+
+    spec = ProjectSpec("demo", "local", "localhost", "demo", "org/demo", "main", "generic.v1", {})
+    strict_gate = StrictSingleGenReviewGate()
+    generic_plugin = build_generic_plugin()
+
+    assert resolve_review_mode(spec, strict_gate) == "strict"
+    assert resolve_review_mode(spec, generic_plugin.review) == "optional"
+    assert gate_requires_live_review(spec, strict_gate) is True
+    assert gate_requires_live_review(spec, generic_plugin.review) is False
+
+    optional_spec = ProjectSpec(
+        "demo", "local", "localhost", "demo", "org/demo", "main", "generic.v1", {"review": {"mode": "optional"}}
+    )
+    assert resolve_review_mode(optional_spec, strict_gate) == "optional"
+    assert gate_requires_live_review(optional_spec, strict_gate) is True
+
+    class _LenientGate:
+        def requires_live_review(self, _spec: ProjectSpec) -> bool:
+            return False
+
+    strict_spec = ProjectSpec(
+        "demo", "local", "localhost", "demo", "org/demo", "main", "generic.v1", {"review": {"mode": "strict"}}
+    )
+    assert gate_requires_live_review(strict_spec, _LenientGate()) is True
+
+    alembic_plugin = ProjectPlugin(
+        name="alembic.v1",
+        verify=generic_plugin.verify,
+        review=generic_plugin.review,
+        merge=AlembicMergePolicy(default_migration_prefixes=("alembic/versions/",)),
+        wake=generic_plugin.wake,
+    )
+    assert {"alembic.ini", "alembic", "alembic/versions/"} <= set(collect_plugin_global_triggers(alembic_plugin, spec))
+    assert "alembic.ini" not in collect_plugin_global_triggers(generic_plugin, spec)
+
+    signal = WakeSignal("demo", "d-1", "task:T-1", "owner", "landed", HEAD_SHA, {"ok": True})
+    rec = FileInboxWakeNotifier.build_record(signal)
+    assert rec["delivery_id"] == "d-1" and rec["delivered_at"] > 0
 
 
 def test_pyproject_declares_no_bundled_entry_points_and_exports_generic_policies() -> None:

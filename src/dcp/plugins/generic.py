@@ -23,9 +23,9 @@ from ..core.errors import ValidationError
 from ..core.verify_policy import require_selected_commands, select_commands, validate_verify, verify_executor, verify_strategy
 from ..core.projects import ProjectSpec
 from .alembic_migration import AlembicMergePolicy, resolve_migration_prefixes
-from .protocol import AcceptanceVerifier, ProjectPlugin
+from .protocol import AcceptanceVerifier, ProjectPlugin, resolve_review_mode
 from .python_monorepo import PythonMonorepoVerifyProvider, inspect_python_wiring_in_git
-from .strict_review import StrictSingleGenReviewGate, effective_review_mode
+from .strict_review import StrictSingleGenReviewGate
 
 
 def _resolve_serialized_path_lock_key(
@@ -52,6 +52,12 @@ def _resolve_serialized_path_lock_key(
 class DeclarativeVerifyProvider:
     def __init__(self) -> None:
         self._monorepo = PythonMonorepoVerifyProvider()
+
+    def global_trigger_paths(self, spec: ProjectSpec) -> tuple[str, ...]:
+        vcfg = spec.config.get("verify", {})
+        if isinstance(vcfg, dict) and verify_strategy(vcfg) == "python_monorepo":
+            return self._monorepo.global_trigger_paths(spec)
+        return ()
 
     def build_run_spec(
         self,
@@ -111,7 +117,7 @@ class DeclarativeReviewGate:
         now: float,
     ) -> ReviewVerdict:
         rcfg = review_cfg(spec.config)
-        mode = effective_review_mode(spec, self)
+        mode = resolve_review_mode(spec, self)
         if mode in ("strict", "strict_single_gen"):
             return self._strict.evaluate(
                 spec,
@@ -262,6 +268,9 @@ class DeclarativeMergePolicy:
             frozen = (frozen,)
         return any(str(p).strip().rstrip("/") for p in frozen)
 
+    def global_trigger_paths(self, spec: ProjectSpec) -> tuple[str, ...]:
+        return self._alembic.global_trigger_paths(spec) if self._uses_alembic(spec) else ()
+
     def resolve_lock_key(
         self,
         spec: ProjectSpec,
@@ -371,7 +380,7 @@ class FileInboxWakeNotifier:
     path_key = "inbox_path"
 
     @staticmethod
-    def _record(signal: WakeSignal) -> dict[str, Any]:
+    def build_record(signal: WakeSignal) -> dict[str, Any]:
         return {**signal.to_dict(), "delivered_at": time.time()}
 
     def _inbox_path(self, spec: ProjectSpec) -> Path | None:
@@ -411,7 +420,7 @@ class FileInboxWakeNotifier:
         if path is None:
             return {"status": "unconfigured", "delivery_id": signal.delivery_id}
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(self._record(signal), sort_keys=True) + "\n"
+        line = json.dumps(self.build_record(signal), sort_keys=True) + "\n"
         with path.open("a+b") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             duplicate = self._contains(fh, signal.delivery_id)

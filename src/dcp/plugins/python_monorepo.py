@@ -1565,6 +1565,16 @@ class PythonMonorepoVerifyProvider:
     def __init__(self, preset: PythonMonorepoPreset = DEFAULT_MONOREPO_PRESET) -> None:
         self.preset = preset
 
+    def global_trigger_paths(self, spec: ProjectSpec) -> tuple[str, ...]:
+        eff = resolve_preset(self.preset, spec.config)
+        return (
+            *eff.full_triggers,
+            *eff.migration_prefixes,
+            *eff.migration_extra_prefixes,
+            *eff.schema_trigger_paths,
+            *eff.full_governance_prefixes,
+        )
+
     def build_run_spec(
         self,
         spec: ProjectSpec,

@@ -13,7 +13,7 @@ from ...core.tasks.path_scope import resolve_path_scope_policy
 from ...pipeline import resolve_goal_catalog_track_policy
 from ...pipeline.github_policy import resolve_github_sync_policy
 from ...pipeline.milestone_views import has_acceptance_rules, parse_acceptance_rules, parse_milestone_views
-from ...plugins.strict_review import effective_review_mode
+from ...plugins.protocol import resolve_review_mode
 from ...pipeline.review_policy import has_review_routing_policy, ordered_exempt_labels, pre_land_config
 from .compound import append_compound_guide_rule
 
@@ -456,7 +456,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         "goal_catalog_policy": goal_catalog_policy,
         "milestone_views": milestone_views_dicts,
         "global_conventions": conventions,
-        "review": {**public_review, "mode": effective_review_mode(spec, review_gate),
+        "review": {**public_review, "mode": resolve_review_mode(spec, review_gate),
                    "pre_land": review_routing or {"mode": pre_cfg.get("mode", "off")}},
         "commands": commands,
         "markdown": markdown,

@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from ..core.errors import NotFoundError, ValidationError
 from ..core.projects import ProjectSpec
+from ..core.review_policy import review_cfg
 from ..core.contracts import MergePlan, ReviewVerdict, RunSpec, VerificationResult, WakeSignal
 
 
@@ -82,6 +83,34 @@ class MergePolicy(Protocol):
         merged_commit_sha: str,
         changed_files: tuple[str, ...],
     ) -> None: ...
+
+
+def resolve_review_mode(spec: ProjectSpec, gate: Any) -> str:
+    """Resolve effective review mode using the gate's default when `review.mode` is unset."""
+    default = str(getattr(gate, "default_review_mode", "optional"))
+    return str(review_cfg(spec.config).get("mode", default)).strip().lower()
+
+
+def gate_requires_live_review(spec: ProjectSpec, gate: Any) -> bool:
+    """Return True when strict review config or the gate itself requires live review observations."""
+    if resolve_review_mode(spec, gate) in ("strict", "strict_single_gen", "github_approval"):
+        return True
+    checker = getattr(gate, "requires_live_review", None)
+    return bool(checker(spec)) if callable(checker) else False
+
+
+def collect_plugin_global_triggers(plugin: Any, spec: ProjectSpec) -> tuple[str, ...]:
+    """Collect plugin-declared global trigger paths that invalidate disjoint merge reuse."""
+    triggers: list[str] = []
+    for slot in ("verify", "merge"):
+        part = getattr(plugin, slot, None)
+        getter = getattr(part, "global_trigger_paths", None)
+        if callable(getter):
+            for item in getter(spec) or ():
+                text = str(item).strip()
+                if text:
+                    triggers.append(text)
+    return tuple(dict.fromkeys(triggers))
 
 
 def resolve_merge_lock_key(

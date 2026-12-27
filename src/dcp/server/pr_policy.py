@@ -8,14 +8,11 @@ import subprocess
 from ..core.errors import ConflictError, ValidationError
 from ..core.schema import check_git_sha
 from ..pipeline.merge import is_commit_ancestor
-from ..plugins.protocol import validate_post_merge
-from ..plugins.strict_review import StrictSingleGenReviewGate, effective_review_mode
+from ..plugins.protocol import gate_requires_live_review, validate_post_merge
 
 
 def requires_live_review(spec, gate):
-    return isinstance(gate, StrictSingleGenReviewGate) or effective_review_mode(spec, gate) in (
-        "strict", "strict_single_gen", "github_approval",
-    )
+    return gate_requires_live_review(spec, gate)
 
 
 def review_observation(snapshot):

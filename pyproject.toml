@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dev-control-plane"
-version = "1.0.0"
+version = "1.0.1"
 description = "Pluggable, high-efficiency, low-storage development control plane"
 requires-python = ">=3.12"
 dependencies = []

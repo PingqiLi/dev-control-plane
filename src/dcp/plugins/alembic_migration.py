@@ -257,6 +257,9 @@ class AlembicMergePolicy:
             if reason:
                 raise ConflictError(reason)
 
+    def global_trigger_paths(self, spec: ProjectSpec) -> tuple[str, ...]:
+        return ("alembic.ini", "alembic", *self._effective_prefixes(spec.config))
+
     def plan_merge(
         self,
         spec: ProjectSpec,

@@ -23,8 +23,7 @@ from ...executors.acceptance_reviewer import (
 from ...harnesses import HarnessRegistry
 from ...pipeline.milestone_views import evaluate_task_acceptance_rule
 from ...pipeline.path_evidence import opening_paths
-from ...plugins.protocol import resolve_merge_lock_key
-from ...plugins.strict_review import effective_review_mode
+from ...plugins.protocol import resolve_merge_lock_key, resolve_review_mode
 from ...pipeline.review_policy import pre_land_config
 
 
@@ -212,7 +211,7 @@ def _plan(spec, plugin, files, packet, basis, *, baseline=None):
     result = {
         "project_id": spec.project_id, "delivery_mode": config["delivery_mode"],
         "verify": verify,
-        "review": {**public_review_settings(config), "mode": effective_review_mode(spec, plugin.review),
+        "review": {**public_review_settings(config), "mode": resolve_review_mode(spec, plugin.review),
                    "pre_land": {"mode": mode, "profile": profile, "high_risk": high_risk, "reason": rule,
                                 "gated_skip_reason": skip if mode == "gated" else None}},
         "protected_paths": {p: hits for p, hits in protected.items() if hits},
