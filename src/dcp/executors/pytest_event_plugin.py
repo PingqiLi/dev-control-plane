@@ -376,12 +376,12 @@ class _EventStreamPlugin:
                     },
                     fsync=False,
                 )
-            elif getattr(report, "passed", False) and phase == "call":
+            elif getattr(report, "passed", False):
                 self.emit(
                     {
                         "event": "test_report",
                         "nodeid": nid,
-                        "phase": "call",
+                        "phase": phase,
                         "outcome": "passed",
                         "attempt": attempt,
                         "duration": round(float(getattr(report, "duration", 0.0) or 0.0), 6),

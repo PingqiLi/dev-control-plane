@@ -30,6 +30,7 @@ from ..core.errors import ConflictError, ValidationError
 from ..core.projects import ProjectSpec
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
 from ..core.test_failures import ingest_verification_result, load_step_event_payloads
+from ..core.test_timings import active_file_timings, load_file_timings
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
 from .checkpoint_resume import (
@@ -192,14 +193,23 @@ class VerificationService:
         if is_targeted_rerun and not targeted_nodeids:
             raise ValidationError("targeted_rerun mode requires non-empty targeted_nodeids")
         plugin_mode = "full" if is_targeted_rerun else ("targeted" if mode == "precheck" else mode)
-        raw_spec = plugin.verify.build_run_spec(
-            spec,
-            aggregate_key=aggregate_key,
-            commit_sha=commit_sha,
-            changed_files=changed_files,
-            source_repo_path=source_repo_path,
-            mode=plugin_mode,
-        )
+        with self.db.read() as conn:
+            timings = {
+                family: load_file_timings(conn, spec.project_id, lane_family=family, exclude_commit_sha=commit_sha)
+                for family in ("fast", "integration")
+            }
+        token = active_file_timings.set(timings)
+        try:
+            raw_spec = plugin.verify.build_run_spec(
+                spec,
+                aggregate_key=aggregate_key,
+                commit_sha=commit_sha,
+                changed_files=changed_files,
+                source_repo_path=source_repo_path,
+                mode=plugin_mode,
+            )
+        finally:
+            active_file_timings.reset(token)
         if is_targeted_rerun:
             raw_spec = apply_targeted_nodeids_to_run_spec(raw_spec, targeted_nodeids, targeted_lane=targeted_lane)
         elif mode == "precheck":

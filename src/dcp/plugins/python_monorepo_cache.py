@@ -1,4 +1,4 @@
-"""Sound workspace-scoped lane cache inputs & deterministic targeted-fast sharding.
+"""Sound workspace-scoped lane cache inputs.
 
 Cohesive helper module extracted from `dcp.plugins.python_monorepo`:
 - Builds a batched workspace source & manifest graph (`WorkspaceSourceGraph`) directly
@@ -10,9 +10,6 @@ Cohesive helper module extracted from `dcp.plugins.python_monorepo`:
     3. Transitive `pyproject.toml` workspace dependency closure, and
     4. Cross-member static source import scanning inside included source trees,
   while excluding unrelated sibling workspace domains and frontend trees.
-- Deterministically partitions heavy targeted `fast` lanes into balanced, cache-friendly
-  shards (`fast-domain-<member>` or `fast-shard-1..N`) when opted in via
-  `verify.targeted_fast_shard_threshold`.
 """
 
 from __future__ import annotations
@@ -31,6 +28,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
+from .python_monorepo_sharding import partition_targeted_fast_tests
 from .python_test_inputs import (
     _GitSnapshot,
     _ModuleImport,
@@ -769,6 +767,7 @@ def compute_targeted_lane_inputs(
     extra_scan_dirs: Sequence[str] = (),
     ownership_map: Mapping[str, Sequence[str]] = (),
     scope_changed_files_to_tests: bool = False,
+    sibling_tests: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     """Compute sound, workspace-scoped `input_paths` for a targeted Python test lane.
 
@@ -807,6 +806,9 @@ def compute_targeted_lane_inputs(
             unresolved_non_stdlib = True
 
     ownership_hits = _ownership_matched_changed_files(changed_files, tests, ownership_map)
+    if sibling_tests:
+        # Imported helpers and explicit ownership still take precedence over shard boundaries.
+        changed_files = tuple(p for p in changed_files if p not in sibling_tests or p in ownership_hits)
     closure: set[str] = set()
     dynamic_fallback = analysis.has_dynamic_imports
 
@@ -992,24 +994,6 @@ def compute_targeted_lane_inputs(
     return tuple(sorted(result))
 
 
-def _test_bucket_key(
-    path: str,
-    members_longest_first: tuple[str, ...],
-    legacy_fast_longest_first: tuple[str, ...],
-) -> tuple[str, str]:
-    for member in members_longest_first:
-        if path.startswith(member + "/"):
-            return ("member", member)
-    for root in legacy_fast_longest_first:
-        prefix = root.rstrip("/") + "/"
-        if path.startswith(prefix):
-            rel = path[len(prefix) :]
-            if "/" in rel:
-                return ("legacy", f"{root.rstrip('/')}/{rel.split('/', 1)[0]}")
-            return ("legacy", root.rstrip("/"))
-    return ("other", path.split("/", 1)[0] if "/" in path else "")
-
-
 def read_git_blob_sizes(
     repo_path: Path | None,
     commit_sha: str,
@@ -1051,86 +1035,6 @@ def read_git_blob_sizes(
         if size >= 0:
             sizes[raw_path.decode("utf-8", errors="surrogateescape")] = size
     return sizes
-
-
-def partition_targeted_fast_tests(
-    tests: Sequence[str],
-    *,
-    threshold: int,
-    max_shards: int = 3,
-    layout_members: tuple[str, ...] = (),
-    legacy_fast_roots: tuple[str, ...] = (),
-    file_weights: Mapping[str, int] | None = None,
-) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Deterministically partition heavy targeted `fast` tests into balanced, cache-friendly shards.
-
-    Returns `()` when sharding is disabled (`threshold <= 0`), `max_shards < 2`, or
-    `len(tests) < threshold` (so the caller keeps the single `fast` lane unchanged).
-    """
-    ordered = sorted(dict.fromkeys(tests))
-    if threshold <= 0 or max_shards < 2 or len(ordered) < threshold or len(ordered) < 2:
-        return ()
-
-    weights = {
-        p: max(1, int(file_weights[p])) if file_weights is not None and p in file_weights else 1
-        for p in ordered
-    }
-    members_sorted = tuple(sorted((m.rstrip("/") for m in layout_members if m), key=len, reverse=True))
-    legacy_sorted = tuple(sorted((r.rstrip("/") for r in legacy_fast_roots if r), key=len, reverse=True))
-
-    buckets: dict[tuple[str, str], list[str]] = {}
-    for path in ordered:
-        bkey = _test_bucket_key(path, members_sorted, legacy_sorted)
-        buckets.setdefault(bkey, []).append(path)
-
-    # 1. Pure multi-domain fast path when domain buckets are balanced in count & weight.
-    bucket_counts = [len(v) for v in buckets.values()]
-    bucket_weights = [sum(weights[p] for p in v) for v in buckets.values()]
-    max_bucket, min_bucket = max(bucket_counts), min(bucket_counts)
-    max_bweight, min_bweight = max(bucket_weights), min(bucket_weights)
-    if (
-        2 <= len(buckets) <= max_shards
-        and all(kind == "member" and key.startswith("domains/") for kind, key in buckets)
-        and max_bweight <= 2 * min_bweight
-        and (max_bucket <= threshold or (len(buckets) == max_shards and max_bucket <= 2 * min_bucket))
-    ):
-        return tuple(
-            (f"fast-domain-{key.split('/', 1)[1]}", tuple(paths))
-            for (_, key), paths in sorted(buckets.items(), key=lambda kv: kv[0][1])
-        )
-
-    num_bins = min(len(ordered), max_shards, max(2, (len(ordered) + threshold - 1) // threshold))
-    if num_bins < 2:
-        return ()
-
-    # 2a. Keep whole-bucket locality if whole-bucket LPT already yields balanced shards.
-    if len(buckets) >= num_bins:
-        whole_bins: list[list[str]] = [[] for _ in range(num_bins)]
-        whole_weights = [0] * num_bins
-        for bw, bpaths in sorted(
-            ((sum(weights[p] for p in v), v) for v in buckets.values()),
-            key=lambda item: (-item[0], -len(item[1]), item[1][0]),
-        ):
-            idx = min(range(num_bins), key=lambda i: (whole_weights[i], len(whole_bins[i]), i))
-            whole_bins[idx].extend(bpaths)
-            whole_weights[idx] += bw
-        counts = [len(b) for b in whole_bins]
-        if min(counts) > 0 and max(whole_weights) * 2 <= min(whole_weights) * 3 and max(counts) * 2 <= min(counts) * 3:
-            shards = sorted(tuple(sorted(b)) for b in whole_bins)
-            return tuple((f"fast-shard-{i + 1}", s) for i, s in enumerate(shards))
-
-    # 2b. Otherwise, run a single deterministic file-level LPT pass by (-weight, path).
-    bins: list[list[str]] = [[] for _ in range(num_bins)]
-    bin_weights = [0] * num_bins
-    for path in sorted(ordered, key=lambda p: (-weights[p], p)):
-        idx = min(range(num_bins), key=lambda i: (bin_weights[i], len(bins[i]), i))
-        bins[idx].append(path)
-        bin_weights[idx] += weights[path]
-
-    shards = sorted(tuple(sorted(b)) for b in bins if b)
-    if len(shards) < 2:
-        return ()
-    return tuple((f"fast-shard-{i + 1}", s) for i, s in enumerate(shards))
 
 
 __all__ = [

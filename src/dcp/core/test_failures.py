@@ -42,6 +42,7 @@ from .test_events import (
     compute_error_fingerprint,
     redact_sensitive_text,
 )
+from .test_timings import record_step_file_timings
 
 _LOG = logging.getLogger(__name__)
 
@@ -480,6 +481,7 @@ def ingest_verification_result(
     sp = f"tf_ingest_{abs(hash((result.run_id, eff_now))) % 1_000_000_000}"
     conn.execute(f"SAVEPOINT {sp}")
     try:
+        record_step_file_timings(conn, result.project_id, result.steps, commit_sha=result.commit_sha, now=eff_now)
         for step in result.steps:
             if step.cached:
                 continue

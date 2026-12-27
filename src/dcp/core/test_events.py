@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -200,6 +201,15 @@ def _normalize_failure_event(raw: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+def _file_durations(durations: dict[tuple[str, str, str, int], float]) -> dict[str, float]:
+    totals: dict[str, float] = {}
+    for (nid, _, _, _), seconds in durations.items():
+        path = nid.split("::", 1)[0]
+        if path and not path.startswith("<unknown"):
+            totals[path] = totals.get(path, 0.0) + seconds
+    return {path: round(sec, 2) for path, sec in sorted(totals.items()) if sec > 0}
+
+
 def parse_pytest_events_dir(
     events_dir: Path,
     *,
@@ -264,6 +274,7 @@ def parse_pytest_events_dir(
     xfail_nodeids: set[str] = set()
     crashed_nodeids: set[str] = set()
     failed_attempts: set[tuple[str, int]] = set()
+    durations: dict[tuple[str, str, str, int], float] = {}
     # Dedupe failures across worker + controller mirror writes by (nodeid, phase, worker, error_fingerprint)
     # while preserving distinct retry attempts when attempt differs on the worker side.
     failures_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
@@ -304,6 +315,16 @@ def parse_pytest_events_dir(
             outcome = str(ev.get("outcome") or "failed")
             nid = str(ev.get("nodeid") or "<unknown>")
             attempt = max(1, int(ev.get("attempt") or 1))
+            phase = str(ev.get("phase") or "call")
+            if (kind == "test_report" and phase in ("setup", "call", "teardown")
+                    and outcome in ("passed", "failed", "skipped", "xfail")):
+                seconds = ev.get("duration")
+                key = (nid, phase, str(ev.get("worker") or "main"), attempt)
+                if type(seconds) in (float, int) and math.isfinite(seconds) and seconds >= 0:
+                    if ev.get("source") == "controller":
+                        durations.setdefault(key, seconds)
+                    else:
+                        durations[key] = seconds
             if outcome == "failed" or kind in ("collect_error", "worker_crash"):
                 norm = _normalize_failure_event(ev)
                 source = str(ev.get("source") or "worker")
@@ -322,7 +343,7 @@ def parse_pytest_events_dir(
                 failed_attempts.add((norm["nodeid"], norm["attempt"]))
                 if kind == "worker_crash":
                     crashed_nodeids.add(norm["nodeid"])
-            elif outcome == "passed":
+            elif outcome == "passed" and phase == "call":
                 passed_nodeids.add(nid)
             elif outcome == "skipped":
                 skipped_nodeids.add(nid)
@@ -412,6 +433,8 @@ def parse_pytest_events_dir(
         "interrupted_tests": interrupted_tests[:MAX_SUMMARY_INTERRUPTED],
         "not_run_sample": not_run_nodeids[:MAX_SUMMARY_NOT_RUN_SAMPLE],
     }
+    if file_seconds := _file_durations(durations):
+        summary["file_durations"] = file_seconds
     if worker_downs:
         summary["worker_downs"] = worker_downs[:20]
 

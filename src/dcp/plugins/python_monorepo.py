@@ -33,6 +33,7 @@ from typing import Any
 from ..core.contracts import CheckCommand, RunSpec
 from ..core.errors import ValidationError
 from ..core.projects import ProjectSpec
+from ..core.test_timings import FileTimings
 from ..core.verify_policy import require_selected_commands, select_commands, validate_verify, verify_executor
 from .python_monorepo_cache import (
     WorkspaceSourceGraph,
@@ -41,7 +42,6 @@ from .python_monorepo_cache import (
     _normalized_name,
     compute_targeted_lane_inputs,
     inspect_workspace_source_graph,
-    partition_targeted_fast_tests,
     read_git_blob_sizes,
 )
 from .python_monorepo_git import confirm_imports, import_patterns, target_blob_bytes
@@ -51,6 +51,7 @@ from .python_monorepo_lanes import (
     build_incremental_lint_command,
     plan_integration_nopg_split,
 )
+from .python_monorepo_sharding import Shards, plan_targeted_shards
 from .python_test_inputs import collect_test_cache_inputs, merge_tiered_targets
 from .python_wiring import _WIRING_ENTRYPOINT_GLOBS, _hollow_call_kwargs, inspect_python_wiring_in_git
 
@@ -1455,9 +1456,9 @@ def _compute_lane_inputs(
     repo: Path | None = None,
     commit_sha: str = "",
     ownership_map: dict[str, list[str]] | None = None,
-    fast_shards: Sequence[tuple[str, tuple[str, ...]]] = (),
+    shards: dict[str, Shards],
     source_graph: WorkspaceSourceGraph | None = None,
-    pg_integration_tests: Sequence[str] | None = None,
+    pg_integration_tests: Sequence[str],
     nopg_integration_tests: Sequence[str] = (),
 ) -> dict[str, tuple[str, ...]]:
     """Compute deterministic per-lane cache input paths for full and targeted runs."""
@@ -1477,7 +1478,7 @@ def _compute_lane_inputs(
         )
     else:
         graph = source_graph
-        if graph is None and (fast_shards or plan.targeted_tests or plan.targeted_integration_tests):
+        if graph is None and (plan.targeted_tests or plan.targeted_integration_tests):
             graph = inspect_workspace_source_graph(
                 repo,
                 commit_sha,
@@ -1489,6 +1490,8 @@ def _compute_lane_inputs(
                 frontend_prefixes=eff.frontend_prefixes,
                 docs_prefixes=eff.docs_prefixes,
             )
+
+        selected_tests = frozenset((*plan.targeted_tests, *plan.targeted_integration_tests))
 
         def _targeted(
             tests: Sequence[str],
@@ -1511,24 +1514,17 @@ def _compute_lane_inputs(
                 extra_scan_dirs=extra_scan_dirs,
                 ownership_map=omap,
                 scope_changed_files_to_tests=scoped,
+                sibling_tests=selected_tests.difference(tests) if scoped else frozenset(),
             )
 
-        if fast_shards:
-            out["fast"] = ()
-            for shard_name, shard_tests in fast_shards:
-                out[shard_name] = _targeted(shard_tests, scoped=True)
-        else:
-            out["fast"] = _targeted(plan.targeted_tests) if plan.targeted_tests else ()
-        integ_targets = plan.targeted_integration_tests if pg_integration_tests is None else pg_integration_tests
-        out["integration"] = (
-            _targeted(
-                integ_targets,
-                extra=(*mig_input_roots, "tests/integration/conftest.py"),
-                extra_scan_dirs=mig_input_roots,
-            )
-            if integ_targets
-            else ()
-        )
+        for family, tests in (("fast", plan.targeted_tests), ("integration", pg_integration_tests)):
+            for name, targets in shards.get(family, ((family, tests),)):
+                out[name] = _targeted(
+                    targets,
+                    extra=(*mig_input_roots, "tests/integration/conftest.py") if family == "integration" else (),
+                    extra_scan_dirs=mig_input_roots if family == "integration" else (),
+                    scoped=family in shards,
+                ) if targets else ()
         if nopg_integration_tests:
             out["integration-nopg"] = _targeted(nopg_integration_tests)
 
@@ -1584,6 +1580,7 @@ class PythonMonorepoVerifyProvider:
         changed_files: tuple[str, ...],
         source_repo_path: str | None = None,
         mode: str = "targeted",
+        file_timings: FileTimings | None = None,
     ) -> RunSpec:
         if mode not in ("targeted", "full"):
             raise ValidationError(f"unsupported verify mode: {mode}")
@@ -1673,9 +1670,9 @@ class PythonMonorepoVerifyProvider:
             integ_prefix = _docker_pytest_prefix(integ_prefix)
             gov_prefix = _docker_pytest_prefix(gov_prefix)
 
-        def targeted_pytest(prefix: list[str], targets: tuple[str, ...]) -> list[str]:
+        def targeted_pytest(prefix: list[str], targets: tuple[str, ...], *, integration: bool = False) -> list[str]:
             tuned = _maybe_tune_xdist(
-                prefix, len(targets), repo=repo, commit_sha=commit_sha, targets=targets,
+                prefix, len(targets), repo=repo, commit_sha=commit_sha, targets=targets, integration=integration,
             )
             return [*tuned, *targets]
 
@@ -1717,7 +1714,7 @@ class PythonMonorepoVerifyProvider:
             ):
                 fe_cmd = []
         else:
-            fast_cmd = targeted_pytest(fast_prefix, plan.targeted_tests) if plan.targeted_tests else []
+            fast_cmd, integ_cmd = [], []
             gov_cmd = (
                 targeted_pytest(gov_prefix, plan.targeted_governance_tests)
                 if plan.targeted_governance_tests
@@ -1748,13 +1745,7 @@ class PythonMonorepoVerifyProvider:
                 fast_prefix=fast_prefix, targeted_pytest=targeted_pytest,
                 strip_broad=_strip_broad_pytest_paths, docker_prefix=_docker_pytest_prefix,
             )
-        if not plan.full_suite:
-            integ_targets = plan.targeted_integration_tests if pg_integ_tests is None else pg_integ_tests
-            tuned = _maybe_tune_xdist(
-                integ_prefix, len(integ_targets), repo=repo, commit_sha=commit_sha,
-                targets=integ_targets, integration=True,
-            )
-            integ_cmd = [*tuned, *integ_targets] if integ_targets else []
+        integ_targets = plan.targeted_integration_tests if pg_integ_tests is None else pg_integ_tests
 
         lane_cmds: dict[str, list[str]] = {
             "fast": fast_cmd,
@@ -1783,21 +1774,31 @@ class PythonMonorepoVerifyProvider:
             else {}
         )
 
-        fast_shards: tuple[tuple[str, tuple[str, ...]], ...] = ()
-        shard_threshold = int(vcfg.get("targeted_fast_shard_threshold", 0))
-        max_fast_shards = int(vcfg.get("max_targeted_fast_shards", 3))
-        if (
-            not plan.full_suite and "fast" in plan.lanes
-            and shard_threshold > 0 and max_fast_shards >= 2 and len(plan.targeted_tests) >= shard_threshold
-        ):
-            fast_shards = partition_targeted_fast_tests(
-                plan.targeted_tests,
-                threshold=shard_threshold,
-                max_shards=max_fast_shards,
-                layout_members=layout.members,
-                legacy_fast_roots=eff.legacy_fast_roots,
-                file_weights=read_git_blob_sizes(repo, commit_sha, plan.targeted_tests),
+        lanes = list(plan.lanes)
+        if nopg_integ_tests and "integration" in lanes:
+            integ_idx = lanes.index("integration")
+            replacement = ["integration-nopg", "integration"] if pg_integ_tests else ["integration-nopg"]
+            lanes[integ_idx : integ_idx + 1] = replacement
+        shard_reasons: list[str] = []
+        shards: dict[str, Shards] = {}
+        if not plan.full_suite:
+            shards = plan_targeted_shards(
+                lanes, config=vcfg, fast_tests=plan.targeted_tests, integration_tests=integ_targets,
+                layout_members=layout.members, legacy_fast_roots=eff.legacy_fast_roots, file_timings=file_timings,
+                read_sizes=lambda paths: read_git_blob_sizes(repo, commit_sha, paths),
             )
+            for family, prefix, tests in (
+                ("fast", fast_prefix, plan.targeted_tests),
+                ("integration", integ_prefix, integ_targets),
+            ):
+                if family not in lanes or not tests:
+                    continue
+                if family in shards:
+                    idx = lanes.index(family)
+                    lanes[idx : idx + 1] = [name for name, _ in shards[family]]
+                    shard_reasons.append(f"targeted_{family}_sharded:{len(shards[family])}:{len(tests)}")
+                for name, targets in shards.get(family, ((family, tests),)):
+                    lane_cmds[name] = targeted_pytest(prefix, targets, integration=family == "integration")
 
         # Input paths for Git tree-SHA `lane_cache` reuse!
         lane_inputs = _compute_lane_inputs(
@@ -1808,24 +1809,10 @@ class PythonMonorepoVerifyProvider:
             repo=repo,
             commit_sha=commit_sha,
             ownership_map=omap,
-            fast_shards=fast_shards,
-            pg_integration_tests=pg_integ_tests,
+            shards=shards,
+            pg_integration_tests=integ_targets,
             nopg_integration_tests=nopg_integ_tests,
         )
-
-        lanes = list(plan.lanes)
-        if nopg_integ_tests and "integration" in lanes:
-            integ_idx = lanes.index("integration")
-            replacement = ["integration-nopg", "integration"] if pg_integ_tests else ["integration-nopg"]
-            lanes[integ_idx : integ_idx + 1] = replacement
-        shard_reasons: list[str] = []
-        if fast_shards:
-            fast_idx = lanes.index("fast")
-            lanes[fast_idx : fast_idx + 1] = [name for name, _ in fast_shards]
-            lane_cmds["fast"] = []
-            for name, shard_tests in fast_shards:
-                lane_cmds[name] = targeted_pytest(fast_prefix, shard_tests)
-            shard_reasons.append(f"targeted_fast_sharded:{len(fast_shards)}:{len(plan.targeted_tests)}")
 
         domain_inputs = (
             _domain_cache_inputs(repo, commit_sha, layout, domain_targets, preset=eff)

@@ -122,18 +122,18 @@ def validate_verify(cfg, *, generic):
     if "full_timeout_seconds" in cfg:
         require(check_finite_number(cfg["full_timeout_seconds"], "verify.full_timeout_seconds") > 0,
                 "verify.full_timeout_seconds must be positive")
-    if "targeted_fast_shard_threshold" in cfg:
-        val = cfg["targeted_fast_shard_threshold"]
-        require(
-            type(val) is int and val >= 0,
-            "verify.targeted_fast_shard_threshold must be a non-negative integer",
-        )
-    if "max_targeted_fast_shards" in cfg:
-        val = cfg["max_targeted_fast_shards"]
-        require(
-            type(val) is int and val >= 1,
-            "verify.max_targeted_fast_shards must be a positive integer",
-        )
+    for family in ("fast", "integration"):
+        threshold = f"targeted_{family}_shard_threshold"
+        limit = f"max_targeted_{family}_shards"
+        if threshold in cfg:
+            require(type(cfg[threshold]) is int and cfg[threshold] >= 0,
+                    f"verify.{threshold} must be a non-negative integer")
+        if limit in cfg:
+            require(type(cfg[limit]) is int and cfg[limit] >= 1,
+                    f"verify.{limit} must be a positive integer")
+    key = "targeted_integration_shard_min_seconds"
+    if key in cfg:
+        require(check_finite_number(cfg[key], f"verify.{key}") >= 0, f"verify.{key} must be non-negative")
     if "split_non_pg_integration" in cfg and cfg["split_non_pg_integration"] is not None:
         require(
             type(cfg["split_non_pg_integration"]) is bool,

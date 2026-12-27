@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import ast
-import io
 import re
 import subprocess
 import sys
-import tokenize
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..core.contracts import CheckCommand
+from ..core.test_timings import normalize_lane_family
+from .python_monorepo_pg_tokens import _extract_code_tokens
 from .python_test_inputs import (
     _batch_read_git_blobs,
     _candidate_absolute_bases,
@@ -68,66 +68,9 @@ _ENV_READ_PG_URL_RE = re.compile(
     r"\b(?:os\s*\.\s*)?(?:environ(?:\s*\.\s*get)?|getenv)\s*[\[(]\s*['\"]postgres_url['\"]",
     re.IGNORECASE,
 )
-_POSTGRES_URL_KEY_RE = re.compile(r"\bpostgres_url\b", re.IGNORECASE)
+# Preserve explicit null checks on non-environment configuration keys.
+_POSTGRES_URL_KEY_RE = re.compile(r"""\bpostgres_url\b(?=['"]\s*\]\s*is\s+None\b)""", re.IGNORECASE)
 _PG_TEST_FILENAME_RE = re.compile(r"_(?:pg\d*|postgres\d*)\.py\Z", re.IGNORECASE)
-
-
-def _byte_to_char_col(lines: list[str], lineno: int, byte_col: int) -> int:
-    if lineno < 1 or lineno > len(lines):
-        return byte_col
-    return len(lines[lineno - 1].encode("utf-8")[:byte_col].decode("utf-8", errors="ignore"))
-
-
-def _collect_docstring_spans(
-    source: str,
-    tree: ast.AST,
-) -> list[tuple[tuple[int, int], tuple[int, int]]]:
-    """Return char-offset `((start_line, start_col), (end_line, end_col))` spans for AST docstrings."""
-    lines = source.splitlines(keepends=True)
-    spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                const = node.body[0].value
-                if const.end_lineno is not None and const.end_col_offset is not None:
-                    start = (const.lineno, _byte_to_char_col(lines, const.lineno, const.col_offset))
-                    end = (const.end_lineno, _byte_to_char_col(lines, const.end_lineno, const.end_col_offset))
-                    spans.append((start, end))
-    return spans
-
-
-def _extract_code_tokens(
-    source: str,
-    tree: ast.AST,
-) -> list[tuple[int, str]] | None:
-    """Tokenize `source` stripping `#` comments and AST docstrings while keeping runtime strings."""
-    doc_spans = _collect_docstring_spans(source, tree)
-    tokens: list[tuple[int, str]] = []
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-            if tok.type in (
-                tokenize.COMMENT,
-                tokenize.NL,
-                tokenize.NEWLINE,
-                tokenize.INDENT,
-                tokenize.DEDENT,
-                tokenize.ENCODING,
-                tokenize.ENDMARKER,
-            ):
-                continue
-            if tok.type == tokenize.STRING and any(
-                start <= tok.start and tok.end <= end for start, end in doc_spans
-            ):
-                continue
-            tokens.append((tok.start[0], tok.string))
-    except (tokenize.TokenError, IndentationError, ValueError):
-        return None
-    return tokens
 
 
 def _tokens_text(
@@ -374,6 +317,7 @@ def _analyze_conftest(
     lowered_markers: tuple[str, ...],
     *,
     inherited_pg_fixtures: frozenset[str] = frozenset(),
+    pg_url_env: str = "DATABASE_URL",
 ) -> tuple[bool, frozenset[str]]:
     """Inspect a `conftest.py` blob and return `(forces_all_pg, pg_fixture_names)`.
 
@@ -390,7 +334,7 @@ def _analyze_conftest(
     except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
         return True, frozenset()
 
-    tokens = _extract_code_tokens(source, tree)
+    tokens = _extract_code_tokens(source, tree, pg_url_env)
     if tokens is None:
         return True, frozenset()
 
@@ -675,6 +619,7 @@ def _module_symbols_need_pg(
     imported_names: set[str] | None,
     lowered_markers: tuple[str, ...],
     pg_fixtures: frozenset[str],
+    pg_url_env: str,
 ) -> bool:
     """Return True if a directly imported local helper module (or its imported symbols) touches PG."""
     if raw_bytes is None:
@@ -684,7 +629,7 @@ def _module_symbols_need_pg(
         tree = ast.parse(source)
     except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
         return True
-    tokens = _extract_code_tokens(source, tree)
+    tokens = _extract_code_tokens(source, tree, pg_url_env)
     if tokens is None:
         return True
 
@@ -847,7 +792,7 @@ def partition_integration_tests_for_pg(
             chain_cache[chain] = res
             return res
         forces, fixtures = _analyze_conftest(
-            blobs.get(chain[-1]), lowered_markers, inherited_pg_fixtures=parent_fixtures,
+            blobs.get(chain[-1]), lowered_markers, inherited_pg_fixtures=parent_fixtures, pg_url_env=pg_url_env,
         )
         res = (forces, fixtures)
         chain_cache[chain] = res
@@ -878,7 +823,7 @@ def partition_integration_tests_for_pg(
         except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
             decided_pg.add(test_path)
             continue
-        tokens = _extract_code_tokens(source, tree)
+        tokens = _extract_code_tokens(source, tree, pg_url_env)
         if tokens is None:
             decided_pg.add(test_path)
             continue
@@ -914,7 +859,7 @@ def partition_integration_tests_for_pg(
                     needs_pg = True
                     break
                 continue
-            if _module_symbols_need_pg(blobs.get(dep_path), imported_names, lowered_markers, pg_fixtures):
+            if _module_symbols_need_pg(blobs.get(dep_path), imported_names, lowered_markers, pg_fixtures, pg_url_env):
                 needs_pg = True
                 break
         if needs_pg:
@@ -1089,10 +1034,10 @@ def assemble_monorepo_commands(
 ) -> list[CheckCommand]:
     """Assemble ordered `CheckCommand` entries for monorepo lanes including `integration-nopg` & `lint`."""
     active_lanes = [lane for lane in lanes if lane_cmds.get(lane)]
-    has_prereq_lane = any(lane != "integration" for lane in active_lanes) or (lint_cmd is not None)
+    has_prereq_lane = any(normalize_lane_family(lane) != "integration" for lane in active_lanes) or (lint_cmd is not None)
     commands: list[CheckCommand] = []
     for name in lanes:
-        lane = "fast" if name.startswith(("fast-domain-", "fast-shard-")) else name
+        lane = normalize_lane_family(name)
         argv = lane_cmds.get(name)
         if not argv:
             continue
