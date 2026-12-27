@@ -12,11 +12,13 @@ Cohesive helper module extracted from `dcp.plugins.python_monorepo`:
 from __future__ import annotations
 
 import ast
-from importlib.util import resolve_name
+import re
 import subprocess
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
+from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
 
 
@@ -143,6 +145,70 @@ def _ancestor_inputs(paths: Sequence[str]) -> tuple[str, ...]:
     ))
 
 
+def _is_git_oid(value: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value or ""))
+
+
+@dataclass(frozen=True)
+class _GitSnapshot:
+    """Read at the original commit on a miss, compare only the requested subtrees."""
+
+    commit_sha: str = field(compare=False)
+    roots: tuple[tuple[str, str], ...] = ()
+
+
+@lru_cache(maxsize=2048)
+def _read_git_oids(repo: Path, commit: str, paths: tuple[str, ...]) -> _GitSnapshot:
+    # Let failures escape the LRU. Missing optional fixtures in a successful
+    # batch are represented explicitly so their creation changes the key.
+    git = ["git", "-C", str(repo)]
+    if len(paths) == 1:
+        raw = subprocess.check_output(
+            [*git, "rev-parse", "--verify", "--end-of-options", f"{commit}:{paths[0]}"],
+            stderr=subprocess.DEVNULL, timeout=15,
+        )
+        entries = {paths[0]: raw.decode("ascii").strip()}
+    else:
+        raw = subprocess.check_output(
+            [*git, "--literal-pathspecs", "ls-tree", "-z", commit, "--", *paths],
+            stderr=subprocess.DEVNULL, timeout=15,
+        )
+        entries = {}
+        for record in raw.split(b"\0"):
+            if record:
+                meta, path = record.split(b"\t", 1)
+                _, _, oid = meta.split()
+                entries[path.decode("utf-8", "surrogateescape")] = oid.decode("ascii")
+    if not all(_is_git_oid(oid) for oid in entries.values()) or not entries.keys() <= set(paths):
+        raise ValueError("invalid Git tree listing")
+    return _GitSnapshot(commit, tuple((p, entries.get(p, "")) for p in paths))
+
+
+def _resolve_git_oids(repo_path: Path, commit_sha: str, rel_paths: Sequence[str]) -> _GitSnapshot:
+    """Resolve literal, non-overlapping roots, bypassing caches for refs or failed reads."""
+    if rel_paths and _is_git_oid(commit_sha):
+        try:
+            return _read_git_oids(repo_path.resolve(), commit_sha, tuple(rel_paths))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return _GitSnapshot(commit_sha)
+
+
+@lru_cache(maxsize=128)
+def _list_snapshot_py_files(repo: Path, snapshot: _GitSnapshot) -> frozenset[str]:
+    specs = tuple(path for path, _ in snapshot.roots)
+    return _read_py_files(repo, snapshot.commit_sha, specs, timeout=15.0)
+
+
+def _read_py_files(repo: Path, commit: str, specs: tuple[str, ...], timeout: float) -> frozenset[str]:
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z", commit, "--", *specs],
+        stderr=subprocess.DEVNULL, timeout=timeout,
+    )
+    paths = raw.decode("utf-8", errors="surrogateescape").split("\0")
+    return frozenset(p for p in paths if p.endswith(".py"))
+
+
 def _list_repo_py_files(
     repo_path: Path,
     commit_sha: str,
@@ -150,20 +216,19 @@ def _list_repo_py_files(
     *,
     timeout: float = 15.0,
 ) -> frozenset[str]:
-    """List existing `.py` files under `search_specs` at `commit_sha` in a single `git ls-tree`."""
-    clean_specs = tuple(dict.fromkeys(s.strip("/") for s in search_specs if s and s.strip("/")))
-    if not clean_specs:
+    """List Python files once per distinct set of test trees and ancestor fixtures."""
+    paths = {s.strip("/") for s in search_specs if s and s.strip("/")}
+    specs = tuple(sorted(p for p in paths if not any(a.as_posix() in paths for a in PurePosixPath(p).parents)))
+    if not specs:
         return frozenset()
     try:
-        raw = subprocess.check_output(
-            ["git", "-C", str(repo_path), "ls-tree", "-r", "--name-only", "-z", commit_sha, "--", *clean_specs],
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-        )
+        if timeout == 15.0:
+            snapshot = _resolve_git_oids(repo_path, commit_sha, specs)
+            if snapshot.roots:
+                return _list_snapshot_py_files(repo_path.resolve(), snapshot)
+        return _read_py_files(repo_path, commit_sha, specs, timeout)
     except (OSError, subprocess.SubprocessError):
         return frozenset()
-    paths = raw.decode("utf-8", errors="surrogateescape").split("\0")[:-1]
-    return frozenset(p for p in paths if p.endswith(".py"))
 
 
 def _batch_read_git_blobs(
@@ -268,6 +333,11 @@ def _candidate_absolute_bases(current_path: str, test_roots: tuple[str, ...]) ->
     return bases
 
 
+# Keep the from-list paired with its base. An imported attribute can also
+# denote a submodule, whereas a plain import must resolve the entire name.
+_ModuleImport = tuple[str, tuple[str, ...]]
+
+
 @dataclass(frozen=True)
 class TestCacheInputsAnalysis:
     """Complete AST analysis of selected test files, ancestor fixtures/initializers, and imports."""
@@ -275,6 +345,7 @@ class TestCacheInputsAnalysis:
     test_files: tuple[str, ...]
     imported_modules: frozenset[str]
     has_dynamic_imports: bool = False
+    import_requests: frozenset[_ModuleImport] = frozenset()
 
 
 def _extract_string_literals(expr: ast.AST) -> list[str] | None:
@@ -371,7 +442,7 @@ def _resolve_imports_from_ast(
     *,
     require_complete: bool = False,
     allow_dynamic_fallback: bool = False,
-) -> tuple[list[str], set[str], bool] | None:
+) -> tuple[list[str], set[_ModuleImport], bool] | None:
     """Extract in-repo test `.py` modules, absolute module imports, and dynamic-import flag from `tree`."""
     current_dir = PurePosixPath(current_path).parent
     current_parts = () if str(current_dir) in ("", ".") else current_dir.parts
@@ -381,7 +452,7 @@ def _resolve_imports_from_ast(
 
     resolved: list[str] = []
     seen: set[str] = set()
-    imported_modules: set[str] = set()
+    import_requests: set[_ModuleImport] = set()
     has_dynamic = False
 
     def _record(paths: Sequence[str]) -> None:
@@ -399,9 +470,7 @@ def _resolve_imports_from_ast(
             for name in extra_names
             if name and name != "*" and (ep := tuple(p for p in name.split(".") if p))
         ]
-        imported_modules.add(".".join(parts))
-        for full_parts in extra_tuples:
-            imported_modules.add(".".join(full_parts))
+        import_requests.add((".".join(parts), tuple(extra_names)))
         bases = (repo_root,) if parts[0] in stdlib else (repo_root, *local_bases)
         for base in bases:
             _record(_match_module_under_base(base, parts, known_py_files))
@@ -494,7 +563,7 @@ def _resolve_imports_from_ast(
             elif node.module:
                 _resolve_absolute(node.module, alias_names)
 
-    return resolved, imported_modules, has_dynamic
+    return resolved, import_requests, has_dynamic
 
 
 def analyze_test_cache_inputs(
@@ -503,8 +572,8 @@ def analyze_test_cache_inputs(
     selected_tests: Sequence[str],
     *,
     test_roots: Sequence[str] = (),
-    max_depth: int = 8,
-    max_files: int = 256,
+    max_depth: int = 12,
+    max_files: int = 1024,
     require_complete: bool = False,
     allow_dynamic_fallback: bool = False,
 ) -> TestCacheInputsAnalysis | None:
@@ -550,7 +619,7 @@ def analyze_test_cache_inputs(
 
     existing = [p for p in ancestor_inputs if p in known_py_files]
     discovered: set[str] = set(existing)
-    imported_modules: set[str] = set()
+    import_requests: set[_ModuleImport] = set()
     has_dynamic_imports = False
 
     frontier: list[str] = [p for p in (*norm_selected, *existing) if p in known_py_files]
@@ -592,7 +661,7 @@ def analyze_test_cache_inputs(
                 return None
             deps, mods, file_has_dynamic = parsed
             has_dynamic_imports |= file_has_dynamic
-            imported_modules.update(mods)
+            import_requests.update(mods)
             for dep in deps:
                 discovered.add(dep)
                 if dep not in visited:
@@ -607,7 +676,11 @@ def analyze_test_cache_inputs(
         discovered.update(ancestor_inputs)
     return TestCacheInputsAnalysis(
         test_files=tuple(sorted(discovered)),
-        imported_modules=frozenset(imported_modules),
+        imported_modules=frozenset(
+            dotted for base, names in import_requests
+            for dotted in (base, *(f"{base}.{name}" for name in names if name and name != "*"))
+        ),
+        import_requests=frozenset(import_requests),
         has_dynamic_imports=has_dynamic_imports,
     )
 
@@ -618,8 +691,8 @@ def collect_test_cache_inputs(
     selected_tests: Sequence[str],
     *,
     test_roots: Sequence[str] = (),
-    max_depth: int = 8,
-    max_files: int = 256,
+    max_depth: int = 12,
+    max_files: int = 1024,
     require_complete: bool = False,
 ) -> tuple[str, ...] | None:
     """Collect in-repo test helper modules imported by `selected_tests` and ancestor fixtures and initializers."""

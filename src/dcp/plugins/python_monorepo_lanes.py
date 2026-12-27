@@ -939,14 +939,11 @@ def plan_integration_nopg_split(
     broad_args: frozenset[str],
     executor: str,
     fast_prefix: list[str],
-    integ_prefix: list[str],
-    default_integ_cmd: list[str],
     strip_broad: Any,
     docker_prefix: Any,
     targeted_pytest: Any,
-    clamp_integ_xdist: Any,
-) -> tuple[tuple[str, ...] | None, tuple[str, ...], list[str], list[str], list[str]]:
-    """Split targeted integration tests into PG and non-PG lanes and build their commands."""
+) -> tuple[tuple[str, ...], tuple[str, ...], list[str], list[str]]:
+    """Split targeted integration tests and build the non-PG command."""
     pg_tests, nopg_tests = partition_integration_tests_for_pg(
         repo,
         commit_sha,
@@ -957,8 +954,7 @@ def plan_integration_nopg_split(
         migration_prefixes=migration_prefixes,
     )
     if not nopg_tests:
-        return pg_tests, (), default_integ_cmd, [], []
-    integ_cmd = [*clamp_integ_xdist(integ_prefix, len(pg_tests)), *pg_tests] if pg_tests else []
+        return pg_tests, (), [], []
     if vcfg.get("pytest_integration_nopg_argv"):
         nopg_prefix = [str(a) for a in vcfg["pytest_integration_nopg_argv"]]
         if executor == "docker_host":
@@ -971,7 +967,7 @@ def plan_integration_nopg_split(
         nopg_prefix = list(fast_prefix)
     nopg_cmd = targeted_pytest(nopg_prefix, nopg_tests)
     reasons = [f"integration_nopg_split:pg={len(pg_tests)},nopg={len(nopg_tests)}"]
-    return pg_tests, nopg_tests, integ_cmd, nopg_cmd, reasons
+    return pg_tests, nopg_tests, nopg_cmd, reasons
 
 
 def existing_changed_python_files(

@@ -1088,9 +1088,13 @@ def _maybe_tune_xdist(
     repo: Path | None = None,
     commit_sha: str = "",
     targets: Sequence[str] = (),
+    integration: bool = False,
 ) -> list[str]:
-    """Avoid worker startup for one or two small files, retaining parallelism for large suites."""
-    if target_count > 2 or not any(arg.startswith("-n") for arg in prefix):
+    """Avoid worker startup for small targets, retaining parallelism for large files."""
+    if integration and not repo:
+        return _clamp_integration_xdist(prefix, target_count)
+    flags = ("-n", "--numprocesses", "--maxschedchunk") if integration else ("-n",)
+    if target_count > (3 if integration else 2) or not any(arg.startswith(flags) for arg in prefix):
         return list(prefix)
     if repo and target_blob_bytes(repo, commit_sha, targets) >= _XDIST_MIN_BYTES:
         return list(prefix)
@@ -1098,10 +1102,16 @@ def _maybe_tune_xdist(
     i = 0
     while i < len(prefix):
         arg = prefix[i]
-        if arg == "-n" and i + 1 < len(prefix):
+        if arg in flags and i + 1 < len(prefix):
+            if integration and arg != "--maxschedchunk" and prefix[i + 1] == "0":
+                out.extend((arg, "0"))
             i += 2
             continue
-        if arg.startswith("-n") and len(arg) > 2:
+        if (arg.startswith("-n") and len(arg) > 2) or (
+            integration and arg.startswith(("--numprocesses=", "--maxschedchunk="))
+        ):
+            if integration and arg in ("-n0", "--numprocesses=0"):
+                out.append(arg)
             i += 1
             continue
         out.append(arg)
@@ -1110,11 +1120,7 @@ def _maybe_tune_xdist(
 
 
 def _clamp_integration_xdist(prefix: list[str], target_count: int) -> list[str]:
-    """Clamp multi-worker xdist flags (`-n`, `--numprocesses`) to `1` on small integration runs.
-
-    Preserves explicit `-n 0` / `--numprocesses=0` opt-outs and never strips xdist to serial,
-    so template-DB clone fixtures stay active on 1-2 file runs without spawning idle workers.
-    """
+    """Retain count-only clamping when no repository is available to measure file sizes."""
     if target_count > 2:
         return list(prefix)
 
@@ -1641,7 +1647,6 @@ class PythonMonorepoVerifyProvider:
             if vcfg.get(explicit_key):
                 return [str(a) for a in vcfg[explicit_key]]
             if vcfg.get("pytest_argv"):
-                # Preserve `-n` on integration too so xdist template-DB clone fixtures stay enabled!
                 return [str(a) for a in vcfg["pytest_argv"]]
             if lane in raw_lane_cmds:
                 return _strip_broad_pytest_paths(raw_lane_cmds[lane], broad_args)
@@ -1703,14 +1708,6 @@ class PythonMonorepoVerifyProvider:
                 fe_cmd = []
         else:
             fast_cmd = targeted_pytest(fast_prefix, plan.targeted_tests) if plan.targeted_tests else []
-            integ_cmd = (
-                [
-                    *_clamp_integration_xdist(integ_prefix, len(plan.targeted_integration_tests)),
-                    *plan.targeted_integration_tests,
-                ]
-                if plan.targeted_integration_tests
-                else []
-            )
             gov_cmd = (
                 targeted_pytest(gov_prefix, plan.targeted_governance_tests)
                 if plan.targeted_governance_tests
@@ -1731,17 +1728,23 @@ class PythonMonorepoVerifyProvider:
         nopg_cmd: list[str] = []
         split_reasons: list[str] = []
         if not plan.full_suite and eff.split_non_pg_integration and plan.targeted_integration_tests:
-            pg_integ_tests, nopg_integ_tests, integ_cmd, nopg_cmd, split_reasons = plan_integration_nopg_split(
+            pg_integ_tests, nopg_integ_tests, nopg_cmd, split_reasons = plan_integration_nopg_split(
                 repo=repo, commit_sha=commit_sha, targeted_integration_tests=plan.targeted_integration_tests,
                 markers=eff.pg_integration_markers,
                 test_roots=tuple(dict.fromkeys(("tests", *eff.legacy_test_roots, *layout.member_tests))),
                 pg_url_env=eff.pg_url_env,
                 migration_prefixes=(*eff.migration_prefixes, *eff.migration_extra_prefixes),
                 vcfg=vcfg, raw_lane_cmds=raw_lane_cmds, broad_args=broad_args, executor=executor,
-                fast_prefix=fast_prefix, integ_prefix=integ_prefix, default_integ_cmd=integ_cmd,
+                fast_prefix=fast_prefix, targeted_pytest=targeted_pytest,
                 strip_broad=_strip_broad_pytest_paths, docker_prefix=_docker_pytest_prefix,
-                targeted_pytest=targeted_pytest, clamp_integ_xdist=_clamp_integration_xdist,
             )
+        if not plan.full_suite:
+            integ_targets = plan.targeted_integration_tests if pg_integ_tests is None else pg_integ_tests
+            tuned = _maybe_tune_xdist(
+                integ_prefix, len(integ_targets), repo=repo, commit_sha=commit_sha,
+                targets=integ_targets, integration=True,
+            )
+            integ_cmd = [*tuned, *integ_targets] if integ_targets else []
 
         lane_cmds: dict[str, list[str]] = {
             "fast": fast_cmd,

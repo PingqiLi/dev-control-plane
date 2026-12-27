@@ -66,7 +66,7 @@ def _init_selector_repo(root: Path) -> tuple[Path, str]:
     return root, _git(root, "rev-parse", "HEAD")
 
 
-def test_p0_selector_preserves_integration_xdist_tiered_priority_and_lane_overrides(tmp_path: Path) -> None:
+def test_p0_selector_tunes_integration_xdist_and_preserves_tiered_priority_and_lane_overrides(tmp_path: Path) -> None:
     repo, sha = _init_selector_repo(tmp_path / "repo")
     spec = ProjectSpec(
         project_id="acme",
@@ -116,9 +116,8 @@ def test_p0_selector_preserves_integration_xdist_tiered_priority_and_lane_overri
     assert "tests/integration/research/test_aaa_hop_pg.py" not in integ.argv
     assert "tests/integration/research/test_aab_dedup_mirror_pg.py" not in integ.argv
     assert any(r.startswith("targeted_integration_tiers:") for r in rs.reasons)
-    # 2. Small (<=2) integration runs clamp `-n 2` -> `-n 1` (NEVER strip `-n` to serial!)
-    assert "-n" in integ.argv
-    assert integ.argv[integ.argv.index("-n") + 1] == "1"
+    # 2. Both targeted integration files fit the serial execution budget.
+    assert "-n" not in integ.argv
     # 3. Per-lane timeout & resource overrides applied cleanly
     assert integ.timeout_seconds == 900.0
     assert integ.cpus == "4.0"

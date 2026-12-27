@@ -215,9 +215,9 @@ def test_generic_monorepo_reverse_import_1hop_and_zero_acme_pollution(acme_monor
     assert order_cmds["integration"].pg_url_scheme == "postgresql"
     assert "alembic" not in order_cmds["integration"].input_paths
     assert "domains/orders/tests/integration/test_checkout_pg.py" in order_cmds["integration"].argv
-    # 3+ fast targets preserve `-n 4`; 1 integration target clamps `-n 4` -> `-n 1`!
+    # 3+ fast targets preserve `-n 4`; one small integration target runs serially.
     assert "-n" in order_cmds["fast"].argv and order_cmds["fast"].argv[order_cmds["fast"].argv.index("-n") + 1] == "4"
-    assert "-n" in order_cmds["integration"].argv and order_cmds["integration"].argv[order_cmds["integration"].argv.index("-n") + 1] == "1"
+    assert "-n" not in order_cmds["integration"].argv
 
     # 3. Generic `src/<pkg>/<subsys>` layout automatically discovers subsystem mirror without preset prefix
     assert _subsystem_tokens("src/acme/shipping/rates.py") == ("shipping",)

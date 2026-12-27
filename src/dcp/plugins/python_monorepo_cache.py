@@ -22,14 +22,25 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache, wraps
+from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
-from .python_test_inputs import _batch_read_git_blobs, _parse_static_import_call, analyze_test_cache_inputs
+from .python_test_inputs import (
+    _GitSnapshot,
+    _ModuleImport,
+    _batch_read_git_blobs,
+    _is_git_oid,
+    _list_repo_py_files,
+    _parse_static_import_call,
+    _resolve_git_oids,
+    analyze_test_cache_inputs,
+)
 
 _PROJECT_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 _GREP_CHUNK_SIZE = 48
@@ -187,7 +198,8 @@ def _cache_snapshot(maxsize: int):
 
         @wraps(inspect)
         def read(repo_path, commit_sha, *args, **kwargs):
-            if not repo_path or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit_sha or ""):
+            immutable = bool(commit_sha.roots) if isinstance(commit_sha, _GitSnapshot) else _is_git_oid(commit_sha)
+            if not repo_path or not immutable:
                 return inspect(repo_path, commit_sha, *args, **kwargs)
             try:
                 return cached(repo_path.resolve(), commit_sha, *args, **kwargs)
@@ -431,13 +443,21 @@ def inspect_workspace_source_graph(
     )
 
 
+@dataclass(frozen=True)
+class _SourceImports:
+    owners: frozenset[str]
+    has_dynamic: bool
+    modules: frozenset[_ModuleImport]
+
+
 def _ast_extract_source_imports(
     source_bytes: bytes,
     path: str,
     top_level_owners: Mapping[str, frozenset[str]],
     *,
     test_root_tops: frozenset[str] = frozenset({"tests"}),
-) -> tuple[set[str], bool] | None:
+    resolve_relative: bool = False,
+) -> _SourceImports | None:
     """Parse one candidate `.py` file and confirm imported owners and dynamic imports (None on syntax error)."""
     try:
         tree = ast.parse(source_bytes.decode("utf-8"), filename=path)
@@ -445,14 +465,17 @@ def _ast_extract_source_imports(
         return None
 
     found_owners: set[str] = set()
+    modules: set[_ModuleImport] = set()
     has_dynamic = False
 
-    def _record_dotted(dotted: str) -> None:
+    def _record_dotted(dotted: str, names: tuple[str, ...] = ()) -> None:
         nonlocal has_dynamic
         top = dotted.split(".", 1)[0]
         owners = top_level_owners.get(top)
         if owners:
             found_owners.update(owners)
+            if top in owners:
+                modules.add((dotted, names))
         elif top in test_root_tops:
             has_dynamic = True
 
@@ -461,21 +484,26 @@ def _ast_extract_source_imports(
             for alias in node.names:
                 _record_dotted(alias.name)
         elif isinstance(node, ast.ImportFrom):
-            if node.level == 0 and node.module:
-                _record_dotted(node.module)
+            module = node.module or ""
+            if node.level:
+                if not resolve_relative:
+                    continue  # The enclosing source directory is already covered.
+                package = ".".join(PurePosixPath(path).parent.parts)
+                try:
+                    module = resolve_name("." * node.level + module, package)
+                except (ImportError, ValueError):
+                    return None
+            _record_dotted(module, tuple(a.name for a in node.names))
         elif isinstance(node, ast.Call):
             func = node.func
             call_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
             if call_name in ("__import__", "import_module"):
                 parsed = _parse_static_import_call(node)
                 if parsed is not None:
-                    mod_name, fromlist = parsed
-                    _record_dotted(mod_name)
-                    for extra_name in fromlist:
-                        _record_dotted(f"{mod_name}.{extra_name}")
+                    _record_dotted(*parsed)
                 else:
                     has_dynamic = True
-    return found_owners, has_dynamic
+    return _SourceImports(frozenset(found_owners), has_dynamic, frozenset(modules))
 
 
 def _scan_dir_imported_owners(
@@ -485,7 +513,7 @@ def _scan_dir_imported_owners(
     graph: WorkspaceSourceGraph,
     *,
     owner_to_ignore: str,
-) -> tuple[frozenset[str], bool] | None:
+) -> _SourceImports | None:
     """Scan `source_dir` for static/dynamic imports of other owners (with AST verification on grep hits)."""
     return _scan_snapshot_dir(
         repo_path,
@@ -497,7 +525,6 @@ def _scan_dir_imported_owners(
     )
 
 
-@_cache_snapshot(maxsize=512)
 def _scan_snapshot_dir(
     repo_path: Path,
     commit_sha: str,
@@ -505,7 +532,21 @@ def _scan_snapshot_dir(
     packages: tuple[tuple[str, frozenset[str]], ...],
     test_root_tops: frozenset[str],
     owner_to_ignore: str,
-) -> tuple[frozenset[str], bool] | None:
+) -> _SourceImports | None:
+    snapshot = _resolve_git_oids(repo_path, commit_sha, (source_dir,))
+    return _scan_tree(repo_path, snapshot, source_dir, packages, test_root_tops, owner_to_ignore)
+
+
+@_cache_snapshot(maxsize=1024)
+def _scan_tree(
+    repo_path: Path,
+    snapshot: _GitSnapshot,
+    source_dir: str,
+    packages: tuple[tuple[str, frozenset[str]], ...],
+    test_root_tops: frozenset[str],
+    owner_to_ignore: str,
+) -> _SourceImports | None:
+    commit_sha = snapshot.commit_sha
     top_level_owners = dict(packages)
     candidate_pkgs = sorted(
         {
@@ -528,30 +569,21 @@ def _scan_snapshot_dir(
         r"|(^|[:;])[[:space:]]*(from|import)([^A-Za-z0-9_#][^#]*)?\\[[:space:]]*$"
     )
 
-    matched_files: set[str] = set()
-    for pat in patterns:
-        git_res = _run_git_raw(
-            repo_path,
-            ["grep", "-l", "-z", "-E", pat, commit_sha, "--", source_dir],
-        )
-        if git_res is None:
-            return None
-        rc, stdout = git_res
-        if rc == 1:
-            continue  # Clean no-match.
-        if rc != 0:
-            return None
-        for entry in stdout.decode("utf-8", errors="surrogateescape").split("\0")[:-1]:
-            if ":" in entry:
-                rel = entry.split(":", 1)[1]
-                if rel.endswith(".py"):
-                    matched_files.add(rel)
-
-    if not matched_files:
-        return frozenset(), False
-
+    # Multiple -e expressions are ORed in one walk of the source tree.
+    expressions = [arg for pattern in patterns for arg in ("-e", pattern)]
+    git_res = _run_git_raw(
+        repo_path, ["grep", "-l", "-z", "-E", *expressions, commit_sha, "--", source_dir],
+    )
+    if git_res is None or git_res[0] not in (0, 1):
+        return None
+    matched_files = {
+        entry.split(":", 1)[1]
+        for entry in git_res[1].decode("utf-8", errors="surrogateescape").split("\0")
+        if ":" in entry and entry.endswith(".py")
+    }
     blobs = _batch_read_git_blobs(repo_path, commit_sha, sorted(matched_files))
     found_owners: set[str] = set()
+    modules: set[_ModuleImport] = set()
     has_dynamic = False
     for rel in sorted(matched_files):
         raw = blobs.get(rel)
@@ -562,12 +594,89 @@ def _scan_snapshot_dir(
         )
         if extracted is None:
             return None
-        owners, dyn = extracted
-        found_owners.update(o for o in owners if o != owner_to_ignore)
-        if dyn:
-            has_dynamic = True
+        found_owners.update(extracted.owners)
+        modules.update(extracted.modules)
+        has_dynamic |= extracted.has_dynamic
 
-    return frozenset(found_owners), has_dynamic
+    found_owners.discard(owner_to_ignore)
+    return _SourceImports(frozenset(found_owners), has_dynamic, frozenset(modules))
+
+
+def _extra_module_paths(request: _ModuleImport, files: frozenset[str]) -> set[str] | None:
+    """Follow Python's package-before-module lookup for an exact repo-root import."""
+    base, names = request
+    prefix = base.replace(".", "/")
+    paths: set[str] = set()
+
+    def lookup(module: str) -> bool:
+        # Disjoint merge checks the *old* input set. Include absent initializers
+        # and module names that could later shadow a file or namespace package.
+        parts = module.split("/")
+        for index in range(1, len(parts) + 1):
+            stem = "/".join(parts[:index])
+            init = f"{stem}/__init__.py"
+            paths.add(init)
+            if init not in files:
+                paths.add(f"{stem}.py")
+                if index < len(parts) and f"{stem}.py" in files:
+                    return False
+        return f"{module}.py" in files or f"{module}/__init__.py" in files
+
+    concrete = lookup(prefix) and "." in base
+    is_file = f"{prefix}.py" in files and f"{prefix}/__init__.py" not in files
+    if is_file or not names:
+        # A from-list on a plain module binds attributes, not child modules.
+        return paths if concrete else None
+    for name in names:
+        if name == "*":
+            return None
+        child = f"{prefix}/{name.replace('.', '/')}"
+        if not lookup(child) and not concrete:
+            return None
+    return paths
+
+
+@_cache_snapshot(maxsize=2048)
+def _scan_extra_file(
+    repo_path: Path,
+    snapshot: _GitSnapshot,
+    path: str,
+    packages: tuple[tuple[str, frozenset[str]], ...],
+    test_root_tops: frozenset[str],
+) -> _SourceImports | None:
+    raw = _batch_read_git_blobs(repo_path, snapshot.commit_sha, (path,)).get(path)
+    if raw is None:
+        return None
+    return _ast_extract_source_imports(
+        raw, path, dict(packages), test_root_tops=test_root_tops, resolve_relative=True,
+    )
+
+
+def _trace_extra_module(
+    repo_path: Path,
+    commit_sha: str,
+    request: _ModuleImport,
+    visited: set[str],
+    packages: tuple[tuple[str, frozenset[str]], ...],
+    test_root_tops: frozenset[str],
+) -> _SourceImports | None:
+    """Only publish exact paths once all newly reached files have been inspected."""
+    top = request[0].split(".", 1)[0]
+    files = _list_repo_py_files(repo_path, commit_sha, (top,))
+    paths = _extra_module_paths(request, files)
+    if not paths:
+        return None
+    snapshot = _resolve_git_oids(repo_path, commit_sha, (top,))
+    owners: set[str] = set()
+    modules: set[_ModuleImport] = set()
+    for path in sorted((paths & files) - visited):
+        scan = _scan_extra_file(repo_path, snapshot, path, packages, test_root_tops)
+        if scan is None or scan.has_dynamic:
+            return scan
+        owners.update(scan.owners)
+        modules.update(scan.modules)
+    visited.update(paths)
+    return _SourceImports(frozenset(owners), False, frozenset(modules))
 
 
 def _owner_for_path(path: str, graph: WorkspaceSourceGraph) -> str | None:
@@ -683,7 +792,7 @@ def compute_targeted_lane_inputs(
 
     all_owners = set(graph.python_members) | set(graph.legacy_non_member_src_roots)
     seed_owners: set[str] = set()
-    extra_repo_inputs: set[str] = set()
+    test_extras: set[str] = set()
     unresolved_non_stdlib = False
     for mod in analysis.imported_modules:
         top = mod.split(".", 1)[0]
@@ -693,7 +802,7 @@ def compute_targeted_lane_inputs(
                 if owner in all_owners:
                     seed_owners.add(owner)
                 else:
-                    extra_repo_inputs.add(owner)
+                    test_extras.add(owner)
         elif top not in sys.stdlib_module_names:
             unresolved_non_stdlib = True
 
@@ -733,6 +842,30 @@ def compute_targeted_lane_inputs(
                     if owner is not None:
                         seed_owners.add(owner)
 
+    pending = list(seed_owners)
+    exact: deque[_ModuleImport] = deque()
+    scanned: set[str] = set()
+    reached: dict[str, set[str]] = {}
+    packages = tuple(graph.top_level_owners.items())
+
+    def enqueue(owners: set[str] | frozenset[str], modules: frozenset[_ModuleImport]) -> None:
+        # Legacy repositories retain their whole-root policy. In workspaces
+        # only repo-root packages qualify; members and root .py files stay whole.
+        precise: set[str] = set()
+        if graph.python_members:
+            for request in modules:
+                base, names = request
+                top = base.split(".", 1)[0]
+                if top in owners and top not in all_owners and top not in scanned:
+                    if base == top and not names:
+                        pending.append(top)
+                    else:
+                        exact.append(request)
+                    precise.add(top)
+        pending.extend(owners - precise - scanned)
+
+    enqueue(test_extras, analysis.import_requests)
+    extra_repo_inputs: set[str] = set()
     for scan_dir in extra_scan_dirs:
         clean_dir = scan_dir.strip("/")
         if not clean_dir:
@@ -740,18 +873,25 @@ def compute_targeted_lane_inputs(
         scan = _scan_dir_imported_owners(repo_path, commit_sha, clean_dir, graph, owner_to_ignore="")
         if scan is None:
             return ()
-        found_owners, has_dyn = scan
-        if has_dyn:
-            dynamic_fallback = True
-        for owner in found_owners:
-            if owner in all_owners:
-                seed_owners.add(owner)
-            else:
-                extra_repo_inputs.add(owner)
+        dynamic_fallback |= scan.has_dynamic
+        enqueue(scan.owners, scan.modules)
 
-    pending = list(seed_owners | extra_repo_inputs)
-    scanned: set[str] = set()
-    while pending:
+    while pending or exact:
+        if not pending:
+            request = exact.popleft()
+            top = request[0].split(".", 1)[0]
+            if top in scanned:
+                continue
+            scan = _trace_extra_module(
+                repo_path, commit_sha, request, reached.setdefault(top, set()), packages, graph.test_root_tops,
+            )
+            if scan is None or scan.has_dynamic:
+                dynamic_fallback |= scan is not None and scan.has_dynamic
+                pending.append(top)
+            else:
+                enqueue(scan.owners, scan.modules)
+            continue
+
         item = pending.pop()
         if item in scanned:
             continue
@@ -784,15 +924,12 @@ def compute_targeted_lane_inputs(
         scan = _scan_dir_imported_owners(repo_path, commit_sha, scan_dir, graph, owner_to_ignore=item)
         if scan is None:
             return ()
-        found_owners, has_dyn = scan
-        if has_dyn:
-            dynamic_fallback = True
-        for other in found_owners:
-            if other not in all_owners:
-                extra_repo_inputs.add(other)
-            if other not in scanned:
-                pending.append(other)
+        dynamic_fallback |= scan.has_dynamic
+        enqueue(scan.owners, scan.modules)
 
+    for top, paths in reached.items():
+        if top not in scanned:
+            extra_repo_inputs.update(paths)
     if dynamic_fallback:
         if not _manifests_healthy(graph):
             return ()
