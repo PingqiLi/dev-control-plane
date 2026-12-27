@@ -1294,10 +1294,10 @@ def _execute_operation(
                         return "failed", {"delivered": False}, "stale_pre_land_snapshot"
                     observations["pre_land_degraded_reason"] = report["infra_reason"]
 
-        v = None
+        v = planning = None
         if not use_skip_ci:
             try:
-                v = finish_verification(app, proj.spec, plugin, op, cancel_event, prefix)
+                v, planning = finish_verification(app, proj.spec, plugin, op, cancel_event, prefix)
             except VerificationSkipped as exc:
                 return "failed", {"delivered": False, "verification": {"status": "skipped", "reason": str(exc)}}, "ci_unsatisfied"
             if cancel_event.is_set():
@@ -1397,7 +1397,7 @@ def _execute_operation(
 
         with merge_preview.checked_window(app, proj.spec, plugin, op, cancel_event, observations,
                                           _branch_merge_lock, merge_target_branch, verify_repo_path,
-                                          decision.merge["strategy"], ci) as stop:
+                                          decision.merge["strategy"], ci, candidate=(v, planning)) as stop:
             if stop:
                 return stop
             proof = observations.get("merge_preview")

@@ -77,8 +77,8 @@ def test_missing_or_stale_catalog_evidence_stops_before_cas(tmp_path, monkeypatc
     checked_window = worker.merge_preview.checked_window
 
     @contextmanager
-    def damaged_window(app, spec, plugin, op, cancel, observations, *args):
-        with checked_window(app, spec, plugin, op, cancel, observations, *args) as stop:
+    def damaged_window(app, spec, plugin, op, cancel, observations, *args, **kwargs):
+        with checked_window(app, spec, plugin, op, cancel, observations, *args, **kwargs) as stop:
             assert stop is None
             if missing == "proof":
                 observations.pop("merge_preview")

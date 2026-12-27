@@ -214,7 +214,7 @@ def try_plan(app, spec, plan, cancel, *, operation_id=None, mode="targeted", all
     return None
 
 
-def try_candidate(app, spec, plugin, op, cancel):
+def try_candidate(app, spec, plugin, op, cancel, *, planning=None):
     """Return None to keep ordinary local delivery. Never send the operation or its claim."""
     payload = op.payload
     if (not payload.get("task_id") or payload.get("mode", "targeted") != "targeted"
@@ -224,7 +224,8 @@ def try_candidate(app, spec, plugin, op, cancel):
         return None
     plan = app.verifier.build_run_spec(
         spec, plugin, aggregate_key=op.aggregate_key, commit_sha=payload["commit_sha"],
-        changed_files=tuple(payload.get("changed_files", ())), mode="targeted",
+        changed_files=tuple(payload.get("changed_files", ())), mode="targeted", planning=planning,
     )
     return try_plan(app, spec, plan, cancel, operation_id=op.operation_id,
-                    allow_reuse=bool(payload.get("allow_reuse", True)), task_id=payload["task_id"])
+                    base_sha=payload.get("authoritative_base_sha"), task_id=payload["task_id"],
+                    allow_reuse=bool(payload.get("allow_reuse", True)))

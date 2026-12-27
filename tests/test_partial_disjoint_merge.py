@@ -128,10 +128,12 @@ def test_only_light_partial_recheck_bypasses_busy_queue(monkeypatch, heavy):
     def preview(app, spec, op, pr, observations, **kwargs):
         observations["merge_preview"] = dict(base_sha=base, tree_oid=base, candidate_tree_oid="head")
 
-    def evaluate(app, spec, plugin, op, proof):
+    def evaluate(app, spec, plugin, op, proof, candidate):
         options = heavy if op.payload["task_id"] == "heavy" else {"timeout_seconds": 300}
         cmd = CheckCommand("governance", ("true",), **options)
-        return False, {"fast": (StepResult("fast", ("true",), 0, 1), "digest", base)}, [cmd]
+        return merge_preview._Checks(
+            steps={"fast": (StepResult("fast", ("true",), 0, 1), "digest", base)}, overlap=(cmd,),
+        )
 
     def recheck(app, spec, plugin, op, cancel, proof, *, preverified_steps):
         nonlocal base

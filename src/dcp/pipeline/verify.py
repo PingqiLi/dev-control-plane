@@ -29,10 +29,7 @@ from ..core.db import LANE_CACHE_TTL_SECONDS, StateDB
 from ..core.errors import ConflictError, ValidationError
 from ..core.projects import ProjectSpec
 from ..core.schema import canonical_text, loads_strict_json, sha256_json
-from ..core.test_failures import (
-    active_failure_boost, ingest_verification_result, load_open_failure_files, load_step_event_payloads,
-)
-from ..core.test_timings import active_file_timings, active_lane_history, load_file_timings
+from ..core.test_failures import ingest_verification_result, load_step_event_payloads
 from ..executors import DockerHostExecutor, GitHubActionsExecutor, LocalSandboxExecutor, WorkspaceManager
 from ..plugins.protocol import ProjectPlugin
 from .checkpoint_resume import (
@@ -42,9 +39,8 @@ from .checkpoint_resume import (
     settle_maintenance_interrupted_run,
 )
 from .targeted_rerun import apply_targeted_nodeids_to_run_spec
-from .verification_reuse import (
-    build_lane_callback, ci_rows, clean_interruption, previous_targeted_lanes, record_lane, resolve_preverified_steps,
-)
+from .verification_planning import PlanningSnapshot
+from .verification_reuse import build_lane_callback, ci_rows, clean_interruption, record_lane, resolve_preverified_steps
 from .verification_summary import pack_summary, unpack_summary
 from .verify_dispatch import dispatch_run_spec
 
@@ -191,23 +187,15 @@ class VerificationService:
         mode: str = "targeted",
         targeted_nodeids: tuple[str, ...] = (),
         targeted_lane: str | None = None,
+        planning: PlanningSnapshot | None = None,
     ) -> RunSpec:
         """Build and fully resolve the canonical `RunSpec` for a project (shared by worker & Pull Runner)."""
         is_targeted_rerun = bool(targeted_nodeids) or mode == "targeted_rerun"
         if is_targeted_rerun and not targeted_nodeids:
             raise ValidationError("targeted_rerun mode requires non-empty targeted_nodeids")
         plugin_mode = "full" if is_targeted_rerun else ("targeted" if mode == "precheck" else mode)
-        with self.db.read() as conn:
-            timings = {
-                family: load_file_timings(conn, spec.project_id, lane_family=family, exclude_commit_sha=commit_sha)
-                for family in ("fast", "integration")
-            }
-            boost = load_open_failure_files(conn, spec.project_id)
-        history = previous_targeted_lanes(self.db, spec.project_id, aggregate_key) if plugin_mode == "targeted" else ()
-        history_token = active_lane_history.set(history)
-        timing_token = active_file_timings.set(timings)
-        boost_token = active_failure_boost.set(boost)
-        try:
+        planning = planning or PlanningSnapshot()
+        with planning.activate(self.db, spec.project_id, commit_sha, aggregate_key, plugin_mode):
             raw_spec = plugin.verify.build_run_spec(
                 spec,
                 aggregate_key=aggregate_key,
@@ -216,10 +204,6 @@ class VerificationService:
                 source_repo_path=source_repo_path,
                 mode=plugin_mode,
             )
-        finally:
-            active_failure_boost.reset(boost_token)
-            active_file_timings.reset(timing_token)
-            active_lane_history.reset(history_token)
         if is_targeted_rerun:
             raw_spec = apply_targeted_nodeids_to_run_spec(raw_spec, targeted_nodeids, targeted_lane=targeted_lane)
         elif mode == "precheck":
@@ -228,7 +212,8 @@ class VerificationService:
                 raw_spec, commands=commands,
                 reasons=("mode:precheck", *(f"selected:{cmd.name}" for cmd in commands)),
             )
-        return self.resolve_run_spec(spec, raw_spec)
+        planning.plan = self.resolve_run_spec(spec, raw_spec)
+        return planning.plan
 
     def start_review_checks(self, spec, plugin, *, aggregate_key, commit_sha, changed_files,
                             mode, names, base, allow_reuse, cancel_event):
@@ -266,6 +251,7 @@ class VerificationService:
         integration_tree_sha: str | None = None,
         targeted_nodeids: tuple[str, ...] = (),
         targeted_lane: str | None = None,
+        planning: PlanningSnapshot | None = None,
         now: float | None = None,
     ) -> VerificationResult:
         run_spec = self.build_run_spec(
@@ -277,7 +263,7 @@ class VerificationService:
             source_repo_path=source_repo_path,
             mode=mode,
             targeted_nodeids=targeted_nodeids,
-            targeted_lane=targeted_lane,
+            targeted_lane=targeted_lane, planning=planning,
         )
         return self.execute_spec(
             spec,
@@ -1172,9 +1158,11 @@ class VerificationService:
         row = self._latest_ci_row(project_id, commit_sha=commit_sha, aggregate_key=aggregate_key)
         return self._read_result(row) if row else None
 
-    def latest_for_commit(self, project_id: str, commit_sha: str) -> VerificationResult | None:
-        """Return most recent verification run for `commit_sha` across any aggregate_key."""
-        row = self._latest_ci_row(project_id, commit_sha=commit_sha)
+    def latest_for_commit(
+        self, project_id: str, commit_sha: str, *, plan_digest: str | None = None,
+    ) -> VerificationResult | None:
+        """Return the latest authoritative attempt across aggregates, optionally bound to a plan."""
+        row = self._latest_ci_row(project_id, commit_sha=commit_sha, plan_digest=plan_digest)
         return self._read_result(row) if row else None
 
     def _read_result(self, row: sqlite3.Row) -> VerificationResult:

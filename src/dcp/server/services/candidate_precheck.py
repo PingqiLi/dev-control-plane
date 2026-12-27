@@ -4,6 +4,7 @@ from __future__ import annotations
 import shlex
 
 from ...core.verify_policy import VerificationSkipped
+from ...pipeline.verification_planning import PlanningSnapshot
 from ...pipeline.verify_dispatch import operation_outcome
 from .elastic_candidate import try_candidate
 
@@ -55,15 +56,18 @@ def before_review(app, spec, plugin, op, cancel, observations):
 
 def finish_verification(app, spec, plugin, op, cancel, prefix):
     payload = op.payload
+    planning = PlanningSnapshot()
     with app.lifecycle.cancellation(cancel):
         if prefix is None:
-            remote = try_candidate(app, spec, plugin, op, cancel)
+            remote = try_candidate(app, spec, plugin, op, cancel, planning=planning)
             if remote is not None:
-                return remote
-        return app.verifier.run_for_project(
+                return remote, planning
+        result = app.verifier.run_for_project(
             spec, plugin, aggregate_key=op.aggregate_key, commit_sha=payload["commit_sha"],
             changed_files=tuple(payload.get("changed_files", ())),
             mode="full" if payload.get("mode") == "full" else "targeted",
             allow_reuse=bool(payload.get("allow_reuse", True)), cancel_event=cancel, operation_id=op.operation_id,
+            planning=planning, base_sha=payload.get("authoritative_base_sha"),
             **({"review_prefix": prefix, "base": payload["authoritative_base_sha"]} if prefix else {}),
         )
+        return result, planning
