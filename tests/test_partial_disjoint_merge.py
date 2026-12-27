@@ -128,7 +128,7 @@ def test_only_light_partial_recheck_bypasses_busy_queue(monkeypatch, heavy):
     def preview(app, spec, op, pr, observations, **kwargs):
         observations["merge_preview"] = dict(base_sha=base, tree_oid=base, candidate_tree_oid="head")
 
-    def evaluate(app, spec, plugin, op, proof, candidate):
+    def evaluate(app, spec, plugin, op, proof, candidate, previous):
         options = heavy if op.payload["task_id"] == "heavy" else {"timeout_seconds": 300}
         cmd = CheckCommand("governance", ("true",), **options)
         return merge_preview._Checks(

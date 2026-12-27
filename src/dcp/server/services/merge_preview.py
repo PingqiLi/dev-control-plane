@@ -231,23 +231,35 @@ def _path_overlaps_input(changed_path: str, input_path: str) -> bool:
 
 
 @dataclass(frozen=True)
+class _PassedTree:
+    """Private to one checked_window invocation. Never accept it from the operation payload."""
+    base: str
+    tree: str
+    plan: RunSpec
+    run_id: str
+
+
+@dataclass
 class _Checks:
     complete: bool = False
     steps: dict[str, tuple[StepResult, str, str]] = field(default_factory=dict)
     overlap: tuple[CheckCommand, ...] = ()
     integration: tuple[str, RunSpec] | None = None
     failure: tuple | None = None
+    passed_tree: _PassedTree | None = None
 
-    def run(self, app, spec, plugin, op, cancel, proof):
+    def run(self, app, spec, plugin, op, cancel, proof, *, retain=False):
         if self.failure or self.complete:
             return self.failure
         kwargs = {"preverified_steps": self.steps} if self.steps else {}
         if self.integration:
             kwargs["integration"] = self.integration
+        if retain:
+            kwargs["checks"] = self
         return _run_integration_check(app, spec, plugin, op, cancel, proof, **kwargs)
 
 
-def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None):
+def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None, previous=None):
     """Match the actual candidate run to coverage selected on the projected tree."""
     integration = None
 
@@ -303,9 +315,28 @@ def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None):
         return _reject("candidate_not_passed")
     if candidate_result.evidence_cas_sha256 and not app.db.cas.exists(candidate_result.evidence_cas_sha256):
         return _reject("missing_candidate_evidence")
-    passed_steps = {step.name: step for step in candidate_result.steps if step.passed}
-    if len(passed_steps) != len(candidate_result.steps):
-        return _reject("candidate_not_passed")
+    # A successful integration that lost the final base race already covered
+    # earlier global triggers. Revalidate its immutable evidence before comparing
+    # the new base AND the new projected tree against that exact pair.
+    source_plan, source_result = candidate_plan, candidate_result
+    if previous:
+        prior = previous.plan
+        try:
+            latest = verifier.latest_for_commit(
+                spec.project_id, commit_sha=prior.commit_sha, plan_digest=prior.plan_digest,
+            )
+        except Exception:
+            return _reject("integration_lookup_error")
+        if (not latest or latest.status != "passed" or latest.run_id != previous.run_id
+                or latest.commit_sha != prior.commit_sha or latest.aggregate_key != op.aggregate_key
+                or not latest.evidence_cas_sha256 or not app.db.cas.exists(latest.evidence_cas_sha256)):
+            return _reject("integration_evidence_unavailable")
+        source_plan, source_result = prior, latest
+        auth_base, cand_tree = previous.base, previous.tree
+        proof["previous_integration_run_id"] = latest.run_id
+    passed_steps = {step.name: step for step in source_result.steps if step.passed and not step.stop_reason}
+    if len(passed_steps) != len(source_result.steps):
+        return _reject("incomplete_source")
 
     try:
         tree_diff = _git_diff_tree_paths(repo, cand_tree, tree)
@@ -320,7 +351,7 @@ def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None):
             return _reject(f"global_trigger:{path}")
 
     try:
-        integration = _integration_plan(app, spec, plugin, op, proof, planning=snapshot.for_projection(candidate_result))
+        integration = _integration_plan(app, spec, plugin, op, proof, planning=snapshot.for_projection(source_result))
     except VerificationSkipped as exc:
         return _Checks(failure=_stop(payload, base, "integration_check_unavailable", str(exc)))
     commit, plan = integration
@@ -328,9 +359,10 @@ def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None):
         return _reject("unsupported_plan")
     # Compare every plan-wide execution setting using the canonical digest.
     # The commit and individual commands are checked separately.
-    if replace(plan, commit_sha=head, commands=candidate_plan.commands).plan_digest != candidate_digest:
+    comparable = replace(plan, commit_sha=source_plan.commit_sha, commands=source_plan.commands)
+    if comparable.plan_digest != source_plan.plan_digest:
         return _reject("environment_changed")
-    original = {cmd.name: cmd for cmd in candidate_plan.commands}
+    original = {cmd.name: cmd for cmd in source_plan.commands}
     preverified_steps, overlap = {}, []
     for cmd in plan.commands:
         step, digest = passed_steps.get(cmd.name), cmd.cmd_digest
@@ -348,7 +380,7 @@ def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None):
         elif any(_path_overlaps_input(path, inp) for path in main_changed for inp in cmd.input_paths):
             reason = "overlap"
         else:
-            preverified_steps[cmd.name] = (step, digest, candidate_result.run_id)
+            preverified_steps[cmd.name] = (step, digest, source_result.run_id)
             continue
         if not overlap:
             first_reason = f"{reason}:{cmd.name}"
@@ -362,7 +394,7 @@ def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None):
             disjoint_reason=f"partial_disjoint:overlap={','.join(names)}",
             disjoint_reused_lanes=sorted(preverified_steps),
             disjoint_overlap_lanes=names,
-            reused_from_run_id=candidate_result.run_id,
+            reused_from_run_id=source_result.run_id,
             disjoint_base_files_count=len(main_changed),
         )
         return _Checks(steps=preverified_steps, overlap=tuple(overlap), integration=integration)
@@ -370,10 +402,10 @@ def _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate=None):
     proof.update(
         basis="disjoint_merge",
         disjoint_reason="disjoint_ok",
-        reused_from_run_id=candidate_result.run_id,
+        reused_from_run_id=source_result.run_id,
         verification_mode=mode,
         verification_status="passed",
-        plan_digest=candidate_digest,
+        plan_digest=source_plan.plan_digest,
         disjoint_base_files_count=len(main_changed),
     )
     return _Checks(complete=True)
@@ -393,10 +425,10 @@ def _try_fast_proof(app, spec, plugin, op, proof, skip_ci) -> bool:
     return False
 
 
-def _evaluate_preview(app, spec, plugin, op, proof, skip_ci, candidate=None):
+def _evaluate_preview(app, spec, plugin, op, proof, skip_ci, candidate=None, previous=None):
     if _try_fast_proof(app, spec, plugin, op, proof, skip_ci):
         return _Checks(complete=True)
-    return _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate)
+    return _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate, previous)
 
 
 def _integration_plan(app, spec, plugin, op, proof, *, planning=None):
@@ -418,7 +450,7 @@ def _integration_plan(app, spec, plugin, op, proof, *, planning=None):
     )
 
 
-def _run_integration_check(app, spec, plugin, op, cancel, proof, *, preverified_steps=None, integration=None):
+def _run_integration_check(app, spec, plugin, op, cancel, proof, *, preverified_steps=None, integration=None, checks=None):
     """Verify the same integration plan that established lane eligibility."""
     payload = op.payload
     base, tree = proof["base_sha"], proof["tree_oid"]
@@ -450,6 +482,8 @@ def _run_integration_check(app, spec, plugin, op, cancel, proof, *, preverified_
         _, receipt, _ = _stop(payload, base, "integration_check_failed", error,
                                app=app, spec=spec, verification=result.to_dict())
         return ("failed" if state == "succeeded" else state, receipt, error or "integration commit mismatch")
+    if checks is not None and options["allow_reuse"]:
+        checks.passed_tree = _PassedTree(base, tree, plan, result.run_id)
     return None
 
 
@@ -541,6 +575,7 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
     key = (op.project_id, branch)
     live = None
     attempts_remaining = 3
+    previous = None
 
     while attempts_remaining > 0:
         if cancel.is_set():
@@ -586,7 +621,7 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
 
         # Tree discovery and command selection can be expensive. Keep both
         # outside the finalizer queue and fence this preview again before CAS.
-        checks = _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate)
+        checks = _evaluate_disjoint_merge(app, spec, plugin, op, proof, candidate, previous)
         if checks.failure:
             yield checks.failure
             return
@@ -610,10 +645,10 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                     proof = observations["merge_preview"]
                     proof_sig = (proof.get("base_sha"), proof.get("tree_oid"))
                     if proof is not checked_proof or proof_sig != checked_sig:
-                        checks = _evaluate_preview(app, spec, plugin, op, proof, ci.use_skip_ci, candidate)
+                        checks = _evaluate_preview(app, spec, plugin, op, proof, ci.use_skip_ci, candidate, previous)
                         checked_proof = proof
                         checked_sig = proof_sig
-                failure = checks.run(app, spec, plugin, op, cancel, proof)
+                failure = checks.run(app, spec, plugin, op, cancel, proof, retain=candidate is not None)
                 if failure:
                     yield failure
                     return
@@ -632,6 +667,8 @@ def checked_window(app, spec, plugin, op, cancel, observations, lock, branch, re
                             yield stop
                             return
                         if retry:
+                            if checks.passed_tree:
+                                previous = checks.passed_tree
                             attempts_remaining -= 1
                             if lightweight:
                                 break  # Reclassify against the new base before choosing a queue.
