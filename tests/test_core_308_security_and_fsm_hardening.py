@@ -438,12 +438,12 @@ def test_m1_worker_catalog_diff_uses_git_dash_c_and_handles_timeout(tmp_path: Pa
     assert outcome_real == "failed"
     assert "catalog governance reason required" in (err_real or "")
 
-    # 2. TimeoutExpired on `git -C ... diff --name-only` with timeout=30 returns a clean failed result
+    # 2. TimeoutExpired on `git -C ... diff --quiet` with timeout=30 returns a clean failed result
     captured_cmds: list[tuple[list[str], object]] = []
     real_run = subprocess.run
 
     def spying_run(cmd, *args, **kwargs):
-        if isinstance(cmd, list) and "diff" in cmd and "--name-only" in cmd:
+        if isinstance(cmd, list) and "diff" in cmd and "--quiet" in cmd:
             captured_cmds.append((cmd, kwargs.get("timeout")))
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
         return real_run(cmd, *args, **kwargs)
@@ -453,7 +453,10 @@ def test_m1_worker_catalog_diff_uses_git_dash_c_and_handles_timeout(tmp_path: Pa
     assert outcome == "failed"
     assert "timed out" in (err or "")
     base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "main"], check=True, capture_output=True, text=True).stdout.strip()
-    assert captured_cmds == [(["git", "-C", str(repo), "diff", "--name-only", f"{base_sha}..{head}"], 30)]
+    assert captured_cmds == [([
+        "git", "-C", str(repo), "diff", "--quiet", "--no-renames", "--ignore-submodules=none",
+        base_sha, head, "--", ":(literal)catalog.json",
+    ], 30)]
 
 
 # --- M-2: ReviewedTask.apply_pass needs_signoff is atomic with check_rework_snapshot ---

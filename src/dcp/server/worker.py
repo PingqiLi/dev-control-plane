@@ -1401,22 +1401,15 @@ def _execute_operation(
             if stop:
                 return stop
             proof = observations.get("merge_preview")
-            # Mechanical TOCTOU re-check for protected catalog governance lands before mutating target branch.
-            # Always recompute authoritative changed files from Git when a protected catalog is configured (fail-closed!).
+            # Recheck the protected path under the branch lock, independently of submitted paths.
             gov_att = payload.get("catalog_governance") if isinstance(payload.get("catalog_governance"), dict) else None
             cat_cfg = proj.spec.config.get("goal_catalog")
-            cat_relpath = (
-                str(cat_cfg.get("repo_relpath") or "").strip().lstrip("/")
-                if isinstance(cat_cfg, dict)
-                else ""
-            )
-            require_explicit_cat = bool(isinstance(cat_cfg, dict) and cat_cfg.get("require_explicit_catalog_accept", False))
-            cat_repo_str = str(
-                (cat_cfg.get("repo_path") if isinstance(cat_cfg, dict) else None)
-                or (proj.spec.config.get("verify") or {}).get("repo_path")
-                or ""
-            ).strip()
-            effective_changed = set(changed)
+            if not isinstance(cat_cfg, dict):
+                cat_cfg = {}
+            cat_relpath = str(cat_cfg.get("repo_relpath") or "").strip().lstrip("/")
+            require_explicit_cat = bool(cat_cfg.get("require_explicit_catalog_accept", False))
+            cat_repo_str = str(cat_cfg.get("repo_path") or verify_repo_path).strip()
+            catalog_changed = False
             live_base_for_cat: str | None = None
             if cat_relpath and require_explicit_cat:
                 if not cat_repo_str or not Path(cat_repo_str).exists():
@@ -1427,22 +1420,15 @@ def _execute_operation(
                     err_msg = f"catalog governance check failed: unable to resolve target branch head for protected '{cat_relpath}'"
                     return "failed", {"delivered": False, "error": err_msg}, err_msg
                 try:
-                    diff_proc = subprocess.run(
-                        ["git", "-C", cat_repo_str, "diff", "--name-only", f"{live_base_for_cat}..{head}"],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=30,
+                    catalog_changed = path_delivery.protected_catalog_changed(
+                        cat_repo_str, cat_relpath, live_base_for_cat, head,
+                        task_id=task_id, proof=proof, strategy=decision.merge["strategy"],
                     )
-                except subprocess.TimeoutExpired:
-                    err_msg = f"catalog governance check failed: git diff timed out for protected '{cat_relpath}'"
+                except ValidationError as exc:
+                    err_msg = f"catalog governance check failed: {exc} for protected '{cat_relpath}'"
                     return "failed", {"delivered": False, "error": err_msg}, err_msg
-                if diff_proc.returncode != 0:
-                    err_msg = f"catalog governance check failed: unable to compute git diff for protected '{cat_relpath}'"
-                    return "failed", {"delivered": False, "error": err_msg}, err_msg
-                effective_changed = {line.strip().lstrip("/") for line in diff_proc.stdout.splitlines() if line.strip()}
             live_gov_diff: dict[str, Any] | None = None
-            if gov_att is not None or (cat_relpath and cat_relpath in effective_changed and require_explicit_cat):
+            if gov_att is not None or catalog_changed:
                 if task_id:
                     err_msg = "self-grading blocked: catalog governance land cannot carry task_id"
                     return "failed", {"delivered": False, "error": err_msg}, err_msg

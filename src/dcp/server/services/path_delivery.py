@@ -1,10 +1,12 @@
 """Authorize task delivery from server Git evidence and resume a suspended operation."""
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 import time
 
-from ...core.errors import ConflictError, DetailedConflictError, StaleClaimError
+from ...core.errors import ConflictError, DetailedConflictError, StaleClaimError, ValidationError
 from ...core.policy import resolve_path_mode
+from ...core.schema import check_git_sha
 from ...core.tasks.path_scope import find_paths_outside_owned, path_capabilities, resolve_path_scope_policy
 from ...core.tasks.models import get_task_spec_rev
 from ...pipeline.merge import GitRefMissing, candidate_delivery_path_changes, projected_pr_tree, task_delivery_path_changes
@@ -107,6 +109,32 @@ def prepare(app, spec, plugin, op, task):
             raise Deferred(record)
     validate(app, spec, op, paths, added)
     return op
+
+
+def protected_catalog_changed(repo, path, base, head, *, task_id, proof, strategy):
+    """Compare the protected path to the checked result while the branch lock is held."""
+    # A task head may predate independent catalog edits on the target branch.
+    # Unbound governance has no preview and is checked directly against its head.
+    result = head
+    if task_id:
+        if (not isinstance(proof, dict) or not proof.get("basis") or proof.get("base_sha") != base
+                or proof.get("commit_sha") != head or proof.get("strategy") != strategy):
+            raise ValidationError("missing or stale merge preview")
+        result = proof.get("tree_oid")
+    check_git_sha(result, "catalog diff result")
+    try:
+        diff = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--quiet", "--no-renames", "--ignore-submodules=none",
+             base, result, "--", f":(literal){path}"],
+            capture_output=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValidationError("git diff timed out") from exc
+    except OSError as exc:
+        raise ValidationError("unable to compute git diff") from exc
+    if diff.returncode not in (0, 1):
+        raise ValidationError("unable to compute git diff")
+    return diff.returncode == 1
 
 
 def check_unbound(db, spec, paths, governance, base, head):
