@@ -16,6 +16,7 @@ from typing import Any
 from ..core.verification_evidence import verification_summary
 from .errors import UsageError
 from .hints import command
+from .receipt_safety import public_receipt
 
 _TERMINAL_TASK_STATES = frozenset({"done", "cancelled"})
 _FAILING_STEP_STATUSES = frozenset({"failed", "error", "timed_out"})
@@ -27,6 +28,7 @@ _MAX_TAIL_EXCERPT_CHARS = 600
 
 def emit_json(data: Any) -> int:
     """Serialize CLI JSON: pretty-printed for interactive terminals, compact otherwise."""
+    data = public_receipt(data)
     if sys.stdout.isatty():
         print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
     else:
@@ -38,7 +40,7 @@ def add_raw_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--raw",
         action="store_true",
-        help="emit full unmodified server JSON payload",
+        help="emit the full success payload for trusted automation only (may contain credentials)",
     )
 
 

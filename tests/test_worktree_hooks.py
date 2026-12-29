@@ -185,8 +185,9 @@ def test_claim_options_and_active_lease_on_setup_failure(mirror, local, tmp_path
     else:
         assert rc == 1 and receipt["code"] == "worktree_setup_failed" and receipt["claim_active"]
         token = app.tasks.get("demo", "T-1").claim_token
-        assert token and token == receipt["claim_token"] and token in receipt["next_action"]
-        assert "requeue" in receipt["next_action"] and Path(receipt["worktree_path"]).is_dir()
+        assert token and token not in output.err and "claim_token" not in output.err
+        assert "task show" in receipt["next_action"] and Path(receipt["worktree_path"]).is_dir()
+        assert "--bind" in receipt["recovery"]["bind_in_verified_checkout"]
         assert setup["stage"] == "setup" and setup["exit_code"] == 23
         assert setup["stderr"].endswith("end") and len(setup["stderr"]) <= 4096
 

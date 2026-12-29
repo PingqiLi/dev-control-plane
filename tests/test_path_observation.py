@@ -53,7 +53,8 @@ def checkout(tmp_path, monkeypatch, capsys):
                      "--owner", "author", "--worktree", str(work))
         assert result["claim_bound"]
         task = app.tasks.get("demo", "T-1")
-        token = result["task"]["claim_token"]
+        token = read_local_claim_state(work)["claim_token"]
+        assert token not in json.dumps(result)
         assert token == task.claim_token
         def context():
             return cli("task", "context", "--id", "T-1")["context"]

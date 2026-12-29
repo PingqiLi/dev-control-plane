@@ -197,6 +197,7 @@ def test_guide_claim_worktree_executes_and_binds_real_worktree(
     assert pointer is not None
     assert pointer["project_id"] == "demo"
     assert pointer["task_id"] == "T-1"
-    assert pointer["claim_token"] == receipt["task"]["claim_token"]
+    assert pointer["claim_token"] == app.tasks.get("demo", "T-1").claim_token
+    assert pointer["claim_token"] not in json.dumps(receipt)
     # Primary mirror checkout remains unbound
     assert read_local_claim_state(mirror) is None

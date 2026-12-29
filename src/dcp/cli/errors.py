@@ -8,6 +8,7 @@ import urllib.error
 
 from ..core import ControlPlaneError, ValidationError
 from .hints import ack_command, command, task_command
+from .receipt_safety import public_receipt
 
 
 class UsageError(ValidationError):
@@ -22,7 +23,7 @@ BOUNDARY_ERRORS = (ControlPlaneError, OSError, ValueError, sqlite3.Error, *NETWO
 def emit_error(code, message, *, status=None, retryable=False, next_action=None, details=None):
     body = {**(details or {}), "code": code, "http_status": status, "message": message,
             "retryable": retryable, "next_action": next_action}
-    print(json.dumps(body, ensure_ascii=False), file=sys.stderr)
+    print(json.dumps(public_receipt(body, error=True), ensure_ascii=False), file=sys.stderr)
     if code == "usage_error":
         return 2
     if status in (401, 403):
@@ -82,7 +83,7 @@ def report_exception(exc, args, *, receipt=None, follow_up=None):
     pid = getattr(args, "project", None) or body.get("project_id")
     tid = body.get("task_id") or getattr(args, "task_id", None)
     if code == "task_spec_changed" and pid and tid and body.get("spec_rev") is not None:
-        next_action = ack_command(args, pid, tid, body["spec_rev"], getattr(args, "claim_token", None) or "<claim-token>")
+        next_action = ack_command(args, pid, tid, body["spec_rev"])
     detail = body.get("detail") or {}
     if next_action is None and isinstance(detail, dict) and isinstance(detail.get("next_action"), str):
         next_action = detail["next_action"]

@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from dcp.cli.workspace_guard import read_local_claim_state
 from dcp.core import StateDB, TaskSpec
 from dcp.server import ControlPlaneApp, worker
 from test_compound_author_checks import write_card
@@ -145,7 +146,7 @@ def test_two_worktrees_wait_drift_and_stale_mail(clean):
         (tree / (name + ".py")).write_text("version = 1\n")
         git(tree, "add", name + ".py")
         git(tree, "commit", "-m", name)
-        return task["task_id"], tree, receipt["task"]["claim_token"]
+        return task["task_id"], tree, read_local_claim_state(tree)["claim_token"]
 
     provider, p, _ = claim("provider", "provides:report@v1")
     consumer, c, old = claim("consumer", "consumes:report@v1")
@@ -176,7 +177,7 @@ def test_two_worktrees_wait_drift_and_stale_mail(clean):
     read = ["msg", "read", "--id", message["message_id"], "--raw"]
     meta = call(*read)["message"]["metadata"]
     assert meta["status"] == "contract_changed" and meta["changed_contract_ids"] == [provider]
-    new = call("task", "claim", "--id", consumer, "--harness", "human", "--owner", "successor", cwd=c)
+    new = call("task", "claim", "--id", consumer, "--harness", "human", "--owner", "successor", "--raw", cwd=c)
     fresh = new["task"]["claim_token"]
     assert fresh != old
     context = call("task", "context", "--id", consumer, "--bind", cwd=c)["context"]
@@ -185,7 +186,7 @@ def test_two_worktrees_wait_drift_and_stale_mail(clean):
     for _ in range(2):
         assert call(*read, "--ack")["message"]["metadata"]["status"] == "stale"
     assert call(*handoff, rc=4)["http_status"] == 409
-    assert call("task", "show", "--id", consumer)["task"]["claim_token"] == fresh
+    assert call("task", "show", "--id", consumer, "--raw")["task"]["claim_token"] == fresh
     assert git(c, "rev-parse", "HEAD") == context["dependency_resume"]["commit_sha"]
     assert not (root / "consumer.py").exists()
     record("handoff", {"worktrees": 2, "drift_before_handoff": True, "notices": 1,

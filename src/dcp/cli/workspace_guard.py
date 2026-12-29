@@ -1930,7 +1930,7 @@ def evaluate_task_watch(
             lines.append(f"建议交还已合入阻塞路径：`{cmd}`")
     lines.append(
         f"请先查看最新要求并确认版本再继续/合入：`{task_command(target, pid, tid, 'context')}` && "
-        f"`{ack_command(target, pid, tid, remote_rev, claim['claim_token'])}`"
+        f"`{ack_command(target, pid, tid, remote_rev)}`"
     )
     return _emit_combined("\n".join(lines))
 

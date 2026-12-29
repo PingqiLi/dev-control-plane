@@ -41,13 +41,14 @@ def test_author_bytes_constant_under_100_other_claims(tmp_path, monkeypatch, cap
         add(app.tasks, f"other-{n}", f"docs/{n}.md")
         claim(app.tasks, f"other-{n}")
     after = invoke(capsys, *args)["context"]
-    assert before["paths"] == ["src/a.py"] and before["claim_token"] == task.claim_token
+    assert before["paths"] == ["src/a.py"] and task.claim_token not in json.dumps(before)
     assert before["acceptance_criteria"] == list(task.acceptance)
     assert INTERNAL.isdisjoint(after) and "path_conflict" not in after
     assert json.dumps(before, sort_keys=True).encode() == json.dumps(after, sort_keys=True).encode()
     full = invoke(capsys, *args, "--full")["context"]
     raw = _LocalAppClient(app).request("GET", URL + "?view=author")["context"]
     assert len(raw["active_other_leases"]) == len(full["active_other_leases"]) == 100
+    assert task.claim_token not in json.dumps(full) and raw["claim_token"] == task.claim_token
     assert raw["owned_paths"] == full["delivery_scope"] == full["reserved_paths"] == after["paths"]
 
 
@@ -171,10 +172,11 @@ def test_claim_worktree_uses_one_plan_and_retains_heartbeat_binding_and_ack(tmp_
     assert receipt["context"]["paths"] == ["README.md"]
     assert INTERNAL.isdisjoint(receipt["context"]) and INTERNAL.isdisjoint(receipt["task"])
     assert receipt["context"]["interface_contracts"]["declarations"] == ["provides:data@v1"]
-    token = receipt["task"]["claim_token"]
-    assert read_local_claim_state()["claim_token"] == token
+    token = read_local_claim_state()["claim_token"]
+    assert token == app.tasks.get("demo", "T-1").claim_token and token not in json.dumps(receipt)
     app.tasks.update_task("demo", "T-1", title="Changed requirement", reason="Clarify")
-    hb = invoke(capsys, *base, "heartbeat", *task, "--claim-token", token)
+    hb = invoke(capsys, *base, "heartbeat", *task)
+    assert token not in json.dumps(hb)
     current = invoke(capsys, *base, "context", *task)["context"]
     assert hb["spec_changed"] and hb["spec_rev"] == current["spec_rev"]
     ack = invoke(capsys, *shlex.split(current["next_action"])[1:])

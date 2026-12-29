@@ -47,7 +47,7 @@ def test_claim_negotiates_only_for_explicit_exclusion(tmp_path, monkeypatch, cap
     assert "exclusive_paths" not in other and other["task"]["reserved_paths"] == []
     assert len(calls) == 1 and "exclusive_paths" not in calls[0][2]
     assert main([*cli, "task", "release-paths", "--project", "demo", "--id", "T-1",
-                 "--paths", "src/common.py", "--claim-token", receipt["task"]["claim_token"]]) == 0
+                 "--paths", "src/common.py", "--claim-token", app.tasks.get("demo", "T-1").claim_token]) == 0
     released = json.loads(capsys.readouterr().out)
     assert released["released_paths"] == ["src/common.py"]
     assert released["task"]["reserved_paths"] == expected[1:]

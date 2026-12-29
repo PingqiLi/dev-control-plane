@@ -12,6 +12,7 @@ import time
 import pytest
 
 from dcp.cli.main import build_parser, main
+from dcp.cli.workspace_guard import read_local_claim_state
 from dcp.core import StateDB, TaskSpec
 from dcp.core.service_presence import has_standalone_worker, live_service
 from dcp.server import ControlPlaneApp, CoreHttpClient
@@ -84,7 +85,7 @@ def test_awaited_local_land_survives_cli_timeout_without_a_standalone_worker(cle
             assert op.attempts == (1 if cancel else 2)
             if cancel:
                 assert git(bare, "rev-parse", "master") == initial
-                assert app.tasks.get(pid, "B").claim_token == claim["task"]["claim_token"]
+                assert app.tasks.get(pid, "B").claim_token == read_local_claim_state(work)["claim_token"]
             else:
                 assert git(bare, "show", "master:shared.py") == "ok = 1"
                 assert app.tasks.get(pid, "B").state == "done"

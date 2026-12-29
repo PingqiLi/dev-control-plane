@@ -172,7 +172,8 @@ def test_worker_reads_same_receipts(tmp_path, remote, monkeypatch, capsys):
     assert caller.invoke(commands["next"], "GET", base + "/next?limit=5")["tasks"][0]["task_id"] == tid
     path = base + "/" + tid
     claimed = caller.invoke(commands["claim"], "POST", path + "/claim", **task)
-    token = claimed["task"]["claim_token"]
+    token = app.tasks.get("demo", tid).claim_token
+    assert token not in json.dumps(claimed)
     assert token and not claimed["claim_bound"]
     bind = build_parser().parse_args(shlex.split(claimed["next_action"])[1:])
     assert bind.bind and bind.task_id == tid
@@ -182,7 +183,7 @@ def test_worker_reads_same_receipts(tmp_path, remote, monkeypatch, capsys):
     assert ctx["spec_changed"] and ctx["land_checklist"]
     ack = caller.invoke(commands["ack"], "POST", path + "/ack-spec", REV=ctx["spec_rev"], TOKEN=token, **task)
     assert ack["acked_spec_rev"] == ctx["spec_rev"]
-    assert shlex.split(ctx["next_action"])[-1] == token
+    assert token not in json.dumps(ctx) and "--claim-token" not in ctx["next_action"]
     escalated = caller.invoke(commands["escalate"], "POST", path + "/escalate", TOKEN=token, **task)["task"]
     did = escalated["context"]["decision_id"]
     question = escalated["context"]["decision_questions"][0]

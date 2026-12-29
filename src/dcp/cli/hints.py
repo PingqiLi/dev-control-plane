@@ -39,8 +39,8 @@ def task_command(args, pid, tid, action, *words):
     return command(args, "task", action, "--project", pid, "--id", tid, *words)
 
 
-def ack_command(args, pid, tid, revision, token):
-    return task_command(args, pid, tid, "ack", "--rev", revision, "--claim-token", token)
+def ack_command(args, pid, tid, revision):
+    return task_command(args, pid, tid, "ack", "--rev", revision)
 
 
 def author_hints(args, pid, packet):
@@ -49,7 +49,7 @@ def author_hints(args, pid, packet):
         from ..core.tasks.author_packet import release_args
         conflict["next_action"] = command(args, *release_args(packet, conflict))
     if packet.get("spec_changed") and packet.get("claim_token"):
-        packet["next_action"] = ack_command(args, pid, tid, packet["spec_rev"], packet["claim_token"])
+        packet["next_action"] = ack_command(args, pid, tid, packet["spec_rev"])
     elif packet.get("escalation_kind") == "rework_arbitration" and packet.get("decision_id"):
         packet["next_action"] = task_command(args, pid, tid, "decision", "--decision-id",
                                              packet["decision_id"], "--action", "<chosen-action>")

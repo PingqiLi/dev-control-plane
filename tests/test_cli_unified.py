@@ -104,7 +104,7 @@ def test_unified_local_and_remote_transport_parity(tmp_path: Path, monkeypatch, 
         assert json.loads(capsys.readouterr().out)["context"]["task_id"] == "T-1"
 
         # claim -> heartbeat -> block -> unblock -> requeue via unified path
-        assert cli_main([*local, "task", "claim", "--project", "demo", "--id", "T-1", "--owner", "w1"]) == 0
+        assert cli_main([*local, "task", "claim", "--project", "demo", "--id", "T-1", "--owner", "w1", "--raw"]) == 0
         ct = json.loads(capsys.readouterr().out)["task"]["claim_token"]
         assert ct
 
@@ -895,6 +895,7 @@ def test_cli_task_ack_and_release_paths(tmp_path: Path, capsys: pytest.CaptureFi
                 "w1",
                 "--harness",
                 "human",
+                "--raw",
             ]
         )
         == 0

@@ -172,16 +172,21 @@ def test_setup_only_and_active_lease_recovery(clean):
     dest = Path(cmds[2][1])
     dest.mkdir(parents=True)
     failure = cli(root, *cmds[1][1:], rc=1)
-    assert failure["claim_active"] and failure["claim_token"]
-    release = shlex.split(failure["next_action"])
-    assert failure["claim_token"] in release
-    cli(root, *release[1:])
+    assert failure["claim_active"] and "claim_token" not in json.dumps(failure)
+    checked = cli(root, *shlex.split(failure["next_action"])[1:])
+    assert checked["task"]["state"] == "claimed" and "claim_token" not in json.dumps(checked)
+    recovery = clean / "recovery"
+    git(root, "worktree", "add", "--detach", str(recovery))
+    bind = shlex.split(failure["recovery"]["bind_in_verified_checkout"])
+    cli(recovery, *bind[1:])
+    assert read_local_claim_state(recovery)["claim_token"]
+    cli(recovery, *bind[1:bind.index("task")], "task", "requeue", "--bound", "--id", "T-1")
     dest.rmdir()
     claim = cli(root, *cmds[1][1:])
     assert claim["context"]["task_id"] == "T-1"
     assert claim["task"]["owner_thread"] == "developer"
     assert shlex.split(claim["cd_command"]) == ["cd", str(dest)]
-    assert read_local_claim_state(dest)["claim_token"] == claim["task"]["claim_token"]
+    assert read_local_claim_state(dest)["claim_token"] not in json.dumps(claim)
 
 
 @pytest.mark.parametrize("origin", [False, True])

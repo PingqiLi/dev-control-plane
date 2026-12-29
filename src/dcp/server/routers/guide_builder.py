@@ -254,7 +254,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
          else "GitHub Issues are the task authority; DCP mirrors them."),
         delivery_rule, recovery_rule,
         "**NEVER** bypass `task add` / `task update` by calling raw external Issue CLIs (e.g. `gh issue create`/`edit`).",
-        f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[], the claim token from task.claim_token, and the author packet from context. If context.spec_changed, read the revised contract before acknowledging it.",
+        f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[] and the author packet from context. Use the worktree binding for the claim credential. Keep raw machine receipts out of logs. If context.spec_changed, read the revised contract before acknowledging it.",
         "On `task update`, `--add-label`/`--remove-label`/`--track` edit labels incrementally; `--label` replaces ALL existing labels (including category prefix labels).",
         "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. "
         + (

@@ -96,6 +96,7 @@ from .client import (
     _resolve_project_id, _parse_csv_values, project_harness_registry,
     _resolve_remote_client, validate_connection_target,
 )
+from .receipt_safety import command_scope
 from .workspace_guard import (
     DEFAULT_BEHIND_WARN_COMMITS,
     resolve_canonical_remote,
@@ -682,7 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
     t_hb = p_task_sub.add_parser("heartbeat", help="renew claim lease for an active claimed task")
     _add_project_arg(t_hb)
     t_hb.add_argument("--id", required=True, dest="task_id")
-    t_hb.add_argument("--claim-token", required=True, dest="claim_token")
+    t_hb.add_argument("--claim-token", help="defaults to the matching local worktree claim")
     t_hb.add_argument("--lease-seconds", type=float, default=3600.0)
 
     t_ack = p_task_sub.add_parser("ack", help="explicitly acknowledge current task spec_rev for an active claim")
@@ -701,19 +702,19 @@ def build_parser() -> argparse.ArgumentParser:
     t_done = p_task_sub.add_parser("complete")
     _add_project_arg(t_done)
     t_done.add_argument("--id", required=True, dest="task_id")
-    t_done.add_argument("--claim-token", dest="claim_token")
+    local_delivery.add_claim_options(t_done)
     t_done.add_argument("--sync-github", action="store_true")
 
     t_cancel = p_task_sub.add_parser("cancel", help="cancel a non-terminal task")
     _add_project_arg(t_cancel)
     t_cancel.add_argument("--id", required=True, dest="task_id")
     t_cancel.add_argument("--reason")
-    t_cancel.add_argument("--claim-token")
+    local_delivery.add_claim_options(t_cancel)
 
     t_req = p_task_sub.add_parser("requeue", help="release leases and return escalated/claimed/blocked task to ready")
     _add_project_arg(t_req)
     t_req.add_argument("--id", required=True, dest="task_id")
-    t_req.add_argument("--claim-token", dest="claim_token")
+    local_delivery.add_claim_options(t_req)
     t_req.add_argument("--note")
     t_req.add_argument(
         "--allow-bypass-arbitration",
@@ -733,7 +734,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"blocked category (default: {DEFAULT_BLOCK_KIND})",
     )
     t_blk.add_argument("--defer-hours", type=float, help="optional hours until automatic wakeup")
-    t_blk.add_argument("--claim-token", dest="claim_token")
+    local_delivery.add_claim_options(t_blk)
 
     t_ublk = p_task_sub.add_parser("unblock", help="return a blocked task to ready/pending without resetting failure_count")
     _add_project_arg(t_ublk)
@@ -760,7 +761,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="decision option in short syntax 'label::action::detail' (prefix '*' or append '::recommended' to mark recommended)",
     )
     t_esc.add_argument("--questions-json", dest="questions_json", default=None, help="structured questions JSON array (or @file)")
-    t_esc.add_argument("--claim-token", dest="claim_token", default=None, help="optional claim token fencing active claim")
+    local_delivery.add_claim_options(t_esc)
     t_esc.add_argument("--no-replace-decision", dest="no_replace_decision", action="store_true", help="reject if an open decision already exists")
     t_esc.add_argument(
         "--harness",
@@ -1540,22 +1541,18 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
         return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "claim":
         return _claim_task(pid, args, client)
+    if act == "heartbeat" or getattr(args, "bound", False):
+        args.claim_token = local_delivery.task_token(args, pid)
     if act == "heartbeat":
         resp = client.request("POST", f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/heartbeat",
                               {"claim_token": args.claim_token, "lease_seconds": float(args.lease_seconds)})
         if resp.get("spec_changed"):
-            resp["next_action"] = ack_command(args, pid, args.task_id, resp["spec_rev"], args.claim_token)
+            resp["next_action"] = ack_command(args, pid, args.task_id, resp["spec_rev"])
         if hint := path_observation.refresh(client, pid, args.task_id, args.claim_token, resp.pop("path_observation", None)):
             resp["path_advisory"] = hint
         return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "ack":
-        ct = str(getattr(args, "claim_token", None) or "").strip()
-        if not ct:
-            local_cl = read_local_claim_state()
-            if local_cl and local_cl.get("project_id") == pid and local_cl.get("task_id") == args.task_id:
-                ct = str(local_cl.get("claim_token") or "").strip()
-        if not ct:
-            raise ValidationError("--claim-token is required (no matching local claim file found)")
+        ct = local_delivery.task_token(args, pid)
         resp = client.request(
             "POST",
             f"/v1/projects/{_q(pid)}/tasks/{_q(args.task_id)}/ack-spec",
@@ -1564,13 +1561,7 @@ def _dispatch_task_command(pid: str, args: argparse.Namespace, client: CliClient
         update_local_claim_ack_rev(pid, args.task_id, int(args.expected_rev), claim_token=ct)
         return _emit(output_views.format_task_mutation(resp, raw=output_views.is_raw(args)))
     if act == "release-paths":
-        ct = str(getattr(args, "claim_token", None) or "").strip()
-        if not ct:
-            local_cl = read_local_claim_state()
-            if local_cl and local_cl.get("project_id") == pid and local_cl.get("task_id") == args.task_id:
-                ct = str(local_cl.get("claim_token") or "").strip()
-        if not ct:
-            raise ValidationError("--claim-token is required (no matching local claim file found)")
+        ct = local_delivery.task_token(args, pid)
         rel_paths = _parse_csv_values(args.paths)
         resp = client.request(
             "POST",
@@ -2485,6 +2476,11 @@ def _serve(args, app, *, on_ready=None):
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    with command_scope(args):
+        return _run_cli(parser, args)
+
+
+def _run_cli(parser, args):
     try:
         mode = validate_connection_target(args)
         if args.command == "harness":

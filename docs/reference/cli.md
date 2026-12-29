@@ -36,7 +36,9 @@ Plain `dcp status` falls back to the global `/health` receipt only when none of 
 
 Machine-readable errors on stderr include `{code, http_status, message, retryable, next_action}`. The status and next action can be null. Successful JSON receipts go to stdout (pretty-printed on interactive terminals and compact single-line JSON when stdout is redirected or piped). Keep an operation's ID and poll its receipt if the wait times out.
 
-High-frequency inspection and receipt commands (`task list`, `task show`, `task add`, `task update`, `task note`, `task claim`, `operations list`, `status`, `land`, and `msg send|inbox|read|reply|ack`) emit compact default JSON views that preserve active workflow, verification and recovery semantics while omitting bulk historical logs, duplicated fields and static configuration trees. Pass `--raw` on any of these commands to emit the unmodified server JSON payload. Use `dcp task list --query <TEXT> --limit 20` to filter task listings directly and `dcp operations list --text` for a tabular queue summary.
+Default task, operation, and delivery receipts omit claim credentials, including from nested objects and recovery commands. Use the matching worktree binding for heartbeat, acknowledgment, and delivery. Use `--raw` only for trusted machine consumers that need an unmodified success payload. Keep it out of logs and chat. For task actions with an optional claim (block, escalate, cancel, complete, requeue), pass `--bound` to require a matching local lease. An unbound operator action does not pick up a credential from the current checkout. Error receipts remain filtered, even when raw output was requested.
+
+High-frequency inspection and receipt commands (`task list`, `task show`, `task add`, `task update`, `task note`, `task claim`, `operations list`, `status`, `land`, and `msg send|inbox|read|reply|ack`) emit compact default JSON views that preserve active workflow, verification and recovery semantics while omitting bulk historical logs, duplicated fields and static configuration trees. Use `dcp task list --query <TEXT> --limit 20` to filter task listings directly and `dcp operations list --text` for a tabular queue summary.
 
 ### Reading verification evidence
 
@@ -107,7 +109,7 @@ For a claim, use the bare `--worktree` flag to create and bind a new checkout. P
 
 Each new checkout gets a numeric `port_slot`. After hydration, DCP runs the optional [machine-local setup command](configuration.md#machine-local-worktree-hooks-and-ports). Use `--no-hooks` to skip setup while keeping hydration and port allocation. The receipt includes the hook environment in `env` and the outcome in `hooks.setup`.
 
-If setup fails, DCP exits nonzero and keeps the checkout and slot. The JSON error on stderr includes the stage, exit code, up to the last 4096 bytes of stderr and a timeout indicator when applicable. A failed claim setup leaves the lease active. Use the returned `claim_token` to continue or run the `next_action` command to requeue the task.
+If setup fails, DCP exits nonzero and keeps the checkout and slot. The JSON error on stderr includes the stage, exit code, up to the last 4096 bytes of stderr and a timeout indicator when applicable. A failed claim setup leaves the lease active. Run the read-only `next_action` to verify the original task and owner. In a separate verified checkout, use `recovery.bind_in_verified_checkout` to bind the active claim. Continue there or use `dcp task requeue --bound --id <TASK_ID>` there to release the matching lease.
 
 ### Collecting worktrees
 

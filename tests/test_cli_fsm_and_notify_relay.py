@@ -414,7 +414,10 @@ def test_local_recover_resolve_settles_verified_delivery(tmp_path, capsys, missi
         assert notification == "pending"
     else:
         assert rc == 0 and result["operation"]["state"] == "succeeded"
-        assert result["operation"] == app.ops.get("demo", op.operation_id).to_dict()
+        stored = app.ops.get("demo", op.operation_id).to_dict()
+        token = stored["payload"].pop("claim_token")
+        assert token and token not in json.dumps(result)
+        assert result["operation"] == stored
         assert result["operation"]["result"]["task_settlement"] == {
             "task_id": "T-4", "state": "done", "unblocked": ["T-5"],
             "already_settled": False, "operation_id": op.operation_id,

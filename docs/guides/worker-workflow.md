@@ -16,7 +16,7 @@ Change into the returned `worktree_path`, then read `dcp task context --id <TASK
 
 Each worker claims its own task in a separate worktree. Independent top-level DAG tasks can start together without artificial file splitting (`dcp task orchestrate` and `dcp task next` automatically elevate upstream prerequisites of high-priority gates/goals). If the live guide permits parallel plans, use the ordinary claim above even when two tasks touch the same file, shared interface, or refactor. That overlap alone needs no extra reservation, plan edit or wait. If parallel submissions collide on `dcp land` (text conflict or combined integration check failure), DCP attaches the intervening tasks' contracts (`conflict_context` / `delivery_conflict`) so the submitting author can reconcile both sides' requirements in the original worktree and land both changes cleanly. The current claim receipt identifies any actual reservations. When resuming an existing claim, refresh the guide and task context before relying on a saved instruction.
 
-Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID> --claim-token <TOKEN>`. [Coordination](coordination.md)
+The CLI keeps the claim credential in the worktree binding and omits it from normal receipts. Run the following commands from that worktree. Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID>`. [Coordination](coordination.md)
 
 ## Coordinate path changes
 
@@ -54,7 +54,7 @@ git ls-remote canonical refs/staging/T-1
 Confirm that SHA matches the candidate. Use the live guide's delivery command, including `--pr <PR_NUMBER>` for `github_pr` delivery. A `local_main` submission with explicit identifiers is:
 
 ```sh
-dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
+dcp land --wait --commit <SHA> --task <TASK_ID>
 ```
 
 HTTP 202 means queued. Wait for `operation.state` to reach `succeeded` and check `task_completion.state`. For `awaiting_acceptance`, the independent reviewer takes over. After a wait timeout, run the receipt's `follow_up_command`. For an `uncertain` write, check the authoritative ref or provider and [settle the original operation](../concepts/delivery-and-settlement.md#resolve-an-uncertain-write).
@@ -73,15 +73,15 @@ Project-scoped `dcp worktree gc --project <PROJECT_ID> --apply` leaves other reg
 If a requirement needs an operator decision, escalate with the actual question and concrete options. The operator reads the current context and submits the selected answer using its decision and question IDs. After a spec change, read the revised scope and criteria, then acknowledge the current revision:
 
 ```sh
-dcp task escalate --id <TASK_ID> --claim-token <TOKEN> --reason "Export format is unspecified" --question "Which format should the exporter write?" --option "CSV::apply_guidance_and_requeue" --option "JSON::apply_guidance_and_requeue"
+dcp task escalate --bound --id <TASK_ID> --reason "Export format is unspecified" --question "Which format should the exporter write?" --option "CSV::apply_guidance_and_requeue" --option "JSON::apply_guidance_and_requeue"
 dcp task decision --id <TASK_ID> --decision-id <DECISION_ID> --answer '{"question_id":"<QUESTION_ID>","option_id":"<OPTION_ID>"}'
-dcp task ack --id <TASK_ID> --rev <REV> --claim-token <TOKEN>
+dcp task ack --id <TASK_ID> --rev <REV>
 ```
 
 If an external dependency is not ready, park or block the task so its claim and any explicit leases are released cleanly:
 
 ```sh
-dcp task block --id <TASK_ID> --claim-token <TOKEN> --reason "Waiting for upstream schema migration"
+dcp task block --bound --id <TASK_ID> --reason "Waiting for upstream schema migration"
 ```
 
 ## Check a candidate before review

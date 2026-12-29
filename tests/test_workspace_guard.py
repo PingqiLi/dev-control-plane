@@ -1041,7 +1041,7 @@ def test_task_watch_hook_linked_worktree_cache_and_fail_open(tmp_path: Path, mon
         prefix = ["dcp", *target, "--token-env", "WATCH_AUTH", "task"]
         task = ["--project", "demo", "--id", "T-1"]
         assert context == [*prefix, "context", *task]
-        assert ack == [*prefix, "ack", *task, "--rev", "2", "--claim-token", claimed.claim_token]
+        assert ack == [*prefix, "ack", *task, "--rev", "2"]
 
         # After ack + local update -> silent again
         app.tasks.ack_task_spec("demo", "T-1", claim_token=claimed.claim_token or "", expected_rev=2)
@@ -1139,7 +1139,8 @@ def test_claim_context_and_worktree_bind_real_epoch(tmp_path, monkeypatch, capsy
     task = json.loads(capsys.readouterr().out)["task"]
     pointer = read_local_claim_state(wt)
     assert (pointer["project_id"], pointer["task_id"], pointer["claim_token"], pointer["claimed_at"]) == (
-        "demo", "T-1", task["claim_token"], task["context"]["claimed_at"])
+        "demo", "T-1", app.tasks.get("demo", "T-1").claim_token, task["context"]["claimed_at"])
+    assert pointer["claim_token"] not in json.dumps(task)
     assert read_local_claim_state(mirror) is None
     pointer_path = Path(_git(wt, "rev-parse", "--git-path", "dcp-claim.json"))
     pointer_path.unlink()

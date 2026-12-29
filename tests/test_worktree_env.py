@@ -271,7 +271,7 @@ def test_claim_creates_hydrated_bound_worktree(checkout, tmp_path, capsys, disab
     result = json.loads(capsys.readouterr().out)
     tree = Path(result["worktree_path"])
     assert tree.parent == primary / ".trees"
-    assert result["claim_bound"] and read_local_claim_state(tree)["claim_token"] == result["task"]["claim_token"]
+    assert result["claim_bound"] and read_local_claim_state(tree)["claim_token"] not in json.dumps(result)
     assert result["hydration"]["disabled"] is disabled
     assert result["hydration"]["copied"] == ([] if disabled else [".env.local"])
     assert (tree / ".env.local").exists() is not disabled

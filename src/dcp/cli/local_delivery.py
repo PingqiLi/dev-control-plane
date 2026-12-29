@@ -53,9 +53,16 @@ def claim_worktree(args, pid, resp, client, emit):
     except (*BOUNDARY_ERRORS, RuntimeError, subprocess.SubprocessError) as exc:
         if isinstance(exc, SetupFailed):
             tree = exc.receipt
-        release = task_command(args, pid, args.task_id, "requeue", "--claim-token", task["claim_token"])
-        return emit_error("worktree_setup_failed", f"Claim lease is still active: {exc}", next_action=release,
-                          details={**resp, **tree, "claim_active": True, "claim_token": task["claim_token"]})
+        # Worktree setup can fail before there is a safe place to bind. Do not
+        # suggest a blind, unfenced requeue or attach a lease to the primary repo.
+        inspect = task_command(args, pid, args.task_id, "show")
+        bind = task_command(args, pid, args.task_id, "context", "--bind")
+        return emit_error("worktree_setup_failed", f"Claim lease is still active: {exc}", next_action=inspect,
+                          details={**tree, "project_id": pid, "task_id": args.task_id, "claim_active": True,
+                                   "claim_token": task["claim_token"], "recovery": {
+                                       "bind_in_verified_checkout": bind,
+                                       "guidance": "Verify the owner and original claim. Bind in a separate checkout "
+                                                   "before continuing or releasing that claim."}})
     # The enriched context is the only author-facing copy of the task plan.
     receipt = {k: task[k] for k in ("project_id", "task_id", "claim_token", "state", "owner_thread") if k in task}
     claim = task.get("context") or {}
@@ -177,6 +184,22 @@ def _author_binding(pid, tid, cwd):
     except (ValueError, ValidationError):
         return None
     return binding if not session or session == binding.get("owner_thread") else None
+
+
+def add_claim_options(parser):
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--claim-token", help="explicit claim credential for trusted automation")
+    source.add_argument("--bound", action="store_true", help="require the matching local worktree claim")
+
+
+def task_token(args, pid):
+    token = getattr(args, "claim_token", None)
+    if not token:
+        binding = _author_binding(pid, args.task_id, None)
+        token = binding["claim_token"] if binding else None
+    if not token:
+        raise ValidationError("--claim-token is required (no matching local claim file found)")
+    return token
 
 
 def author_context(args, pid, client):
