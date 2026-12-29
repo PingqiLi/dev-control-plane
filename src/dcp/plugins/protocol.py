@@ -197,6 +197,15 @@ class ProjectPlugin:
     acceptance: AcceptanceVerifier | None = None
 
 
+def preview_wiring(plugin, spec, *, base_sha, head_sha, changed_files, projected=False):
+    """Optional, read-only early feedback. Older adapters keep their final checks."""
+    check = getattr(plugin.acceptance, "preview_wiring", None)
+    if not callable(check) or not base_sha or not head_sha or not changed_files:
+        return None
+    return check(spec, base_sha=base_sha, head_sha=head_sha, changed_files=changed_files,
+                 projected=projected)
+
+
 class PluginRegistry:
     """Explicit registry mapping adapter names (e.g. 'generic.v1') to ProjectPlugin."""
 

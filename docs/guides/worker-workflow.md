@@ -106,6 +106,16 @@ precheck command for use once the candidate is available on the server.
 Selection and earlier passing checks cannot prove coverage of this candidate.
 
 
+For projects that enforce Python wiring at merge, inspect
+`land_checklist.wiring` after pushing the candidate. Its `base` and `head`
+name the selected revisions. A failed check lists the new modules without
+production references or the calls with forbidden empty arguments. If Core
+cannot read the objects, the result is `unavailable`. The worker checks the
+projected merge tree before launching verification. A `wiring_check_failed`
+receipt identifies the affected paths under `wiring_guard`. Check the real
+caller in that tree before submitting a correction. The final merge still
+runs its own checks.
+
 ### Respond to a preview or delivery result
 
 The candidate checklist includes `path_advisory` when Core supports it.

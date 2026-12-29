@@ -212,6 +212,37 @@ def enforce_merge_wiring_guard(
 
 
 class DeclarativeAcceptanceVerifier(AcceptanceVerifier):
+    def preview_wiring(self, spec, *, base_sha, head_sha, changed_files, projected):
+        """Use the merge policy against a readable candidate or a projected Git tree."""
+        guard = _merge_wiring_guard(spec)
+        if not guard or not any(p.endswith(".py") for p in changed_files):
+            return None
+        repo = _wiring_repo(spec)
+        identity = {"base": base_sha, "head": head_sha, "basis": "projected_tree" if projected else "candidate"}
+        unavailable = {**identity, "status": "unavailable"}
+        if not repo:
+            return unavailable
+        # A preview can name local-only objects. Do not substitute the target or
+        # fetch a missing object. The worker already resolved its exact tree.
+        try:
+            if not projected:
+                for ref in (head_sha, base_sha):
+                    obj = subprocess.run(
+                        ["git", "-C", str(repo), "cat-file", "-t", ref], capture_output=True,
+                        timeout=10, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                    )
+                    if obj.returncode or obj.stdout.strip() != b"commit":
+                        return unavailable
+            result = inspect_python_wiring_in_git(repo, head_sha, changed_files, guard, base_sha=base_sha)
+        except (OSError, subprocess.SubprocessError, ValidationError):
+            # An inconclusive inspection never becomes an authoritative pass.
+            # The existing merge-time validator remains mandatory.
+            return unavailable
+        return {**identity, "status": "passed" if result["ok"] else "failed",
+                "checked_new_modules": result["checked_new_modules"],
+                **{key: result[key][:10] for key in ("orphan_modules", "hollow_kwargs") if result[key]},
+                "finding_count": len(result["orphan_modules"]) + len(result["hollow_kwargs"])}
+
     def requires_human_signoff(self, spec: ProjectSpec, task_id: str, goal_item_ids: tuple[str, ...]) -> bool:
         cfg = review_post_land_cfg(spec.config)
         signoff_set = {str(x).strip() for x in (cfg.get("human_signoff_items") or ()) if str(x).strip()}

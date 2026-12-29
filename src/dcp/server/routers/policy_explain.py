@@ -24,7 +24,7 @@ from ...executors.acceptance_reviewer import (
 from ...harnesses import HarnessRegistry
 from ...pipeline.milestone_views import evaluate_task_acceptance_rule
 from ...pipeline.path_evidence import opening_paths
-from ...plugins.protocol import resolve_merge_lock_key, resolve_review_mode
+from ...plugins.protocol import preview_wiring, resolve_merge_lock_key, resolve_review_mode
 from ...pipeline.review_policy import pre_land_config
 
 
@@ -147,6 +147,15 @@ def preview_task_checks(spec, plugin, task, packet, query, *, db=None, verifier=
         checklist["verification_source"] = {"commit_sha": used, "basis": "candidate" if exact else "target_branch"}
         if not exact:
             checklist["summary"].insert(0, f"服务端尚无法读取候选，验证步骤按目标分支 {used[:12]} 估算，实际分流可能不同。")
+    wiring = preview_wiring(plugin, spec, base_sha=evidence.base_sha, head_sha=evidence.commit_sha,
+                            changed_files=paths)
+    if wiring:
+        checklist["wiring"] = wiring
+        if wiring["status"] == "failed":
+            names = [item["file"] for key in ("orphan_modules", "hollow_kwargs") for item in wiring.get(key, [])]
+            checklist["summary"].insert(0, "候选接线检查未通过，请核对生产调用方或空参数：" + "、".join(names))
+        elif wiring["status"] == "unavailable":
+            checklist["summary"].append("未检查生产接线，请确认服务端能读取基线和候选提交。")
     checklist["path_advisory"] = _preview_paths(spec, task, evidence, raw, query, db)
     if checklist["path_advisory"].get("protected") and not checklist.get("protected_paths"):
         checklist["summary"] = [line for line in checklist["summary"] if line != "未命中受保护路径"]

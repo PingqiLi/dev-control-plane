@@ -22,7 +22,7 @@ from ...pipeline.merge import (
     projected_pr_tree, task_delivery_path_changes,
 )
 from ...pipeline.verify_dispatch import operation_outcome
-from ...plugins.protocol import collect_plugin_global_triggers
+from ...plugins.protocol import collect_plugin_global_triggers, preview_wiring
 from ...providers.github import validate_pr_target
 
 
@@ -105,6 +105,11 @@ def preview(app, spec, op, pr, observations, *, strategy=None):
             return _stop(payload, base, "requires_rebase", "merge introduces new paths; update the candidate",
                          app=app, spec=spec, projected_paths=sorted(set(paths) - original)[:64])
         path_delivery.validate(app, spec, op, paths, added)
+        wiring = preview_wiring(app.plugins.get(spec.adapter), spec, base_sha=base, head_sha=tree,
+                                changed_files=paths, projected=True)
+        if wiring and wiring["status"] == "failed":
+            return _stop(payload, base, "wiring_check_failed", "Python wiring guard failed before verification",
+                         wiring_guard=wiring, wiring_check_failed=True)
         observations["merge_preview"] = {
             "base_sha": base, "commit_sha": head, "strategy": strategy, "tree_oid": tree,
             "candidate_tree_oid": source, "path_count": len(paths), "attempt": prev.get("attempt", 0) + 1,
