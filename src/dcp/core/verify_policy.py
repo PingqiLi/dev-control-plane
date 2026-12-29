@@ -1,5 +1,6 @@
 """Parse declarative verification commands once for registration and plan selection."""
 
+import keyword
 import uuid
 from dataclasses import fields
 from typing import Any
@@ -140,6 +141,11 @@ def validate_verify(cfg, *, generic):
         require(
             type(cfg["split_non_pg_integration"]) is bool,
             "verify.split_non_pg_integration must be a boolean",
+        )
+    if (flag := cfg.get("pg_requirement_flag")) is not None:
+        require(
+            isinstance(flag, str) and flag.isascii() and flag.isidentifier() and not keyword.iskeyword(flag),
+            "verify.pg_requirement_flag must be a Python identifier (ASCII)",
         )
     if "pg_integration_markers" in cfg and cfg["pg_integration_markers"] is not None:
         string_list(cfg["pg_integration_markers"], "verify.pg_integration_markers")

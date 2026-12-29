@@ -23,6 +23,27 @@ Register a TOML or JSON manifest. Start from the [generic multi-lane template](.
 
 Run `dcp project lint project.toml` before registration. Inspect the effective policy for a specific diff with `dcp project explain --files src/example.py --json`.
 
+## PostgreSQL integration tests
+
+When a pytest collection hook creates a database unless each module explicitly opts out,
+set the same module flag in the verification policy.
+
+```toml
+[verify]
+strategy = "python_monorepo"
+split_non_pg_integration = true
+pg_requirement_flag = "NEEDS_DB"
+```
+
+For targeted integration tests, the selector checks the candidate Git tree before starting
+workers. Only a module with a single top-level `NEEDS_DB = False` (optionally annotated)
+that also passes the existing PostgreSQL dependency checks may enter `integration-nopg`.
+Missing, conditional, computed or conflicting declarations keep the file in the database
+lane. For each file otherwise eligible, the plan reports
+`integration_pg_required:NEEDS_DB:<path>`. Inspect the fixture and collection hook before
+changing a declaration. Leaving out `pg_requirement_flag` preserves dependency-only
+selection. Full runs retain their existing database setup.
+
 ## Task path coordination
 
 The registered project selects a `[tasks]` policy. A task may omit paths at creation.

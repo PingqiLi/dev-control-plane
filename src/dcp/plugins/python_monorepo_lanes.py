@@ -12,7 +12,7 @@ from typing import Any
 
 from ..core.contracts import CheckCommand
 from ..core.test_timings import normalize_lane_family
-from .python_monorepo_pg_tokens import _extract_code_tokens
+from .python_monorepo_pg_tokens import _extract_code_tokens, declares_no_pg
 from .python_test_inputs import (
     _batch_read_git_blobs,
     _candidate_absolute_bases,
@@ -722,6 +722,8 @@ def partition_integration_tests_for_pg(
     markers: Sequence[str] = DEFAULT_PG_INTEGRATION_MARKERS,
     test_roots: tuple[str, ...] = (),
     pg_url_env: str = "DATABASE_URL",
+    pg_requirement_flag: str | None = None,
+    declaration_fallbacks: list[str] | None = None,
     migration_prefixes: tuple[str, ...] = (),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Split targeted integration tests into `(pg_tests, nopg_tests)` with strict fail-closed semantics.
@@ -729,7 +731,8 @@ def partition_integration_tests_for_pg(
     Any file that matches a PG marker (ignoring comments/docstrings), uses a PG fixture from
     ancestor `conftest.py` files, imports a PG helper, carries an explicit `_pg.py`/`_postgres.py`
     suffix, resides under a migration directory, has dynamic imports/fixtures, or cannot be
-    read/parsed from Git remains in `pg_tests`.
+    read/parsed from Git remains in `pg_tests`. An optional module flag further restricts
+    admission to `nopg_tests`, never overriding positive dependency evidence.
     """
     ordered = tuple(dict.fromkeys(integration_tests))
     if not ordered:
@@ -804,6 +807,7 @@ def partition_integration_tests_for_pg(
     helper_paths_needed: set[str] = set()
     decided_pg: set[str] = set(pre_pg)
 
+    missing_declaration: set[str] = set()
     for test_path in ordered:
         if test_path in decided_pg:
             continue
@@ -831,6 +835,8 @@ def partition_integration_tests_for_pg(
             decided_pg.add(test_path)
             continue
 
+        if pg_requirement_flag and not declares_no_pg(tree, pg_requirement_flag):
+            missing_declaration.add(test_path)
         direct_imports = _resolve_direct_local_imports(test_path, tree, known_py, eff_roots)
         if direct_imports is None:
             decided_pg.add(test_path)
@@ -862,6 +868,10 @@ def partition_integration_tests_for_pg(
             if _module_symbols_need_pg(blobs.get(dep_path), imported_names, lowered_markers, pg_fixtures, pg_url_env):
                 needs_pg = True
                 break
+        if not needs_pg and test_path in missing_declaration:
+            if declaration_fallbacks is not None:
+                declaration_fallbacks.append(test_path)
+            needs_pg = True
         if needs_pg:
             pg_tests.append(test_path)
         else:
@@ -889,17 +899,21 @@ def plan_integration_nopg_split(
     targeted_pytest: Any,
 ) -> tuple[tuple[str, ...], tuple[str, ...], list[str], list[str]]:
     """Split targeted integration tests and build the non-PG command."""
+    fallbacks: list[str] = []
     pg_tests, nopg_tests = partition_integration_tests_for_pg(
         repo,
         commit_sha,
         targeted_integration_tests,
+        pg_requirement_flag=vcfg.get("pg_requirement_flag"),
+        declaration_fallbacks=fallbacks,
         markers=markers,
         test_roots=test_roots,
         pg_url_env=pg_url_env,
         migration_prefixes=migration_prefixes,
     )
+    reasons = [f"integration_pg_required:{vcfg['pg_requirement_flag']}:{path}" for path in fallbacks]
     if not nopg_tests:
-        return pg_tests, (), [], []
+        return pg_tests, (), [], reasons
     if vcfg.get("pytest_integration_nopg_argv"):
         nopg_prefix = [str(a) for a in vcfg["pytest_integration_nopg_argv"]]
         if executor == "docker_host":
@@ -911,7 +925,7 @@ def plan_integration_nopg_split(
     else:
         nopg_prefix = list(fast_prefix)
     nopg_cmd = targeted_pytest(nopg_prefix, nopg_tests)
-    reasons = [f"integration_nopg_split:pg={len(pg_tests)},nopg={len(nopg_tests)}"]
+    reasons.insert(0, f"integration_nopg_split:pg={len(pg_tests)},nopg={len(nopg_tests)}")
     return pg_tests, nopg_tests, nopg_cmd, reasons
 
 

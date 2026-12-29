@@ -99,3 +99,38 @@ def _extract_code_tokens(
     except (tokenize.TokenError, IndentationError, ValueError):
         return None
     return tokens
+
+
+def declares_no_pg(tree: ast.Module, flag: str) -> bool:
+    """Require one unconditional literal False and reject ambiguous bindings without importing."""
+    declaration = None
+    for stmt in tree.body:
+        match stmt:
+            case ast.Assign(targets=[ast.Name(id=name) as target], value=ast.Constant(value=False)) \
+                    | ast.AnnAssign(target=ast.Name(id=name) as target, value=ast.Constant(value=False)):
+                if name == flag:
+                    declaration = target
+    if declaration is None:
+        return False
+
+    for node in ast.walk(tree):
+        if node is declaration:
+            continue
+        match node:
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()) if name == flag:
+                return False
+            case ast.alias(name=name, asname=alias) if name == "*" or (alias or name.split(".")[0]) == flag:
+                return False
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef() | ast.ExceptHandler() \
+                    | ast.MatchAs() | ast.MatchStar():
+                if node.name == flag:
+                    return False
+            case ast.MatchMapping(rest=name) if name == flag:
+                return False
+            case ast.Call(func=ast.Name(id="globals" | "locals" | "exec" | "vars")):
+                return False
+            case ast.Attribute(attr=name, ctx=ast.Store() | ast.Del()) if name == flag:
+                return False
+            case ast.Call(func=ast.Name(id="setattr" | "delattr"), args=[_, ast.Constant(value=name), *_]) if name == flag:
+                return False
+    return True
