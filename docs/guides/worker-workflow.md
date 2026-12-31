@@ -4,7 +4,7 @@
 
 ## Select and claim
 
-Run the live project guide first. It lists the allowed category labels, task authority, acceptance rules and project-specific commands. A human can use the first recipe; an agent substitutes its harness (see the [harness identity matrix](../getting-started/agent-setup.md#2-harness-identity-and-owner-matrix)).
+Run the live project guide first. It lists the allowed category labels, task authority, acceptance rules and project-specific commands. A human can use the first recipe; an agent supplies its harness and actual `--author-model` on claim and land (see the [harness identity matrix](../getting-started/agent-setup.md#2-harness-identity-and-owner-matrix)).
 
 ```sh
 dcp guide
@@ -12,11 +12,11 @@ dcp task next --limit 1
 dcp task claim --id <TASK_ID> --harness human --worktree
 ```
 
-Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, optional reference `paths`, `global_conventions`, DAG `upstream_dependencies` and `downstream_dependents`, any injected `compound_lessons`, active `delivery_conflict` contracts, and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
+Confirm `claim_bound` before proceeding. Change into the returned `worktree_path`, then read `dcp task context --id <TASK_ID>` inside that worktree to load acceptance criteria, optional reference `paths`, `global_conventions`, DAG `upstream_dependencies` and `downstream_dependents`, any injected `compound_lessons` and `compound_mount.catalog`, active `delivery_conflict` contracts, and the land checklist. (Do not run `dcp task context --id <TASK_ID> --bind` in your primary checkout; `--worktree` already binds the new worktree.)
 
 Each worker claims its own task in a separate worktree. Independent top-level DAG tasks can start together without artificial file splitting (`dcp task orchestrate` and `dcp task next` automatically elevate upstream prerequisites of high-priority gates/goals). If the live guide permits parallel plans, use the ordinary claim above even when two tasks touch the same file, shared interface, or refactor. That overlap alone needs no extra reservation, plan edit or wait. If parallel submissions collide on `dcp land` (text conflict or combined integration check failure), DCP attaches the intervening tasks' contracts (`conflict_context` / `delivery_conflict`) so the submitting author can reconcile both sides' requirements in the original worktree and land both changes cleanly. The current claim receipt identifies any actual reservations. When resuming an existing claim, refresh the guide and task context before relying on a saved instruction.
 
-The CLI keeps the claim credential in the worktree binding and omits it from normal receipts. Run the following commands from that worktree. Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID>`. [Coordination](coordination.md)
+The CLI keeps the claim credential in the worktree binding and omits it from normal receipts. Run the following commands from that worktree. Refresh a long-running claim with `dcp task heartbeat --id <TASK_ID>`. For a claimed task use `--bound` on `task block`, `task escalate`, `task requeue`, `task complete` and `task cancel`. If the binding fails, verify the original claim and worktree before proceeding. Heartbeat, acknowledgement, path release and land use the matching binding automatically. Reserve explicit credentials for trusted automation. [Coordination](coordination.md)
 
 ## Coordinate path changes
 
@@ -54,7 +54,7 @@ git ls-remote canonical refs/staging/T-1
 Confirm that SHA matches the candidate. Use the live guide's delivery command, including `--pr <PR_NUMBER>` for `github_pr` delivery. A `local_main` submission with explicit identifiers is:
 
 ```sh
-dcp land --wait --commit <SHA> --task <TASK_ID>
+dcp land --wait --commit <SHA> --task <TASK_ID> --author-model <MODEL>
 ```
 
 HTTP 202 means queued. Wait for `operation.state` to reach `succeeded` and check `task_completion.state`. For `awaiting_acceptance`, the independent reviewer takes over. After a wait timeout, run the receipt's `follow_up_command`. For an `uncertain` write, check the authoritative ref or provider and [settle the original operation](../concepts/delivery-and-settlement.md#resolve-an-uncertain-write).

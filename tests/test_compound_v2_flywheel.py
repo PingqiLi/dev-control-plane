@@ -304,8 +304,10 @@ def test_guide_describes_author_lessons_only_when_enabled(db, enabled, inject):
     rules = [line for line in response.body["markdown"].splitlines() if "compound_lessons" in line]
     if enabled and inject:
         rule, = rules
-        for term in ("claiming", "dcp task context", "mechanism", "check", "before coding",
-                     "before `dcp land --wait", "compound_more_cards", "overlapping modules"):
+        for key in ("context", "land"):
+            assert response.body["markdown"].count(response.body["commands"][key]) == 1
+        for term in ("claiming", "compound_mount.catalog", "mechanism", "check", "before coding",
+                     "before landing", "compound_more_cards", "overlapping modules"):
             assert term in rule
     else:
         assert rules == []

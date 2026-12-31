@@ -70,15 +70,15 @@ def list_audit_page(db: Any, pid: str, query: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def append_compound_guide_rule(rules: list[str], config: dict[str, Any], commands: dict[str, str]) -> None:
+def append_compound_guide_rule(rules: list[str], config: dict[str, Any]) -> None:
     if is_compound_subfeature_enabled(config, "inject_author"):
         solutions_dir = resolve_compound_config(config)["solutions_dir"]
         rules.append(
-            f"After claiming a task, read `compound_lessons` and scan `compound_mount.catalog` in `{commands['context']}` "
-            f"(even if `paths` is empty or unmatched). Use each lesson's `mechanism` and `check` as guardrails before "
-            f"coding and verify them before `{commands['land']}`. Consult `compound_more_cards` and relevant cards in "
+            "After claiming, read `compound_lessons` and scan `compound_mount.catalog` in task context "
+            "(even if `paths` is empty or unmatched). Use each lesson's `mechanism` and `check` as guardrails before "
+            "coding and verify them before landing. Consult `compound_more_cards` and relevant cards in "
             f"`{solutions_dir}/` when touching overlapping modules. On rework after review rejection, add regression "
-            f"tests for fixed major/blocker findings in the same commit; for reusable cross-module contract pitfalls or "
+            "tests for fixed major/blocker findings in the same commit; for reusable cross-module contract pitfalls or "
             f">=2 rework rounds (never trivial typos), update or add a concise card under `{solutions_dir}/` in the same commit."
         )
     if is_compound_subfeature_enabled(config, "inject_review"):

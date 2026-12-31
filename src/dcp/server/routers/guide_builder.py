@@ -15,6 +15,7 @@ from ...pipeline.github_policy import resolve_github_sync_policy
 from ...pipeline.milestone_views import has_acceptance_rules, parse_acceptance_rules, parse_milestone_views
 from ...plugins.protocol import resolve_review_mode
 from ...pipeline.review_policy import has_review_routing_policy, ordered_exempt_labels, pre_land_config
+from ..ui.worker_commands import worker_commands
 from .compound import append_compound_guide_rule
 
 
@@ -60,18 +61,14 @@ def _path_scope_rule(config, caps):
 
 def _recovery_rule(commands):
     return (
-        f"Check `{commands['status_operation']}` after a wait timeout or a path wait. Track the existing operation. "
-        "To stop a queued or running operation explicitly, run `dcp operations cancel --operation <OP_ID>` "
-        "(or replace an active delivery with `dcp land --supersede <OLD_OP_ID>`). "
-        "When the base advances, let Core recheck and update the branch if required. "
-        "For parallel merge conflicts or combined integration failures, read the attached intervening task contracts "
-        "(`conflict_context` / `delivery_conflict`) and reconcile both sides' requirements in the original worktree "
-        "before retesting and resubmitting; escalate genuine requirement contradictions. Reproduce review findings, "
-        "repair the checklist and retest before submitting a new commit. For infrastructure failures, retry only "
-        "after recovery and within budget. Stop identical retries without new evidence and record a resume point. "
-        "Escalate only unresolved requirements, authorization or mandatory signoff. For rework_arbitration read the "
-        "current decision_id. For an uncertain operation verify external side effects, then settle the observed "
-        f"version with `{commands['resolve']}`."
+        f"On timeout or path wait track `{commands['status_operation']}`. Cancel explicitly with "
+        "`dcp operations cancel --operation <OP_ID>` or replace with `dcp land --supersede <OLD_OP_ID>`. "
+        "When the base advances let Core recheck. For merge conflicts or combined failures read "
+        "conflict_context / delivery_conflict, integrate both contracts in the original worktree and retest. "
+        "Reproduce review findings and fix the checklist. For infrastructure failures retry within budget "
+        "after recovery. Stop identical retries without new evidence and save a resume point. Escalate unresolved "
+        "requirements, authorization or mandatory signoff. Use the current decision_id for rework_arbitration. "
+        f"Verify external effects of an uncertain operation before settling its observed version with `{commands['resolve']}`."
     )
 
 
@@ -134,15 +131,8 @@ def _build_guide_commands(
             else f'dcp task update --project {pid} --id <TASK_ID> --track <bug|roadmap|chore|post-gate|gate>{paths_flag} --reason "<reason>"'
         ),
         "claim": f"dcp task claim --project {pid} --id <TASK_ID> --harness <HARNESS> --author-model <model>",
-        "claim_worktree": (
-            f"dcp task claim --project {pid} --id <TASK_ID> --harness <HARNESS> --worktree --author-model <model>"
-        ),
-        "block": f'dcp task block --project {pid} --id <TASK_ID> --claim-token <TOKEN> --kind external_wait --reason "<reason>"',
+        **worker_commands(pid, delivery_mode),
         "unblock": f'dcp task unblock --project {pid} --id <TASK_ID> --note "<note>"',
-        "escalate": (
-            f'dcp task escalate --project {pid} --id <TASK_ID> --harness <HARNESS> --claim-token <TOKEN> --reason "<decision needed>" '
-            f'--question "<question>" --option "Approve & unblock::approve_and_unblock::Proceed with authorized input"'
-        ),
         "decision": (
             f"dcp task decision --project {pid} --id <TASK_ID> --decision-id <DECISION_ID> "
             """--answer '{"question_id":"<QUESTION_ID>","option_id":"<OPTION_ID>"}'"""
@@ -153,14 +143,11 @@ def _build_guide_commands(
         "rebuttal": (
             f'dcp task rebuttal --project {pid} --id <TASK_ID> --finding-id <FID> --commit <SHA> --evidence "<proof>"'
         ),
-        "context": f"dcp task context --project {pid} --id <TASK_ID>",
-        "ack": f"dcp task ack --project {pid} --id <TASK_ID> --rev <REV> --claim-token <TOKEN>",
         "status_operation": f"dcp status --project {pid} --operation <OP_ID>",
         "resolve": (f"dcp recover resolve --project {pid} --operation <OP_ID> --version <VER> "
                     """--outcome <verified-outcome> --evidence '{"verified":"<evidence>"}'"""),
-        "land": f"dcp land --wait --project {pid} --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>",
         "catalog_governance": (
-            f'dcp land --wait --project {pid} --commit <SHA> --catalog-governance-reason "<reason>"'
+            f'dcp land --wait --project {pid} --commit <SHA> --author-model <model> --catalog-governance-reason "<reason>"'
         ),
         "sync_github": f"dcp task sync-github --project {pid}",
     }
@@ -168,10 +155,8 @@ def _build_guide_commands(
         del commands["catalog_governance"]
     if not github_sync_enabled:
         del commands["add_sync_github"], commands["sync_github"]
-    if delivery_mode == "github_pr":
-        for key in ("land", "catalog_governance"):
-            if key in commands:
-                commands[key] += " --pr <PR_NUMBER>"
+    if delivery_mode == "github_pr" and has_catalog_path:
+        commands["catalog_governance"] += " --pr <PR_NUMBER>"
     return commands
 
 
@@ -200,12 +185,13 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         has_catalog_path=has_catalog_path, github_sync_enabled=github_sync_enabled,
         delivery_mode=delivery_mode, omit_ordinary_paths=omit_paths,
     )
-    delivery_rule = ("Confirm the candidate commit is pushed to the authoritative repository/staging ref "
-                     "(for remote canonical repos push first, e.g. `git push <remote> HEAD:refs/staging/<TASK_ID>`; "
-                     "local `dcp init` checkouts stage `dcp-local` automatically). "
-                     f"Run `{commands['land']}`. Without --wait, exit 0 for HTTP 202 only confirms enqueue. "
-                     "Check operation.state and task_completion.state (done or awaiting_acceptance). "
-                     "On timeout retain and run follow_up_command.")
+    stage = ("Push the PR branch and supply its PR number." if delivery_mode == "github_pr" else
+             "For remote canonical repos run `git push <remote> HEAD:refs/staging/<TASK_ID>`. Local `dcp init` stages `dcp-local` automatically.")
+    delivery_rule = (
+        f"{stage} Land from the bound worktree. HTTP 202 only confirms enqueue. "
+        "Confirm operation.state=succeeded. Check task_completion.state for done or awaiting_acceptance (independent review pending). "
+        "On timeout follow the original operation via follow_up_command."
+    )
     recovery_rule = _recovery_rule(commands)
     scope_rule = _path_scope_rule(cfg, caps)
     prefix_summary = (
@@ -222,7 +208,8 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         f"- **Task Authority**: `{task_authority}` | **GitHub Sync**: `{gh_status}`, auto_close_on_complete={gh_policy['auto_close_on_complete']} (default False)",
         f"- **Category Labels -> Prefix**: {prefix_summary}",
         f"- **Allowed Harnesses**: {harnesses_str}", lang_line,
-        f"- Claim in an isolated worktree with `{commands['claim_worktree']}`, then `cd` into the returned `worktree_path` before reading context or editing code. Codex and Antigravity always use their session env var (do not pass a conflicting `--owner`); `claude-code` (`CLAUDE_CODE_SESSION_ID`), `generic` (`DCP_THREAD_ID`), and `human --worktree` auto-resolve when available (otherwise pass `--owner`; aliases such as `claude` and `human` are accepted).",
+        "- Confirm claim_bound and `cd` into worktree_path before context or edits. If setup fails, check the original claim before retrying. "
+        "Use the binding for credentials. Filter both output streams per repository instructions. Keep raw receipts out of logs.",
     ]
     if caps["mode"] == "read_only":
         read_commands = {k: commands[k] for k in ("guide", "next", "context", "status_operation")}
@@ -235,14 +222,11 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
             k: commands[k]
             for k in ("next", "claim", "claim_worktree", "context", "ack", "decision", "land", "status_operation", "resolve")
         }
-        compact_cmds = [
-            commands[k]
-            for k in ("next", "claim_worktree", "context", "ack", "decision", "land", "status_operation", "resolve")
-        ]
+        essential = ("next", "claim_worktree", "context", "ack", "land", "status_operation")
         return {"project_id": pid, "task_authority": task_authority, "category_labels": category_labels,
-                "path_capabilities": caps,
-                "commands": subset, "markdown": "\n".join([*md_lines, scope_rule, delivery_rule, recovery_rule, "```bash",
-                                                          *compact_cmds, "```"])}
+                "path_capabilities": caps, "commands": subset,
+                "markdown": "\n".join([*md_lines, "Read the full guide before writing.", scope_rule,
+                                       delivery_rule, recovery_rule, "```bash", *(commands[k] for k in essential), "```"])}
     md_lines.append("## Rules")
     milestone_views = parse_milestone_views(cfg)
     milestone_views_dicts = [v.to_dict() for v in milestone_views]
@@ -251,25 +235,27 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
 
     rules = [
         ("Local-First DCP TaskBoard is the task authority." if task_authority == "dcp"
-         else "GitHub Issues are the task authority; DCP mirrors them."),
+         else "GitHub Issues are the task authority. DCP mirrors them.")
+        + " **NEVER** bypass `task add` / `task update` with raw Issue CLIs."
+        + (" Use --sync-github for authorized mirror writes." if github_sync_enabled else ""),
         delivery_rule, recovery_rule,
-        "**NEVER** bypass `task add` / `task update` by calling raw external Issue CLIs (e.g. `gh issue create`/`edit`).",
-        f"Run `{commands['init']}` once at repo root to write `.dcp.toml`. Read tasks from tasks[] and the author packet from context. Use the worktree binding for the claim credential. Keep raw machine receipts out of logs. If context.spec_changed, read the revised contract before acknowledging it.",
+        "Codex and Antigravity use the current session without an owner override. Claude Code (CLAUDE_CODE_SESSION_ID), generic "
+        "(DCP_THREAD_ID) and human --worktree infer an owner when available. Otherwise supply --owner. "
+        "Pass --author-model or set DCP_AUTHOR_MODEL on claim and land.",
+        f"Read the current contract and checks. If context.spec_changed, read the revision before `{commands['ack']}`.",
         "On `task update`, `--add-label`/`--remove-label`/`--track` edit labels incrementally; `--label` replaces ALL existing labels (including category prefix labels).",
-        "Pass `--author-model <model>` (or set `DCP_AUTHOR_MODEL`) on claim/land. "
-        + (
-            "Ordinary code paths need no `--paths` declaration (lean author context omits ordinary paths and lists "
-            "only authorized protected/sensitive paths); "
-            if caps.get("mode") == "adaptive" and caps.get("automatic_delivery") is True and caps.get("parallel_paths") is True
-            else "`--paths` is an optional starting reference (not a file fence where adaptive rules apply); "
-        )
-        + "use `dcp task orchestrate` / `dcp task next` to identify independent top-level "
+        scope_rule + " Use `dcp task orchestrate` / `dcp task next` to identify independent top-level "
         "DAG tasks for parallel execution (gate/high-priority goal prerequisites automatically inherit priority). "
-        + scope_rule +
-        f" Inspect `global_conventions`, `upstream_dependencies`, and `downstream_dependents` in task context, trace "
+        "Inspect `global_conventions`, `upstream_dependencies`, and `downstream_dependents` in task context, trace "
         f"real callers/consumers end-to-end, and check candidate impact with `{commands['candidate_checks']}` before landing.",
-        f"**Lifecycle FSM & Human Decisions**: When blocked by missing operator authorization, policy trade-off, or scope exception, **NEVER** bury it silently with `{commands['block']}`; call `task escalate` with structured options so it enters the human decision inbox immediately (automatically tagging the active session; pass `--harness` when multiple session env vars exist, or `--session`/`--session-label` if needed). Use `task block --kind external_wait` only for objective external waits (and `--kind parked` for long-term deferred items). Use `{commands['evidence_wait']}` after landing code that only awaits runtime evidence, and `{commands['rebuttal']}` to attach structured counter-evidence to an acceptance finding.",
-        "**Hard vs Exploratory Criteria**: Use `--ac` for hard, blocking acceptance criteria that must be delivered and verified. Use optional `--exploratory-ac` for side-by-side discovery/observation items that require an evidence-backed conclusion (or a concrete negative/no-action/deferred rationale) without blocking the main task on honest negative findings.",
+        "Use --depends-on to block starting, --acceptance-dep to block completion only, "
+        "and --affiliate or --optional-dep for non-blocking links. Use `--ac` for hard outcomes and "
+        "`--exploratory-ac` for evidence-backed conclusions, including negative results.",
+        f"Missing authority or a policy choice requires `task escalate` with options. Use `{commands['block']}` "
+        "only for external waits (--kind parked for long deferrals). For claimed tasks use the owner's "
+        "bound worktree. Omit --bound only for an authorized action on an unclaimed task. Use --blocked-reason at creation.",
+        f"After landing, use `{commands['evidence_wait']}` for pending runtime evidence, "
+        f"or `{commands['rebuttal']}` for counter-evidence to a finding.",
     ]
     pre_cfg = pre_land_config(spec)
     review_routing = {}
@@ -303,7 +289,7 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
         rules.append(
             f"This project uses a Goal Catalog. {category_rule}**Task Track** (`--track <bug|roadmap|chore|post-gate|gate>`, {req_word} on task creation).{cat_note}"
         )
-    append_compound_guide_rule(rules, cfg, commands)
+    append_compound_guide_rule(rules, cfg)
     md_lines.extend(f"{i}. {rule}" for i, rule in enumerate(rules, 1))
 
     if gc_enabled:
@@ -420,10 +406,9 @@ def build_guide(spec, prefix_rules, review_gate, *, compact=False):
             "```bash",
             commands["add"],
             *([commands["add_gate"]] if "add_gate" in commands else []),
-            commands["add_blocked"],
-            *([commands["add_sync_github"]] if github_sync_enabled else []),
             commands["update"],
             commands["claim_worktree"],
+            commands["context"],
             commands["escalate"],
             commands["land"],
             *([commands["catalog_governance"]] if "catalog_governance" in commands else []),

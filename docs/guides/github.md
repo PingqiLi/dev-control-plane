@@ -39,9 +39,11 @@ When both are configured, `--webhook-secrets-config` overrides `DCP_WEBHOOK_SECR
 
 `delivery_mode` selects the target. A local provider or `merge.local_only = true` requires `local_main`. A GitHub project can also explicitly select local-main delivery. Git backup has its own opt-in `[git_backup]` section with the remote URL and credential variable name.
 
+Run the PR delivery command from the matching bound worktree.
+
 ```sh
 dcp pr --aggregate pr:<PR_NUMBER> --commit <SHA>
-dcp land --wait --pr <PR_NUMBER> --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
+dcp land --wait --pr <PR_NUMBER> --commit <SHA> --task <TASK_ID> --author-model <MODEL>
 dcp project backup --project <PROJECT_ID> --status
 ```
 

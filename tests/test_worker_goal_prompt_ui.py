@@ -8,6 +8,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from dcp.cli.main import build_parser
+from test_docs_as_caller import argv, examples
 from dcp.core import ProjectSpec, StateDB, TaskSpec
 from dcp.server import ControlPlaneApp
 from dcp.server.ui import ASSETS, UI_CSS, UI_JS, render_board_page
@@ -38,6 +40,24 @@ def _extract_prompt_config(doc: str) -> dict:
     return json.loads(html_lib.unescape(m.group(1)))
 
 
+def _check_worker_commands(prompt, task_id, *, pr=False, coordinator=False):
+    parser = build_parser()
+    assert "--claim-token" not in prompt and "task.claim_token" not in prompt
+    parsed = [parser.parse_args(argv(cmd)) for cmd in examples(prompt)
+              if cmd.startswith(("dcp task claim ", "dcp task escalate ", "dcp task block ", "dcp land "))]
+    assert all(args.task_id == task_id for args in parsed)
+    claim, = [a for a in parsed if getattr(a, "action", None) == "claim"]
+    assert claim.worktree and claim.author_model and claim.harness == "codex"
+    land, = [a for a in parsed if a.command == "land"]
+    assert land.commit == "HEAD" and land.wait and land.author_model == claim.author_model
+    assert bool(land.pr_number) == pr
+    block, = [a for a in parsed if getattr(a, "action", None) == "block"]
+    assert block.bound and block.block_kind == "external_wait"
+    decisions = [a for a in parsed if getattr(a, "action", None) == "escalate"]
+    assert [a.bound for a in decisions] == ([True, False] if coordinator else [True])
+    assert all(a.question and a.options for a in decisions)
+
+
 def test_worker_prompt_default_limit_4_and_chrome_reexport() -> None:
     assert chrome_build_worker_prompt is build_worker_prompt
 
@@ -46,11 +66,9 @@ def test_worker_prompt_default_limit_4_and_chrome_reexport() -> None:
     assert "dcp task next --project demo --limit 4" in auto_prompt
     assert "--limit 1" not in auto_prompt
     assert "`paths`" in auto_prompt and "owned_paths" not in auto_prompt
-    assert "dcp task claim --project demo --id <TASK_ID> --worktree --harness <HARNESS>" in auto_prompt
-    assert "--author-model <MODEL>" in auto_prompt
+    _check_worker_commands(auto_prompt, "T-1")
     assert "cd <worktree_path>" in auto_prompt
     assert "dcp task context --project demo --id <TASK_ID>" in auto_prompt
-    assert "dcp land --project demo --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>" in auto_prompt
     assert "git push <remote> HEAD:refs/staging/<TASK_ID>" in auto_prompt
     assert "--option " in auto_prompt
     assert "严禁直接推送 `trunk`" in auto_prompt
@@ -67,29 +85,8 @@ def test_worker_prompt_default_limit_4_and_chrome_reexport() -> None:
         has_pre_land_review=True,
     )
     assert "dcp task next" not in targeted
-    assert "dcp task claim --project demo --id CORE-42 --worktree --harness <HARNESS>" in targeted
+    _check_worker_commands(targeted, "CORE-42", pr=True)
     assert "dcp task context --project demo --id CORE-42" in targeted
-    assert "dcp land --project demo --pr <PR_NUMBER> --task CORE-42 --commit HEAD --wait" in targeted
-    assert "dcp task escalate --project demo --id CORE-42" in targeted
-    assert "dcp task block --project demo --id CORE-42" in targeted
-    assert (
-        'dcp task escalate --project demo --id CORE-42 --claim-token <CLAIM_TOKEN> --reason "<原因>" --question "<问题>"'
-        in targeted
-    )
-    assert (
-        'dcp task block --project demo --id CORE-42 --claim-token <CLAIM_TOKEN> --reason "<阻塞与恢复条件>"'
-        in targeted
-    )
-    assert "task.claim_token" in auto_prompt
-    assert "--claim-token <CLAIM_TOKEN>" in auto_prompt
-    assert (
-        'dcp task escalate --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<原因>" --question "<问题>"'
-        in auto_prompt
-    )
-    assert (
-        'dcp task block --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<阻塞与恢复条件>"'
-        in auto_prompt
-    )
     assert "compound_lessons" in targeted
     assert "--catalog-governance-reason" in targeted
     assert "合入前预审返回返工意见" in targeted
@@ -129,9 +126,9 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     assert "dcp status --project demo --operation <OP_ID>" in prompt
     # 3. Controller & Multi-Agent parallelism
     assert "2–4 个子代理/Worker" in prompt
-    assert "dcp task claim --project demo --id <TASK_ID> --worktree" in prompt
+    _check_worker_commands(prompt, "T-1", coordinator=True)
     assert "dcp res" in prompt
-    assert "dcp land --project demo --task <TASK_ID> --commit HEAD --wait" in prompt
+    assert "dcp task context --project demo --id <TASK_ID>" in prompt
     assert "git push <remote> HEAD:refs/staging/<TASK_ID>" in prompt
     # 4. Constraints
     assert "dcp guide --project demo" in prompt
@@ -141,22 +138,8 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
     assert "compound_lessons" in prompt
     assert "--catalog-governance-reason" in prompt
     assert "合入前预审返回返工意见" in prompt
-    assert "dcp task escalate --project demo" in prompt
-    assert (
-        'dcp task escalate --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<原因>" --question "<问题>"'
-        in prompt
-    )
-    assert (
-        'dcp task block --project demo --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason "<阻塞与恢复条件>"'
-        in prompt
-    )
-    assert (
-        'dcp task escalate --project demo --id <TASK_ID> --reason "<原因>" --question "<问题>"'
-        in prompt
-    )
     assert "已领取任务（claimed）" in prompt
     assert "未领取任务的协调升级（unclaimed）" in prompt
-    assert "task.claim_token" in prompt
     # 5. Termination
     assert "- (a)" in prompt and "- (b)" in prompt and "- (c)" in prompt
     assert "禁止提前停止" in prompt
@@ -167,7 +150,7 @@ def test_goal_prompt_follows_5_part_closed_loop_control_theory() -> None:
         anchor_task_ids=("REL-1",),
         delivery_mode="github_pr",
     )
-    assert "dcp land --project gh-proj --pr <PR_NUMBER> --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>" in plain_gh
+    _check_worker_commands(plain_gh, "T-1", pr=True, coordinator=True)
     assert "refs/staging" not in plain_gh
     assert "PR 分支" in plain_gh
     assert "compound_lessons" not in plain_gh

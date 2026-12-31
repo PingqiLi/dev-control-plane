@@ -91,15 +91,15 @@ def test_guide_exposes_claim_worktree_and_updates_full_and_compact_markdown(tmp_
     assert expected_worktree_claim in compact_bash
     assert expected_legacy_claim not in compact_bash
 
-    # Escalate and block commands in guide are harness-neutral and include --claim-token
+    # Escalate and block commands in guide are harness-neutral and require the owner binding
     assert "--harness codex" not in full["commands"]["escalate"]
     assert "--harness <HARNESS>" in full["commands"]["escalate"]
-    assert "--claim-token <TOKEN>" in full["commands"]["escalate"]
-    assert "--claim-token <TOKEN>" in full["commands"]["block"]
+    for action in ("escalate", "block"):
+        assert parser.parse_args(argv(full["commands"][action])).bound
     assert "CLAUDE_CODE_SESSION_ID" in full["markdown"]
     assert "DCP_THREAD_ID" in full["markdown"]
     assert "human --worktree" in full["markdown"]
-    assert "refs/staging/<TASK_ID>" in full["markdown"]
+    assert ("refs/staging/<TASK_ID>" in full["markdown"]) == (provider == "local")
 
 
 def test_cli_help_grouping_and_session_start_claim_worktree_guidance() -> None:
@@ -201,3 +201,12 @@ def test_guide_claim_worktree_executes_and_binds_real_worktree(
     assert pointer["claim_token"] not in json.dumps(receipt)
     # Primary mirror checkout remains unbound
     assert read_local_claim_state(mirror) is None
+    block_args = ["--db", str(db), *argv(guide["commands"]["block"])]
+    assert cli_main(block_args) != 0
+    assert "no matching local claim" in capsys.readouterr().err
+    assert app.tasks.get("demo", "T-1").state == "claimed"
+    monkeypatch.chdir(wt_path)
+    assert cli_main(block_args) == 0
+    blocked = capsys.readouterr()
+    assert pointer["claim_token"] not in blocked.out + blocked.err
+    assert app.tasks.get("demo", "T-1").state == "blocked"

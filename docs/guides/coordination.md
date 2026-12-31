@@ -10,7 +10,8 @@ Only request a release when the conflict receipt identifies a blocking holder an
 dcp msg request-release --to-task T-2 --from-task T-1 --paths src/export.py --harness codex
 dcp msg wait --reply-to <MESSAGE_ID> --kind paths_released --timeout 60
 dcp msg inbox --task T-2
-dcp task release-paths --id T-2 --paths src/export.py --claim-token <TOKEN>
+# From the holder’s bound worktree
+dcp task release-paths --id T-2 --paths src/export.py
 ```
 
 ## Wait for a delivery path

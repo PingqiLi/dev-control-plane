@@ -227,10 +227,10 @@ def test_worker_prompt_is_v1_accurate_project_aware_and_supports_task_id() -> No
     assert "data-auto-template=" in html and "data-targeted-template=" in html
     assert "dcp guide --project demo" in html
     assert "dcp task next --project demo --limit 4" in html
-    assert "--worktree --harness" in html
+    assert "--worktree" in html and "--harness" in html
     assert "cd &lt;worktree_path&gt;" in html
     assert "dcp task context --project demo --id &lt;TASK_ID&gt;" in html
-    assert "dcp land --project demo --task &lt;TASK_ID&gt; --commit HEAD --wait" in html
+    assert "dcp land --wait --project demo" in html and "--author-model" in html
     assert "dcp task escalate --project demo" in html
     assert "dcp task block --project demo" in html
     assert "严禁直接推送 `trunk`" in html
@@ -244,7 +244,7 @@ def test_worker_prompt_is_v1_accurate_project_aware_and_supports_task_id() -> No
         projects=[gh_proj], active_project=gh_proj, tasks=[], progress={"total": 0},
         ready_next_ids=set(), operations=[], health={"status": "ok"},
     )
-    assert "dcp land --project ghdemo --pr &lt;PR_NUMBER&gt; --task &lt;TASK_ID&gt; --commit HEAD --wait" in gh_html
+    assert "dcp land --wait --project ghdemo --pr &lt;PR_NUMBER&gt;" in gh_html
 
     full_proj = {
         "project_id": "full",

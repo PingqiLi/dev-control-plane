@@ -55,7 +55,7 @@ headless writer. An unconfirmed wake needs inspection before another attempt.
    data and check both sides of the conflict.
 3. Integrate compatible behavior, run the affected tests, create a new
    commit and stage it through the normal project workflow. Submit
-   `dcp land --wait --task <TASK_ID> --commit <SHA>` from the bound worktree.
+   `dcp land --wait --task <TASK_ID> --commit <SHA> --author-model <MODEL>` from the bound worktree.
    A new commit must pass its own checks. If the acceptance criteria cannot
    both hold, use the existing task decision flow to clarify the requirement.
 

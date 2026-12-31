@@ -49,12 +49,12 @@ def _init_local_repo(tmp_path: Path) -> tuple[Path, Path]:
 
 
 # ---------------------------------------------------------------------------
-# 1. [CTX-H5] guide_builder.py: block --claim-token & harness-neutral claim
+# 1. [CTX-H5] guide_builder.py: block --bound & harness-neutral claim
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("provider", ["local", "github"])
-def test_guide_block_has_claim_token_and_claim_is_harness_neutral(tmp_path: Path, provider: str) -> None:
+def test_guide_block_requires_binding_and_claim_is_harness_neutral(tmp_path: Path, provider: str) -> None:
     app = ControlPlaneApp(StateDB(tmp_path / f"{provider}.db"))
     app.projects.register(
         ProjectSpec(
@@ -72,10 +72,10 @@ def test_guide_block_has_claim_token_and_claim_is_harness_neutral(tmp_path: Path
     full = app.dispatch("GET", "/v1/projects/demo/guide").body
     compact = app.dispatch("GET", "/v1/projects/demo/guide", query={"compact": "true"}).body
 
-    assert "--claim-token <TOKEN>" in full["commands"]["block"]
+    assert "--bound" in full["commands"]["block"]
     assert full["commands"]["block"] in full["markdown"]
     parsed_block = parser.parse_args(argv(full["commands"]["block"]))
-    assert parsed_block.claim_token == "claim-token"
+    assert parsed_block.bound and parsed_block.claim_token is None
 
     for guide in (full, compact):
         claim_cmd = guide["commands"]["claim"]
@@ -104,21 +104,17 @@ def test_goal_prompt_branches_delivery_instructions_for_github_pr_and_local_main
     gh_prompt = build_goal_prompt("gh-demo", delivery_mode="github_pr", **scope_kw)
     assert "refs/staging" not in gh_prompt
     assert "PR 分支" in gh_prompt
-    assert (
-        "dcp land --project gh-demo --pr <PR_NUMBER> --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>"
-        in gh_prompt
-    )
+    assert "--pr <PR_NUMBER>" in gh_prompt
 
     local_prompt = build_goal_prompt("local-demo", delivery_mode="local_main", **scope_kw)
     assert "git push <remote> HEAD:refs/staging/<TASK_ID>" in local_prompt
-    assert "dcp land --project local-demo --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>" in local_prompt
     assert "--pr <PR_NUMBER>" not in local_prompt
 
     for text in (gh_prompt, local_prompt):
         for cmd in examples(text):
             if cmd == "dcp res":
                 continue
-            parser.parse_args(argv(cmd, CLAIM_TOKEN="ct-xyz"))
+            parser.parse_args(argv(cmd))
 
     modal_html = render_worker_prompt_modal(
         active_pid="gh-demo",
@@ -598,7 +594,7 @@ function bootApp({ hash = "", layout = "list", initialCards = [], withTimer = tr
   });
   assert.equal(validDg.open, true, "valid encoded domain-group hash must open details");
 
-  // 2. Copy worker command includes --worktree --author-model <MODEL>, cd <worktree_path>, and updated comment
+  // 2. Copied startup checks policy and current task before a worker may claim
   const copyBtn = new El("button");
   copyBtn.className = "js-copy-worker-cmd";
   copyBtn.dataset = { project: "demo", task: "UI-311" };
@@ -607,7 +603,9 @@ function bootApp({ hash = "", layout = "list", initialCards = [], withTimer = tr
   assert.equal(badHash.copied.length, 1);
   const workerCmd = badHash.copied[0];
   assert(workerCmd.includes("--worktree --author-model <MODEL>"), workerCmd);
-  assert(workerCmd.includes("cd <worktree_path> && dcp task context --project 'demo' --id 'UI-311'"), workerCmd);
+  assert(workerCmd.includes("dcp guide --project 'demo'"), workerCmd);
+  assert(workerCmd.includes("dcp task show --project 'demo' --id 'UI-311'"), workerCmd);
+  assert(workerCmd.includes("claim_bound") && !workerCmd.includes("dcp task claim"), workerCmd);
   assert(!workerCmd.includes("其他工具还需在 claim 命令中加 --owner"), workerCmd);
 
   // 3. Elapsed timer starts dynamically when active task arrives via live-sync (and only registers once)

@@ -3657,9 +3657,11 @@
       const tid = copyBtn.dataset.task;
       const shellQuote = value => "'" + value.replaceAll("'", `'"'"'`) + "'";
       const cmd = [
-        "# 设置 DCP_HARNESS（默认 codex；可选 antigravity/claude-code/human），claude-code/generic/human --worktree 会自动解析归属（无会话变量时补 --owner）；先 cd 到回执的 worktree_path 再读上下文。",
-        `dcp task claim --project ${shellQuote(pid)} --id ${shellQuote(tid)} --harness "\${DCP_HARNESS:-codex}" --worktree --author-model <MODEL>`,
-        `cd <worktree_path> && dcp task context --project ${shellQuote(pid)} --id ${shellQuote(tid)}`,
+        "# 先读仓库 AGENTS.md，按项目要求过滤回执。",
+        `dcp guide --project ${shellQuote(pid)}`,
+        `dcp task show --project ${shellQuote(pid)} --id ${shellQuote(tid)}`,
+        "# 仅当允许写入且任务就绪时，按 Guide 认领独立工作树（--worktree --author-model <MODEL>）并交付。",
+        "# 核实 claim_bound 后进入 worktree_path，再按 Guide 读取任务合同。已认领时先核对归属，勿重复认领。",
       ].join("\n");
       await globalThis.__DCP_PRIMARY_UX__?.copyTextWithFallback?.({
         text: cmd,

@@ -4,52 +4,18 @@ After registering a repository with `dcp init`, give your coding agents a short,
 
 ## 1. Drop-in template for your repository (`AGENTS.md` / `CLAUDE.md`)
 
-Copy the block below into your repository's `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` and replace `<PROJECT_ID>` if you want an explicit project flag (inside a repo anchored with `.dcp.toml`, DCP infers the project automatically):
+Copy the block below into your repository's `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` (inside a repo anchored with `.dcp.toml`, DCP infers the project automatically):
 
 ````markdown
 ## Delivery workflow (Dev Control Plane)
 
-This repository is coordinated through Dev Control Plane (DCP). Do not edit code directly in the primary checkout and do not push directly to the target branch.
+For read-only orientation use `dcp guide --compact`. Before task changes, claims or delivery, read `dcp guide` for the current project policy and command examples. Refresh it after handoff. Use the configured task authority and mirror through DCP.
 
-1. **Load the live project contract first:**
-   ```sh
-   dcp guide
-   ```
-   Read the returned task authority, path policy, allowed category labels, verification rules and delivery command. Refresh the guide when resuming from a saved prompt.
-
-2. **Pick or claim one task in an isolated worktree:**
-   ```sh
-   dcp task next --limit 1
-   dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree --author-model <MODEL>
-   ```
-   Change into the returned `worktree_path`, then read the current task context before editing:
-   ```sh
-   dcp task context --id <TASK_ID>
-   ```
-   If `compound_lessons` are returned, read every lesson's `mechanism` and `check` before writing code and re-verify them before landing.
-
-3. **Implement and test in the bound worktree**
-   - Under adaptive parallel paths, ordinary code paths need no `--paths` declaration; the default author context omits ordinary paths and lists only authorized protected/sensitive paths (not a file fence). Read `global_conventions`, `upstream_dependencies`, and `downstream_dependents` in task context to preserve cross-layer contracts end-to-end.
-   - When the live guide permits parallel plans, independent top-level DAG tasks can run concurrently in separate worktrees even if they touch the same file, shared interface, or refactor (upstream prerequisites of high-priority goals/gates automatically inherit priority in `dcp task next` and `dcp task orchestrate`). Check the current claim receipt for actual reservations.
-   - When the guide confirms automatic delivery, related changes need no extra path commands or hooks. Read any `path_advisory`. Protected files still require explicit authorization. Otherwise follow the declared scope and the guide's listed exceptions.
-   - Run targeted tests inside the worktree and commit your changes.
-
-4. **Land and wait for the verified receipt:**
-   For remote canonical repositories, push your candidate commit to a staging ref first (`git push <remote> HEAD:refs/staging/<TASK_ID>`); local `dcp init` checkouts stage `dcp-local` automatically.
-   ```sh
-   dcp land --wait --commit <SHA> --task <TASK_ID> --claim-token <TOKEN>
-   ```
-   Wait until `operation.state` is `succeeded` and inspect `task_completion.state` (`done` or `awaiting_acceptance`). Follow the original operation during a path wait. If a wait times out, run the receipt's `follow_up_command`. For a parallel merge conflict or combined integration failure, read the attached intervening task contracts (`conflict_context` / `delivery_conflict`) and reconcile both tasks' requirements in the original worktree before retesting and resubmitting (escalate genuine contradictions).
-
-5. **Escalate or block instead of guessing:**
-   - Ambiguous requirement or design choice:
-     ```sh
-     dcp task escalate --id <TASK_ID> --claim-token <TOKEN> --reason "Requirement needs operator decision" --question "Which option should be implemented?" --option "Option A::apply_guidance_and_requeue" --option "Option B::apply_guidance_and_requeue"
-     ```
-   - External dependency not ready:
-     ```sh
-     dcp task block --id <TASK_ID> --claim-token <TOKEN> --reason "Waiting for upstream schema release"
-     ```
+1. From the primary checkout run `dcp task claim --id <TASK_ID> --harness <HARNESS> --worktree --author-model <MODEL>`. Confirm `claim_bound`, then change into `worktree_path`. Keep raw receipts private and follow repository output filters.
+2. Run `dcp task context --id <TASK_ID>`. Check the contract, dependencies, conventions, `path_guidance`, any `path_advisory`, `compound_lessons` and `compound_mount.catalog`. Recheck a changed contract before acknowledging it.
+3. Work and test in that worktree. Follow the live path policy and actual leases. Parallel plans allow independent tasks to edit the same file. Protected changes still need authorization. Integrate both contracts on a real conflict and retest.
+4. Follow the guide's staging and land commands with the actual author model. Never push directly to a protected branch. Track the original operation on timeout and verify uncertain effects before retrying. Check task completion separately from the merge.
+5. For a claimed task, use the bound worktree for decisions and external waits. Use `--bound` on `task escalate` and `task block`.
 ````
 
 You can also open the **Worker 指令** button in the TaskBoard sidebar footer to switch between two project-aware prompt modes: **常规并行 Worker** (auto-claim up to 4 ready tasks in parallel or target a specific Task ID) and **目标闭环 Goal Prompt** (closed-loop multi-agent controller targeting a Milestone / Goal anchor or custom Task IDs until verified `done`).

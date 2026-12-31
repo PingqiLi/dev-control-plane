@@ -7,6 +7,7 @@ import json
 import shlex
 from typing import Any
 
+from .worker_commands import worker_commands
 from .common import _clean_display_title, _esc, _priority_badge, _truncate_text
 
 _HIGHLIGHT_TAG = "dag:highlight"
@@ -64,6 +65,19 @@ def _recovery_instruction(pid):
     )
 
 
+def _delivery_instruction(mode, commands, task_id):
+    stage = ("推送 PR 分支并创建或更新 PR" if mode == "github_pr" else
+             f"远端权威库先 `git push <remote> HEAD:refs/staging/{task_id}`，本地初始化的 dcp-local 自动暂存")
+    return f"{stage}。在已绑定工作树执行 `{commands['land']}`。"
+
+
+def _claimed_actions(commands):
+    return (
+        "由认领者在已绑定工作树执行，绑定失效时先核实归属。"
+        f"需要决策用 `{commands['escalate']}`，客观外部等待用 `{commands['block']}`。"
+    )
+
+
 def _read_only_prompt(pid, capabilities, task_id=""):
     target = (f"dcp task context --project {pid} --id {task_id}" if task_id
               else f"dcp task next --project {pid} --limit 4")
@@ -88,6 +102,7 @@ def build_worker_prompt(
     dmode = str(delivery_mode or "local_main").strip().lower()
     tid = str(task_id or "").strip()
     target_id = tid or "<TASK_ID>"
+    commands = worker_commands(pid, dmode, target_id, "HEAD")
     if (path_capabilities or {}).get("mode") == "read_only":
         return _read_only_prompt(pid, path_capabilities, tid)
 
@@ -96,7 +111,7 @@ def build_worker_prompt(
         step1_head = f"1. 读契约与认领 `{tid}`"
         queue_lines = (
             f"   - 在独立 worktree 认领（已配 `DCP_HARNESS` / `DCP_AUTHOR_MODEL` 可省对应参数）：\n"
-            f"     `dcp task claim --project {pid} --id {tid} --worktree --harness <HARNESS> --author-model <MODEL>`\n"
+            f"     `{commands['claim_worktree']}`\n"
         )
     else:
         intro = f"你是 `{pid}` 项目的并行执行 Worker。按契约完成最多 4 项就绪任务后汇总结果并退出："
@@ -104,7 +119,7 @@ def build_worker_prompt(
         queue_lines = (
             f"   - 获取待执行队列：`dcp task next --project {pid} --limit 4`（为空直接说明并退出；DAG 中 Gate 上游前置任务会自动继承高优先级，彼此无依赖的顶层 `ready` 任务可直接并行）。\n"
             f"   - 队列中有多项无依赖顶层就绪任务时，并行派发子代理/Worker 各自在独立 worktree 认领执行（无需因文件可能重叠而串行等待或切碎任务）；单代理环境则逐项串行：\n"
-            f"     `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS> --author-model <MODEL>`\n"
+            f"     `{commands['claim_worktree']}`\n"
         )
 
     compound_line = (
@@ -123,36 +138,24 @@ def build_worker_prompt(
         if has_pre_land_review
         else ""
     )
-    if dmode == "github_pr":
-        land_line = (
-            f"   - 推送分支并创建/更新 PR 后，在任务 worktree 内执行："
-            f"`dcp land --project {pid} --pr <PR_NUMBER> --task {target_id} --commit HEAD --wait --claim-token <CLAIM_TOKEN>`"
-        )
-    else:
-        land_line = (
-            f"   - 在任务 worktree 内执行：`dcp land --project {pid} --task {target_id} --commit HEAD --wait --claim-token <CLAIM_TOKEN>`"
-            f"（远端权威库需先 `git push <remote> HEAD:refs/staging/{target_id}`；本地已绑定 worktree 也可自动读取 `claim_token`）。"
-        )
-
     return (
         f"{intro}\n\n"
         f"{step1_head}\n"
-        f"   - 先执行 `dcp guide --project {pid}`。复制的提示可能过时，路径规则以实时指南和当前回执为准。\n"
+        f"   - 先读仓库 AGENTS.md 和 `dcp guide --project {pid}`，遵守实时路径规则和回执过滤要求。\n"
         f"{queue_lines}"
-        f"   - 进入 `cd <worktree_path>` 后读取任务上下文（严禁在主检出目录改代码）：\n"
-        f"     `dcp task context --project {pid} --id {target_id}`\n\n"
+        f"   - 确认 claim_bound 后 `cd <worktree_path>`，读取当前合同，凭据由工作树提供：\n"
+        f"     `{commands['context']}`\n\n"
         f"2. 按全局规约与业务契约实现并自测\n"
         f"   - {_path_instruction(path_capabilities)}核对 `global_conventions`、DAG 上下游契约（`upstream_dependencies` / `downstream_dependents`）、真实运行入口和验收标准（AC）。"
         f"{compound_line}{catalog_line}\n"
         f"   - 在任务 worktree 内通过针对性自测再提交 commit（严禁直接推送 `{branch}`）。\n\n"
         f"3. 交付合入与确认回执\n"
         f"   - 先按硬验收项复现失败并核对入口，检查候选差异：`dcp project explain --project {pid} --task {target_id} --base <BASE_SHA> --commit HEAD`，按变化补测。\n"
-        f"{land_line}\n"
-        f"   - 确认 `operation.state == \"succeeded\"` 且任务流转为 `done` 或 `awaiting_acceptance`。{preland_line}\n\n"
-        f"4. 遇阻规范上报（禁止猜测需求或越界修改；操作已领取任务时必须携带本 Worker `task claim` 回执中的 `task.claim_token`，防止陈旧会话误伤其他 Worker 接管的任务）\n"
+        f"   - {_delivery_instruction(dmode, commands, target_id)}\n"
+        f"   - 确认 `operation.state == \"succeeded\"`，另查 `task_completion.state`。`awaiting_acceptance` 仍待独立验收，确认 `done` 后才能结项。{preland_line}\n\n"
+        f"4. 遇阻时先查原操作\n"
         f"   - {_recovery_instruction(pid)}\n"
-        f"   - 需要新决策时执行 `dcp task escalate --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\" --option \"选项A::apply_guidance_and_requeue\"`。\n"
-        f"   - 外部前置未就绪：`dcp task block --project {pid} --id {target_id} --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"` 挂起并释放当前认领。"
+        f"   - {_claimed_actions(commands)}"
     )
 
 
@@ -342,16 +345,8 @@ def build_goal_prompt(
         term_tail = "只要仍有在途验证/验收运行中，或队列中存在可并行就绪任务，禁止提前停止。"
 
     desc_line = f"\n- 目标范围说明：{gdesc}" if gdesc else ""
-    if dmode == "github_pr":
-        land_cmd = f"dcp land --project {pid} --pr <PR_NUMBER> --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>"
-        delivery_line = (
-            f"- 将候选提交推送到 PR 分支并创建/更新 PR 后，在任务 worktree 内通过 `{land_cmd}` 合入，跟踪验证和独立验收至 `done`。"
-        )
-    else:
-        land_cmd = f"dcp land --project {pid} --task <TASK_ID> --commit HEAD --wait --claim-token <CLAIM_TOKEN>"
-        delivery_line = (
-            f"- 远端权威库先 `git push <remote> HEAD:refs/staging/<TASK_ID>`，再通过 `{land_cmd}` 合入后，跟踪验证和独立验收至 `done`。"
-        )
+    commands = worker_commands(pid, dmode, commit="HEAD")
+    delivery_line = _delivery_instruction(dmode, commands, "<TASK_ID>")
 
     compound_line = (
         "\n- 知识沉淀：实施前核对 `compound_lessons` 并扫读 `compound_mount.catalog` 按需查阅文档；"
@@ -383,18 +378,16 @@ def build_goal_prompt(
         f"- 接管疑似陈旧认领或重排队前，先核查原会话活性、未推送提交及在途操作（`dcp status --project {pid} --operation <OP_ID>`），避免抢单或覆盖未合入进展。\n\n"
         f"## 3. Controller（调度与 Multi-Agent 并行执行）\n"
         f"{controller_scope_line}\n"
-        f"- 只要{fanout_scope}存在多项无依赖的顶层 `ready` 任务（可结合 `dcp task orchestrate --project {pid}` 识别并行前沿；Gate 上游前置已自动继承高优），并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `dcp task claim --project {pid} --id <TASK_ID> --worktree --harness <HARNESS> --author-model <MODEL>` 并 `cd <worktree_path>`），遵守共享资源锁（`dcp res`）与执行配额。不要为了规避文件重叠而人为把业务闭环按文件切碎；并行提交若触发冲突，由提交作者带着双方任务契约整合合入。\n"
-        f"{delivery_line}\n"
+        f"- 只要{fanout_scope}存在多项无依赖的顶层 `ready` 任务（可结合 `dcp task orchestrate --project {pid}` 识别并行前沿；Gate 上游前置已自动继承高优），并行扇出 2–4 个子代理/Worker（各自在独立 `--worktree` 执行 `{commands['claim_worktree']}`，确认 claim_bound 后 `cd <worktree_path>` 并读取 `{commands['context']}`），遵守共享资源锁（`dcp res`）与执行配额。不要为了规避文件重叠而人为把业务闭环按文件切碎；并行提交若触发冲突，由提交作者带着双方任务契约整合合入。\n"
+        f"- {delivery_line}跟踪验证和独立验收至 `done`。\n"
         f"- {_recovery_instruction(pid)}\n\n"
         f"## 4. Constraints（运行约束）\n"
-        f"- 遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`。路径规则以实时指南和当前回执为准。{_path_instruction(path_capabilities)}严禁直接推送受保护分支 `{branch}`。"
+        f"- 遵循 `dcp guide --project {pid}` 与仓库 `AGENTS.md`。遵守实时路径规则和仓库回执过滤要求。{_path_instruction(path_capabilities)}严禁直接推送受保护分支 `{branch}`。"
         f"{compound_line}{catalog_line}{preland_line}\n"
         f"- 先确认真实入口与失败复现，提交前核对 `dcp project explain --project {pid} --task <TASK_ID> --base <BASE_SHA> --commit HEAD`，补测发生变化的契约和恢复路径。\n"
         f"- 上报与阻塞（严格区分已领取任务与未领取协调升级，避免陈旧会话误伤其他 Worker 接管的任务）：\n"
-        f"  - **已领取任务（claimed）**：须由持有该任务的 Worker 携带其 `task claim` 回执中的 `task.claim_token` 执行：\n"
-        f"    - 升级决策：`dcp task escalate --project {pid} --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason \"<原因>\" --question \"<问题>\" --option \"选项A::apply_guidance_and_requeue\"`\n"
-        f"    - 外部阻塞：`dcp task block --project {pid} --id <TASK_ID> --claim-token <CLAIM_TOKEN> --reason \"<阻塞与恢复条件>\"`\n"
-        f"  - **未领取任务的协调升级（unclaimed）**：仅在需求矛盾、授权缺失或人工签收需要新决策时，才可不带 `--claim-token` 执行 `dcp task escalate --project {pid} --id <TASK_ID> --reason \"<原因>\" --question \"<问题>\" --option \"选项A::apply_guidance_and_requeue\"`（附证据、所需动作与恢复点），同时继续推进其他无阻塞并行任务。\n\n"
+        f"  - **已领取任务（claimed）**：{_claimed_actions(commands)}\n"
+        f"  - **未领取任务的协调升级（unclaimed）**：仅在需求矛盾、授权缺失或人工签收需要新决策时，经授权可执行 `dcp task escalate --project {pid} --id <TASK_ID> --reason \"<原因>\" --question \"<问题>\" --option \"选项A::apply_guidance_and_requeue\"`（附证据、所需动作与恢复点），同时继续推进其他无阻塞并行任务。\n\n"
         f"## 5. Termination（终止条件）\n"
         f"仅在以下任一可验证条件满足时停止并输出终态报告：\n"
         f"{term_a}\n"

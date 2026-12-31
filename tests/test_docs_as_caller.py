@@ -4,6 +4,7 @@ import itertools
 import json
 import re
 import shlex
+import subprocess
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -11,6 +12,7 @@ import pytest
 
 from dcp.cli.client import _LocalAppClient
 from dcp.cli.main import build_parser, main
+from dcp.cli.workspace_guard import write_local_claim_state
 from dcp.core import ProjectSpec, StateDB
 from dcp.server import ControlPlaneApp, CoreHttpClient
 from test_acceptance_cas_and_backoff import _make_pass_run
@@ -112,6 +114,8 @@ def test_live_guide_contract(tmp_path, parser, provider, authority, catalog, pre
     compact = client.request("GET", "/v1/projects/demo/guide?compact=true")
     for guide in (full, compact):
         validate(parser, [*guide["commands"].values(), *examples(guide["markdown"])])
+        assert "--claim-token" not in json.dumps(guide["commands"]) + guide["markdown"]
+        assert parser.parse_args(argv(guide["commands"]["land"])).author_model
         assert guide["task_authority"] == authority
         assert guide["category_labels"] == ([{"label": "Dev Tools", "prefix": "DEV"}] if prefixes else [])
         assert "follow_up_command" in guide["markdown"] and "--wait" in guide["commands"]["land"]
@@ -120,7 +124,10 @@ def test_live_guide_contract(tmp_path, parser, provider, authority, catalog, pre
     assert ("catalog_governance" in commands) == catalog
     assert ("add_gate" in commands) == catalog
     assert ("--sync-github" in full["markdown"]) == (provider == "github")
-    assert ("--label" in argv(commands["add"])) == prefixes
+    for key in ("add", "add_blocked", "add_sync_github", "add_gate"):
+        if key in commands:
+            parsed = parser.parse_args(argv(commands[key]))
+            assert bool(parsed.labels) == prefixes and bool(parsed.track) == catalog
     if not prefixes:
         assert "T-<N>" in full["markdown"]
     assert ("--pr" in argv(commands["land"])) == (provider == "github")
@@ -181,10 +188,12 @@ def test_worker_reads_same_receipts(tmp_path, remote, monkeypatch, capsys):
     assert update["changed"]
     ctx = caller.invoke(commands["context"], "GET", path + "/context?view=author&paths=lean&read_intent=preview", **task)["context"]
     assert ctx["spec_changed"] and ctx["land_checklist"]
-    ack = caller.invoke(commands["ack"], "POST", path + "/ack-spec", REV=ctx["spec_rev"], TOKEN=token, **task)
+    subprocess.run(["git", "init", "-q"], check=True)
+    assert write_local_claim_state("demo", tid, token, owner_thread=claimed["task"]["owner_thread"], owner_harness="codex")
+    ack = caller.invoke(commands["ack"], "POST", path + "/ack-spec", REV=ctx["spec_rev"], **task)
     assert ack["acked_spec_rev"] == ctx["spec_rev"]
     assert token not in json.dumps(ctx) and "--claim-token" not in ctx["next_action"]
-    escalated = caller.invoke(commands["escalate"], "POST", path + "/escalate", TOKEN=token, **task)["task"]
+    escalated = caller.invoke(commands["escalate"], "POST", path + "/escalate", **task)["task"]
     did = escalated["context"]["decision_id"]
     question = escalated["context"]["decision_questions"][0]
     selection = {"QUESTION_ID": question["id"], "OPTION_ID": question["options"][0]["id"]}
@@ -195,8 +204,18 @@ def test_worker_reads_same_receipts(tmp_path, remote, monkeypatch, capsys):
     assert settled["task"]["state"] == "ready"
 
 
+def test_catalog_example_creates_a_task_and_rejects_missing_track(tmp_path, monkeypatch, capsys):
+    app = make_app(tmp_path, catalog=True, prefixes=True)
+    caller = Caller(app, monkeypatch, capsys)
+    command = app.dispatch("GET", "/v1/projects/demo/guide").body["commands"]["add"]
+    path = "/v1/projects/demo/tasks"
+    missing = caller.invoke(command.replace(" --track bug", ""), "POST", path, rc=1)
+    assert "track" in missing["message"]
+    assert caller.invoke(command, "POST", path)["task"]["task_id"].startswith("DEV-")
+
+
 def test_documented_land_and_versioned_recovery(candidate, monkeypatch, capsys):
-    app, spec, bare, _, _, head = candidate
+    app, spec, bare, work, _, head = candidate
     spec.config["review"]["pre_land"] = {"mode": "off"}
     spec.config["review"]["post_land"].update(review_scope="all", batch_size=1)
     app.projects.update_config(spec)
@@ -204,8 +223,13 @@ def test_documented_land_and_versioned_recovery(candidate, monkeypatch, capsys):
     claim = app.tasks.claim_task("demo", "T", owner_thread="worker", harness="human")
     commands = app.dispatch("GET", "/v1/projects/demo/guide").body["commands"]
     caller = Caller(app, monkeypatch, capsys, after_submit=lambda operation: run_worker(app, operation))
+    monkeypatch.chdir(work)
+    assert write_local_claim_state("demo", "T", claim.claim_token)
     receipt = caller.invoke(commands["land"], "POST", "/v1/projects/demo/land", SHA=head,
-                            TASK_ID="T", TOKEN=claim.claim_token)
+                            TASK_ID="T", model="test-model")
+    request, = [body for _, path, body in caller.calls if path.endswith("/land")]
+    assert request["claim_token"] == claim.claim_token and request["author_model"] == "test-model"
+    assert claim.claim_token not in json.dumps(receipt)
     assert receipt["operation"]["state"] == "succeeded"
     assert receipt["task_completion"]["state"] == app.tasks.get("demo", "T").state == "awaiting_acceptance"
     assert unquote(caller.calls[-1][1]).endswith("/operations/" + receipt["operation"]["operation_id"])
