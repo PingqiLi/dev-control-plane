@@ -195,6 +195,14 @@ def _format_harness_label(raw: Any) -> str:
     return _HARNESS_DISPLAY_LABELS.get(s.casefold(), s)
 
 
+def _session_target(body: str, harness: Any, session_id: Any) -> str:
+    """Mark already-escaped content for client-side enhancement without parsing display text."""
+    if not harness or not session_id:
+        return body
+    return (f'<span data-session-harness="{_esc(harness)}" data-session-id="{_esc(session_id)}">'
+            f'{body}</span>')
+
+
 def _render_escalation_source_html(
     ctx: Mapping[str, Any] | None,
     *,
@@ -250,6 +258,9 @@ def _render_escalation_source_html(
             bits.append(f'<code class="attention-session-id">{_esc(actor)}</code>')
         bits.append('<span class="muted">（未附带会话 ID）</span>')
 
+    if kind in ("session", "system") and harness and sid:
+        start = 1 if kind == "session" else len(bits) - 1
+        bits[start:] = [_session_target("".join(bits[start:]), harness, sid)]
     return (
         f'<div class="attention-source" data-escalation-source-kind="{_esc(kind or "api")}">'
         f'{"".join(bits)}</div>'

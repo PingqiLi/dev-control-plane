@@ -3118,6 +3118,7 @@
     function bindTaskKeys(el, id) {
       el.addEventListener("focus", () => setTabStop(id));
       el.addEventListener("keydown", ev => {
+        if (ev.target?.closest?.("a.session-link")) return;
         if (ev.key === "Enter" || ev.key === " ") {
           ev.preventDefault();
           ev.stopPropagation();
@@ -3364,7 +3365,12 @@
           label = node.assignee || "执行中";
         }
         footText.textContent = truncateToWidth(label, Math.max(40, footRightEdge - 25), 10.8, true);
-        g.appendChild(footText);
+        const session = globalThis.DcpSessionLinks?.create(node.harness, node.owner, true);
+        if (session) {
+          g.setAttribute("role", "group");
+          session.appendChild(footText);
+        }
+        g.appendChild(session || footText);
 
         if (showElapsedPill && pillMetrics) {
           const pillRect = svgEl("rect", {
@@ -3942,9 +3948,9 @@
       const visMeta = statusVisualMeta(node);
       const isActive = node.bucket === "active" || node.bucket === "verifying";
       const isParked = node.bucket === "parked";
-      const card = existing || document.createElement("button");
+      const card = existing || document.createElement("article");
       if (existing) card.textContent = "";
-      card.type = "button";
+      card.setAttribute("aria-label", node.idText + " · " + node.title);
       card.className =
         `dag-tray-card dag-tray-${visMeta.cls}` +
         (isActive && node.leaseExpired ? " is-lease-expired" : "") +
@@ -3992,8 +3998,9 @@
       if (isActive && (node.assignee || node.leaseExpired || node.state === "verifying" || elapsedText)) {
         const foot = document.createElement("div");
         foot.className = "dag-tray-assignee" + (node.leaseExpired ? " is-expired" : "");
-        const mainWrap = document.createElement("span");
-        mainWrap.className = "dag-tray-assignee-main";
+        const mainWrap = globalThis.DcpSessionLinks?.create(node.harness, node.owner)
+          || document.createElement("span");
+        mainWrap.classList.add("dag-tray-assignee-main");
         const dot = document.createElement("span");
         dot.className = "assignee-dot";
         const txt = document.createElement("span");
@@ -4069,7 +4076,9 @@
       panelCards.set(node.id, card);
       card.setAttribute("tabindex", "-1");
       bindTaskKeys(card, node.id);
-      card.addEventListener("click", () => onSelect(node.id, card));
+      card.addEventListener("click", ev => {
+        if (!ev.target?.closest?.("a.session-link")) onSelect(node.id, card);
+      });
       return card;
     }
 
@@ -4300,7 +4309,7 @@
       }
 
       canvasWrapEl.addEventListener("pointerdown", e => {
-        if (e.button !== 0 || e.target.closest(".dag-minimap, button") || !state.world?.compFrames.length) return;
+        if (e.button !== 0 || e.target.closest(".dag-minimap, button, a.session-link") || !state.world?.compFrames.length) return;
         if (!pointers.size) {
           dragging = false;
           pressedNode = e.target.closest(".dag-node");

@@ -59,7 +59,10 @@ _module_js = b"".join(
 if _module_css:
     ASSETS["settings.css"] = _asset("text/css; charset=utf-8", ASSETS["settings.css"].data + _module_css)
 
-APP_JS = ASSETS["settings.js"].data + b"\n" + (_root / "app.js").read_bytes() + _module_js
+APP_JS = b"\n".join((
+    ASSETS["settings.js"].data, (_root / "session_links.js").read_bytes(),
+    (_root / "app.js").read_bytes(), _module_js,
+))
 for dependency in ("dag.js", "dag.css"):
     APP_JS = APP_JS.replace(f"/ui/assets/{dependency}".encode(), asset_url(dependency).encode())
 ASSETS["app.js"] = _asset("application/javascript; charset=utf-8", CLOCK_JS + APP_JS)

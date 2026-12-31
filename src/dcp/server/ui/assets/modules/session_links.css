@@ -1,0 +1,33 @@
+[data-session-harness][data-session-id] { display: contents; }
+a.session-link {
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  border-radius: 4px;
+}
+a.session-link:hover, a.session-link:focus-visible { text-decoration-style: solid; }
+a.session-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+a.session-link:not(svg *)::after {
+  content: "↗";
+  display: inline-block;
+  margin-inline-start: .25em;
+  font: 600 1em/1 var(--font-sans);
+  color: var(--accent-text);
+}
+.attention-source .session-link, .detail-prop-row .session-link, .row-assignee .session-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+.attention-source .session-link, .detail-prop-row .session-link {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+.session-link code { user-select: all; text-decoration: underline dotted; text-underline-offset: 3px; }
+.session-link:hover code, .session-link:focus-visible code { text-decoration-style: solid; }
+.session-link .dag-node-assignee { text-decoration: underline; cursor: pointer; }
+.dag-canvas-wrap:not([data-detail="full"]) .dag-node .session-link { display: none; }

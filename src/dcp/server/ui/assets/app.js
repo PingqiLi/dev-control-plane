@@ -2,6 +2,7 @@
   "use strict";
 
   document.documentElement.classList.add("js-ready");
+  globalThis.DcpSessionLinks?.hydrate(document);
 
   // Hydrate CSP-safe data-pct progress bar widths (zero inline style attributes in HTML)
   for (const seg of document.querySelectorAll("[data-pct]")) {
@@ -1094,8 +1095,9 @@
       if (assigneeText || leaseExpired || elapsedText) {
         const asgEl = document.createElement("div");
         asgEl.className = "kanban-card-assignee" + (leaseExpired ? " is-expired" : "");
-        const mainWrap = document.createElement("span");
-        mainWrap.className = "kanban-assignee-main";
+        const mainWrap = globalThis.DcpSessionLinks?.create(src.dataset.activeHarness, src.dataset.owner)
+          || document.createElement("span");
+        mainWrap.classList.add("kanban-assignee-main");
         const dot = document.createElement("span");
         dot.className = "assignee-dot";
         dot.setAttribute("aria-hidden", "true");
@@ -2088,6 +2090,7 @@
     }
     if (revision !== det.dataset.revision) return loadTaskDetail(card);
     bodyEl.innerHTML = data.html;
+    globalThis.DcpSessionLinks?.hydrate(bodyEl);
     const prevState = card.dataset.state || "";
     const prevBucket = card.dataset.statusBucket || "";
     const prevRework = card.dataset.isRework || card.dataset.rework || "0";

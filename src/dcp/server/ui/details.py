@@ -37,6 +37,7 @@ from .common import (
     _render_safe_inline_md,
     _render_safe_markdown,
     _resolve_active_claimed_at,
+    _session_target,
 )
 from .md_frontmatter import render_markdown_frontmatter_html, split_markdown_frontmatter
 from .scorecard import _format_completion_summary_for_display
@@ -254,6 +255,7 @@ def _render_props_card(
         owner_id = f"<code>{_esc(t['owner_thread'])}</code>"
         harness_label = _format_harness_label(ctx.get("last_owner_harness"))
         owner_val = f'<span class="chip">{_esc(harness_label)}</span> {owner_id}' if harness_label else owner_id
+        owner_val = _session_target(owner_val, harness_label, t["owner_thread"])
         if det_lease_expired:
             owner_val += ' <span class="badge st-escalated">租约已到期</span>'
         owner_lbl = "当前执行者" if st in ("claimed", "verifying") else "上次执行者"
@@ -503,8 +505,11 @@ def _render_history_accordions(
         for d in ctx["human_decisions"]:
             if not isinstance(d, dict):
                 continue
-            src_txt = format_escalation_source_text(d.get("escalation_source"))
+            source = d.get("escalation_source")
+            src_txt = format_escalation_source_text(source)
             src_suffix = f" · 抛出源：{_esc(src_txt)}" if src_txt else ""
+            if src_txt and source.get("source_kind") in ("session", "system"):
+                src_suffix = _session_target(src_suffix, source.get("harness"), source.get("session_id"))
             action_label = WAIVER_LABELS.get(d.get("action"), "")
             body_txt = _esc(d.get("custom_note") or json.dumps(_public_receipt(d.get("answers") or []), ensure_ascii=False)[:220])
             dec_items.append(
@@ -687,7 +692,7 @@ def render_task_details_html(
         owner_lbl = "当前执行者" if st in ("claimed", "verifying") else "上次执行者"
         if det_lease_expired:
             owner = f'{owner} <span class="badge st-escalated">租约已到期，待核实</span>'
-        technical.append(f"{owner_lbl}：{owner}")
+        technical.append(_session_target(f"{owner_lbl}：{owner}", harness_label, t["owner_thread"]))
     det_claimed_at, det_elapsed_approx = _resolve_active_claimed_at(
         t,
         lease_acquired_by_tid=lease_acquired_by_tid,

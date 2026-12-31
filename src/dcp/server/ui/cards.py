@@ -8,7 +8,7 @@ import re
 from typing import Any
 from urllib.parse import quote
 
-from ...core.tasks import get_effective_block_kind
+from ...core.tasks import get_effective_block_kind, get_escalation_source
 from ...core.tasks.fsm import TERMINAL_TASK_STATES
 from ...core.tasks.models import build_spec_status
 from ...pipeline.patrol import index_patrol_findings_by_task
@@ -36,6 +36,7 @@ from .common import (
     _resolve_active_claimed_at,
     _resolve_task_prefix,
     _safe_http_url,
+    _session_target,
     _truncate_text,
 )
 from .task_tree import GoalNavigation
@@ -1005,9 +1006,12 @@ def render_task_groups(
             surface_chips.append(f'<span class="chip chip-primary" title="{_esc(ds["patrolTip"])}">瓶颈</span>')
         for idx, (_, c_cls, c_title, c_txt) in enumerate(prioritized_chips):
             prim_cls = " chip-primary" if idx == 0 else " chip-secondary"
-            surface_chips.append(
-                f'<span class="chip {c_cls}{prim_cls}" title="{_esc(c_title)}">{_esc(c_txt)}</span>'
-            )
+            content = _esc(c_txt)
+            if c_cls == "chip-source":
+                src = get_escalation_source(ctx, escalation_reason=t.get("escalation_reason")) or {}
+                if src.get("source_kind") == "session":
+                    content = _session_target(content, src.get("harness"), src.get("session_id"))
+            surface_chips.append(f'<span class="chip {c_cls}{prim_cls}" title="{_esc(c_title)}">{content}</span>')
 
         dep_chips_html = _render_dep_chips(tid, st)
 
@@ -1134,12 +1138,10 @@ def render_task_groups(
                 if lease_expired
                 else f"当前执行者：{active_assignee}"
             )
-            assignee_bits.append(
-                f'<span class="{assignee_cls}" title="{_esc(assignee_tip)}">'
-                f'<span class="assignee-dot" aria-hidden="true"></span>'
-                f'<span class="assignee-text">{_esc(active_assignee)}</span>'
-                f"</span>"
-            )
+            badge = ('<span class="assignee-dot" aria-hidden="true"></span>'
+                     f'<span class="assignee-text">{_esc(active_assignee)}</span>')
+            badge = _session_target(badge, ds["activeHarness"], ds["owner"])
+            assignee_bits.append(f'<span class="{assignee_cls}" title="{_esc(assignee_tip)}">{badge}</span>')
         if elapsed_txt:
             elapsed_cls = "row-elapsed is-expired" if lease_expired else "row-elapsed"
             approx_prefix = "约 " if elapsed_approx else ""

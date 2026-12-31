@@ -71,6 +71,29 @@ Inside **全部任务 (Tasks)**, switch freely between three layouts (and group 
 
 ![DAG view showing dependency chains](../assets/dag-preview.png)
 
+### Open a session on a Mac
+
+Click the underlined session on an Inbox decision, a task card or its Inspector
+to open the full session ID on this Mac. The rest of the card still opens the
+task. The browser may ask to open an application. Other devices and unsupported
+owners keep the plain labels.
+
+- **Codex** opens the local thread through `codex://threads/<uuid>`. The app
+  that handles Codex links must have access to that thread.
+- **Antigravity desktop** uses the optional [DCP Session Opener](../../scripts/macos/SessionOpener.swift).
+  From a source checkout with the Xcode command line tools, run
+  `scripts/macos/install-session-opener.sh` once. The installer builds
+  `~/Applications/DCP Session Opener.app` and registers
+  `dcp-session://antigravity/<uuid>` for the current user. To switch directly,
+  allow the app in System Settings → Privacy & Security → Accessibility.
+  The helper selects the matching sidebar link by ID. If permission is off,
+  the sidebar entry is hidden or the desktop UI has changed, the helper
+  offers to copy the title from the local conversation index for a manual
+  search. If the title is unavailable it offers the ID instead.
+
+The helper runs only when invoked. It sends no messages and opens no network
+listener. Remove it from Accessibility and move the app to Trash to uninstall.
+
 ### Global keyboard shortcuts
 
 | Key | Action |
